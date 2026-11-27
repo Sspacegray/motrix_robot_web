@@ -516,7 +516,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
 
         async def _relay():
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=2.0, read=10.0, write=2.0, pool=2.0)) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=2.0, read=10.0, write=2.0, pool=2.0), trust_env=False) as client:
                     async with client.stream("GET", upstream_url) as resp:
                         if resp.status_code != 200:
                             return
@@ -549,7 +549,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         )
 
     @app.post("/api/robots/bridges/register")
-    def register_live_bridge(body: dict[str, Any]) -> dict[str, Any]:
+    async def register_live_bridge(body: dict[str, Any]) -> dict[str, Any]:
         """Dynamically register an R1Pro / Edge / ROS2 live bridge channel (defaults to readonly_only=True)."""
         rid = str(body.get("id") or "").strip().lower()
         if not re.match(r"^[a-z0-9][a-z0-9_-]{1,47}$", rid):
@@ -586,6 +586,8 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         PiperLeLabConnector.assert_no_dual_can_writer(active_list)
 
         if rid in ctx.connectors:
+            old_conn = ctx.connectors[rid]
+            await old_conn.stop_background()
             ctx.unregister_robot(rid)
 
         base_desc = (
@@ -657,11 +659,13 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         }
 
     @app.delete("/api/robots/bridges/{robot_id}")
-    def unregister_live_bridge(robot_id: str) -> dict[str, Any]:
+    async def unregister_live_bridge(robot_id: str) -> dict[str, Any]:
         if robot_id in BUILTIN_ROBOT_IDS:
             raise SafetyError(400, "builtin_id_reserved", f"内置机型 '{robot_id}' 不可移除。")
         if robot_id not in ctx.connectors:
             raise HTTPException(status_code=404, detail=f"Unknown bridge robot_id: {robot_id}")
+        old_conn = ctx.connectors[robot_id]
+        await old_conn.stop_background()
         ctx.unregister_robot(robot_id)
         return {"ok": True, "deleted": True, "robot_id": robot_id}
 

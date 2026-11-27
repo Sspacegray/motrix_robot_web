@@ -99,7 +99,7 @@ async def probe_r1pro_bridge(
     url = base_url.rstrip("/")
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
+        async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             resp = await client.get(f"{url}/api/state")
             latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
             if resp.status_code != 200:
@@ -202,7 +202,7 @@ class R1ProBridgeConnector(RobotConnector):
         self._live_map_png: bytes | None = None
         self._live_map_meta: dict[str, Any] = {}
 
-        self._http = httpx.Client(timeout=httpx.Timeout(connect=1.5, read=3.5, write=2.0, pool=1.5))
+        self._http = httpx.Client(timeout=httpx.Timeout(connect=1.5, read=3.5, write=2.0, pool=1.5), trust_env=False)
         self._task: asyncio.Task[Any] | None = None
         self._stop_event: asyncio.Event | None = None
 
@@ -243,7 +243,7 @@ class R1ProBridgeConnector(RobotConnector):
             return
         assert self._stop_event is not None
         period = 1.0 / self.poll_hz
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.5, read=2.5, write=2.0, pool=1.5)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.5, read=3.0, write=2.0, pool=1.5), trust_env=False) as client:
             while not self._stop_event.is_set():
                 try:
                     resp = await client.get(f"{self.base_url}/api/state")

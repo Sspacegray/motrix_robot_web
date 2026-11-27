@@ -322,6 +322,7 @@ def test_pc10_live_map_assets_axial_and_control_profile_wire_contracts(tmp_path)
             )
             assert reg.status_code == 200
             conn = client.app.state.ctx.connectors["pc10-ext"]
+            assert conn._task is not None and not conn._task.done()
             assert conn.refresh_sync() is True
 
             # 1. Live /map fetch (read-only, no lease required!)
