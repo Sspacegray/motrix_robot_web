@@ -378,6 +378,10 @@ export class RobotApi {
     return this.post(`/api/actions/import-r1pro?robot_id=${encodeURIComponent(this.currentRobotId)}`, payload);
   }
 
+  syncR1ProSnapshot() {
+    return this.post(`/api/actions/sync-r1pro-snapshot?robot_id=${encodeURIComponent(this.currentRobotId)}`, {});
+  }
+
   listWorkflows() {
     return this.get(`/api/workflows?robot_id=${encodeURIComponent(this.currentRobotId)}`);
   }

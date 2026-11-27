@@ -625,6 +625,63 @@ class LocalStore:
         return False
 
     # ---- R1 Pro actions.json & sequences.json Compatibility Import/Export ----
+    @staticmethod
+    def _convert_r1pro_target_list(raw_targets: list[Any]) -> dict[str, float]:
+        converted: dict[str, float] = {}
+        for t in raw_targets:
+            if not isinstance(t, dict):
+                continue
+            jname = _r1_joint_name_to_canonical(t.get("name", ""), t.get("group"), t.get("index"))
+            val = _safe_finite(t.get("value", 0.0), 0.0)
+            unit = t.get("unit", "rad")
+            if unit == "deg":
+                val = round(math.radians(val), 5)
+            elif unit == "open_0_100":
+                val = round(max(0.0, min(1.0, val / 100.0)), 4)
+            converted[jname] = val
+        return converted
+
+    @classmethod
+    def _normalize_r1pro_params(cls, src_type: str, kind: str, src_params: dict[str, Any]) -> dict[str, Any]:
+        params: dict[str, Any] = dict(src_params)
+        if isinstance(src_params.get("targets"), list):
+            params["targets"] = cls._convert_r1pro_target_list(src_params["targets"])
+            if kind == "joint_targets":
+                params.setdefault("duration_s", _safe_finite(src_params.get("stable_s") or 1.2, 1.2))
+        if kind == "navigate_to_pose" or any(k in src_params for k in ("x_m", "y_m", "yaw_deg")):
+            if "x_m" in src_params or "x" in src_params or kind == "navigate_to_pose":
+                params["x"] = _safe_finite(src_params.get("x_m", src_params.get("x", 0.0)), 0.0)
+            if "y_m" in src_params or "y" in src_params or kind == "navigate_to_pose":
+                params["y"] = _safe_finite(src_params.get("y_m", src_params.get("y", 0.0)), 0.0)
+            if "yaw_deg" in src_params:
+                params["yaw"] = round(math.radians(_safe_finite(src_params["yaw_deg"], 0.0)), 5)
+            elif kind == "navigate_to_pose":
+                params["yaw"] = _safe_finite(src_params.get("yaw", 0.0), 0.0)
+        if kind == "chassis_velocity" or any(k in src_params for k in ("vx_mps", "vy_mps", "omega_radps")):
+            if "vx_mps" in src_params or kind == "chassis_velocity":
+                params["vx"] = _safe_finite(src_params.get("vx_mps", src_params.get("vx", 0.0)), 0.0)
+            if "vy_mps" in src_params or kind == "chassis_velocity":
+                params["vy"] = _safe_finite(src_params.get("vy_mps", src_params.get("vy", 0.0)), 0.0)
+            if "omega_radps" in src_params or kind == "chassis_velocity":
+                params["omega"] = _safe_finite(src_params.get("omega_radps", src_params.get("omega", 0.0)), 0.0)
+            if kind == "chassis_velocity":
+                params["duration_s"] = _safe_finite(src_params.get("duration_s", 1.0), 1.0)
+        if kind == "ee_relative" and "delta_xyz_m" not in params and isinstance(src_params.get("offset"), list) and len(src_params["offset"]) >= 3:
+            params["delta_xyz_m"] = [_safe_finite(v, 0.0) for v in src_params["offset"][:3]]
+        if kind == "ee_pose" and "xyz_m" not in params and isinstance(src_params.get("position"), list) and len(src_params["position"]) >= 3:
+            params["xyz_m"] = [_safe_finite(v, 0.0) for v in src_params["position"][:3]]
+        if kind == "perception_step" and "pipeline" not in params and src_type:
+            pipeline_map = {
+                "read_yolo_detections": "read_yolo",
+                "latch_yolo": "latch_yolo",
+                "read_ee_pose": "read_ee_pose",
+                "switch_camera": "switch_camera",
+                "yolo_open": "yolo_open",
+                "yolo_close": "yolo_close",
+            }
+            params["pipeline"] = pipeline_map.get(src_type, src_type)
+        return params
+
     def import_r1pro_actions(self, raw_payload: dict[str, Any], robot_id: str = "r1pro-mock") -> list[AtomicAction]:
         raw_list = raw_payload.get("actions", [])
         if isinstance(raw_list, dict):
@@ -656,35 +713,7 @@ class LocalStore:
             src_type = item.get("type") or item.get("kind") or "joint_targets"
             kind = type_map.get(src_type, "perception_step")
             src_params = dict(item.get("params") or {})
-            params: dict[str, Any] = dict(src_params)
-
-            if kind == "joint_targets" and isinstance(src_params.get("targets"), list):
-                converted: dict[str, float] = {}
-                for t in src_params["targets"]:
-                    if not isinstance(t, dict):
-                        continue
-                    jname = _r1_joint_name_to_canonical(t.get("name", ""), t.get("group"), t.get("index"))
-                    val = _safe_finite(t.get("value", 0.0), 0.0)
-                    unit = t.get("unit", "rad")
-                    if unit == "deg":
-                        val = round(math.radians(val), 5)
-                    elif unit == "open_0_100":
-                        val = round(max(0.0, min(1.0, val / 100.0)), 4)
-                    converted[jname] = val
-                params["targets"] = converted
-                params.setdefault("duration_s", _safe_finite(src_params.get("stable_s") or 1.2, 1.2))
-            elif kind == "navigate_to_pose":
-                params["x"] = _safe_finite(src_params.get("x_m", src_params.get("x", 0.0)), 0.0)
-                params["y"] = _safe_finite(src_params.get("y_m", src_params.get("y", 0.0)), 0.0)
-                if "yaw_deg" in src_params:
-                    params["yaw"] = round(math.radians(_safe_finite(src_params["yaw_deg"], 0.0)), 5)
-                else:
-                    params["yaw"] = _safe_finite(src_params.get("yaw", 0.0), 0.0)
-            elif kind == "chassis_velocity":
-                params["vx"] = _safe_finite(src_params.get("vx_mps", src_params.get("vx", 0.0)), 0.0)
-                params["vy"] = _safe_finite(src_params.get("vy_mps", src_params.get("vy", 0.0)), 0.0)
-                params["omega"] = _safe_finite(src_params.get("omega_radps", src_params.get("omega", 0.0)), 0.0)
-                params["duration_s"] = _safe_finite(src_params.get("duration_s", 1.0), 1.0)
+            params = self._normalize_r1pro_params(src_type, kind, src_params)
 
             act = AtomicAction(
                 id=str(item.get("id") or f"r1-{uuid.uuid4().hex[:8]}"),
@@ -718,14 +747,15 @@ class LocalStore:
                     continue
                 act_names = st.get("actions") or ([st["action_name"]] if st.get("action_name") else [])
                 for sub_idx, aname in enumerate(act_names):
-                    overrides = (st.get("overrides") or {}).get(aname, st.get("overrides") or {})
+                    raw_ov = (st.get("overrides") or {}).get(aname, st.get("overrides") or {})
+                    ov = self._normalize_r1pro_params("", "", raw_ov) if isinstance(raw_ov, dict) else {}
                     steps.append(
                         WorkflowStep(
                             id=f"{st.get('id', f'st-{idx}')}-{sub_idx}",
                             action_name=str(aname),
                             delay_s=float(st.get("delay_s") or 0.0),
                             duration_s=float(st.get("duration_override_s") or st.get("duration_s") or 1.0),
-                            overrides=overrides if isinstance(overrides, dict) else {},
+                            overrides=ov,
                         )
                     )
             wf = WorkflowDefinition(

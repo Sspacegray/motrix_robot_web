@@ -113,6 +113,7 @@ export function initActionsTab(container) {
     <div id="subViewR1Pro" class="card" style="display:none;">
       <div class="card-header">
         <span class="card-title">Galaxea R1 Pro 格式双向兼容 (actions.json &amp; sequences.json)</span>
+        <button class="btn btn-sm btn-primary" id="syncR1SnapshotBtn" title="一键同步实机 pc10 快照（93 个原子动作 + 7 条工作流并校验参数依赖）">一键同步 R1 Pro 现场 93 动作 + 7 工作流</button>
       </div>
       <div class="grid-2">
         <div>
@@ -804,6 +805,24 @@ export function initActionsTab(container) {
   }
 
   // R1 Pro Import / Export handlers
+  container.querySelector("#syncR1SnapshotBtn")?.addEventListener("click", async () => {
+    const btn = container.querySelector("#syncR1SnapshotBtn");
+    try {
+      if (btn) btn.disabled = true;
+      const res = await api.syncR1ProSnapshot();
+      const okCnt = (res.validations || []).filter((v) => v.ok).length;
+      notify(
+        `已同步 R1 Pro 现场快照：${res.imported_actions} 个原子动作 + ${res.imported_workflows} 条工作流（${okCnt}/${res.imported_workflows} 校验通过）`,
+        res.all_valid ? "success" : "info"
+      );
+      await Promise.all([_loadActions(), _loadWorkflows()]);
+    } catch (e) {
+      notify("同步 R1 Pro 现场快照失败: " + e.message, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
   container.querySelector("#importR1ActionsBtn").addEventListener("click", async () => {
     const raw = container.querySelector("#r1ImportTextarea").value.trim();
     if (!raw) return notify("请先粘贴 JSON 内容", "info");

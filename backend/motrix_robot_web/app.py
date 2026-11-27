@@ -1024,6 +1024,31 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         imported = ctx.store.import_r1pro_actions(body, robot_id=robot_id)
         return {"imported_count": len(imported), "actions": [a.model_dump() for a in imported[:10]]}
 
+    @app.post("/api/actions/sync-r1pro-snapshot")
+    def sync_r1pro_site_snapshot(robot_id: str = Query("r1pro-mock")) -> dict[str, Any]:
+        """One-click sync of verified R1 Pro pc10 runtime snapshot (93 actions + 7 workflows, zero motion/lease)."""
+        preset_dir = Path(__file__).resolve().parent / "presets" / "r1pro_site_snapshot"
+        acts_file = preset_dir / "actions.json"
+        seqs_file = preset_dir / "sequences.json"
+        if not acts_file.exists() or not seqs_file.exists():
+            raise HTTPException(status_code=404, detail="R1 Pro 现场快照文件缺失")
+        raw_acts = json.loads(acts_file.read_text(encoding="utf-8"))
+        raw_seqs = json.loads(seqs_file.read_text(encoding="utf-8"))
+        imported_acts = ctx.store.import_r1pro_actions(raw_acts, robot_id=robot_id)
+        imported_wfs = ctx.store.import_r1pro_sequences(raw_seqs, robot_id=robot_id)
+        validations = [
+            {"id": w.id, "name": w.name, "steps": len(w.steps), **ctx.runner.validate_workflow(w)}
+            for w in imported_wfs
+        ]
+        return {
+            "ok": True,
+            "robot_id": robot_id,
+            "imported_actions": len(imported_acts),
+            "imported_workflows": len(imported_wfs),
+            "all_valid": all(v["ok"] for v in validations),
+            "validations": validations,
+        }
+
     @app.get("/api/actions/export-r1pro")
     def export_r1pro_bundle(robot_id: str = Query("r1pro-mock")) -> dict[str, Any]:
         return ctx.store.export_r1pro_bundle(robot_id)
