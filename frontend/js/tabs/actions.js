@@ -25,7 +25,7 @@ export function initActionsTab(container) {
         <button class="btn btn-sm sub-tab-btn" data-sub="workflows">工作流编排</button>
         <button class="btn btn-sm sub-tab-btn" data-sub="actions">原子动作</button>
         <button class="btn btn-sm sub-tab-btn" data-sub="code_workflows">现场代码工作流 (12)</button>
-        <button class="btn btn-sm sub-tab-btn" data-sub="r1pro">R1 导入 / 导出</button>
+        <button class="btn btn-sm sub-tab-btn" data-sub="r1pro">R1 导入导出 / pc10 原生库</button>
       </div>
       <div style="display:flex; gap:8px;">
         <button class="btn btn-sm" id="headerNewWorkflowBtn">+ 新建工作流</button>
@@ -134,7 +134,7 @@ export function initActionsTab(container) {
       </div>
     </div>
 
-    <!-- Section 4: R1 Pro Import / Export Compatibility -->
+    <!-- Section 4: R1 Pro Import / Export Compatibility & pc10 Native Engine Passthrough -->
     <div id="subViewR1Pro" class="card" style="display:none;">
       <div class="card-header">
         <span class="card-title">Galaxea R1 Pro 格式双向兼容 (actions.json &amp; sequences.json)</span>
@@ -142,14 +142,16 @@ export function initActionsTab(container) {
       </div>
       <div class="grid-2">
         <div>
-          <h4 style="font-size:13px; font-weight:700; margin-bottom:8px;">导入 R1 Pro actions.json 或 sequences.json</h4>
+          <h4 style="font-size:13px; font-weight:700; margin-bottom:8px;">导入 R1 Pro actions.json / sequences.json 或直推 pc10 原生库</h4>
           <p style="font-size:12px; color:var(--text-muted); margin-bottom:8px;">
-            自动将角度 (deg) 转换为弧度 (rad)、归一化夹爪并解析关节名（如 <code>torso[1] -&gt; torso_1</code>）。
+            本地导入自动将角度 (deg) 转换为弧度 (rad)；也可将单条动作/序列 JSON <strong>直接推送保存至 pc10 原生引擎</strong>。
           </p>
-          <textarea class="form-textarea" id="r1ImportTextarea" rows="8" placeholder='粘贴 R1 Pro 的 actions.json 或 sequences.json 内容...' style="font-family:var(--font-mono); font-size:11px;"></textarea>
-          <div style="margin-top:8px; display:flex; gap:8px;">
-            <button class="btn btn-sm btn-primary" id="importR1ActionsBtn">导入为原子动作</button>
-            <button class="btn btn-sm" id="importR1SeqBtn">导入为工作流序列</button>
+          <textarea class="form-textarea" id="r1ImportTextarea" rows="8" placeholder='粘贴 R1 Pro 的 actions.json / sequences.json 或单条动作/序列 JSON...' style="font-family:var(--font-mono); font-size:11px;"></textarea>
+          <div style="margin-top:8px; display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn btn-sm btn-primary" id="importR1ActionsBtn">导入到本地原子动作</button>
+            <button class="btn btn-sm" id="importR1SeqBtn">导入到本地工作流</button>
+            <button class="btn btn-sm" id="pushNativeActionBtn" title="将上方 JSON 直接保存至 pc10 /api/actions/save（需 Lease）">直存至 pc10 动作库</button>
+            <button class="btn btn-sm" id="pushNativeSeqBtn" title="将上方 JSON 直接保存至 pc10 /api/sequences/save（需 Lease）">直存至 pc10 序列库</button>
           </div>
         </div>
         <div>
@@ -162,6 +164,49 @@ export function initActionsTab(container) {
             <button class="btn btn-sm" id="copyR1ExportBtn">复制 JSON</button>
           </div>
           <pre class="terminal-logs" id="exportR1OutputPre" style="height:180px; margin-top:8px; font-size:11px;">点击上方按钮生成导出数据...</pre>
+        </div>
+      </div>
+
+      <!-- pc10 Native Actions & Sequences Engine Direct Control -->
+      <div style="margin-top:18px; padding-top:16px; border-top:1px solid var(--border);">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <h4 style="font-size:14px; font-weight:700; margin:0;">pc10 原生动作与序列库直通控制 (actions.json / sequences.json)</h4>
+            <span class="badge badge-info" id="nativeLibSourceBadge">未加载</span>
+            <span class="badge badge-no_result" id="nativeSeqStatusBadge">SEQ: IDLE</span>
+          </div>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm" id="btnNativeRefresh" title="从 pc10 重载原生动作与序列（只读免 Lease）">↻ 重载 pc10 库</button>
+            <button type="button" class="btn btn-sm" id="btnNativeGenTemplates" title="调用 pc10 /api/actions/generate_templates（需 Lease）">生成模板动作</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnNativeSeqContinue" title="在 waiting_operator 断点处确认继续执行（需 Lease）">继续执行 (Continue)</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnNativeSeqStop" title="立即停止正在运行的原生序列与代码工作流（免 Lease 安全通道）">急停序列 (Stop)</button>
+          </div>
+        </div>
+        <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px;">
+          双向直通 <code>pc10 /api/actions/*</code> 与 <code>/api/sequences/*</code>：支持只读重载与序列校验、单动作直发、序列运行、人工断点 <code>continue</code> 放行以及免 Lease 急停。
+        </div>
+        <pre id="nativeSeqLogs" class="terminal-logs" style="height:78px; margin-bottom:12px; font-size:11px;">切换至此页签后自动同步 pc10 原生动作与序列库...</pre>
+
+        <div class="grid-2" style="align-items:start;">
+          <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong style="font-size:13px;">原生序列 (sequences.json)</strong>
+              <span style="font-size:11px; color:var(--text-muted);" id="nativeSeqCountHint">0 条</span>
+            </div>
+            <div id="nativeSequencesList" style="display:flex; flex-direction:column; gap:8px; max-height:260px; overflow-y:auto;">
+              <div style="font-size:12px; color:#94a3b8;">加载中...</div>
+            </div>
+          </div>
+
+          <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+              <strong style="font-size:13px;">原生动作 (actions.json)</strong>
+              <input type="search" id="nativeActionsSearch" class="job-search" placeholder="筛选原生动作名…" style="min-width:140px; padding:3px 8px; font-size:11px;">
+            </div>
+            <div id="nativeActionsList" style="display:flex; flex-direction:column; gap:6px; max-height:260px; overflow-y:auto;">
+              <div style="font-size:12px; color:#94a3b8;">加载中...</div>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -284,6 +329,7 @@ export function initActionsTab(container) {
     if (sub === "workflows") _loadWorkflows();
     if (sub === "actions") _loadActions();
     if (sub === "code_workflows") _loadCodeWorkflows();
+    if (sub === "r1pro") _loadNativeLibrary();
   }
   subBtns.forEach(button => button.addEventListener("click", () => showSubView(button.getAttribute("data-sub"))));
 
@@ -1039,6 +1085,295 @@ export function initActionsTab(container) {
       notify("已复制 R1 Pro 导出 JSON", "success");
     } catch (e) {
       notify("复制失败: " + e.message, "error");
+    }
+  });
+
+  // ---- pc10 Native Actions & Sequences Direct Passthrough (`actions.json` / `sequences.json`) ----
+  let cachedNativeLib = { supported: false, actions: [], sequences: [], action_runtime: {}, sequence_runtime: {} };
+
+  function _renderNativeLibrary(lib) {
+    if (lib) cachedNativeLib = lib;
+    const srcBadge = container.querySelector("#nativeLibSourceBadge");
+    const seqBadge = container.querySelector("#nativeSeqStatusBadge");
+    const seqLogs = container.querySelector("#nativeSeqLogs");
+    const seqCountHint = container.querySelector("#nativeSeqCountHint");
+    const seqListEl = container.querySelector("#nativeSequencesList");
+    const actListEl = container.querySelector("#nativeActionsList");
+    const btnContinue = container.querySelector("#btnNativeSeqContinue");
+    if (!seqListEl || !actListEl) return;
+
+    const supported = Boolean(cachedNativeLib?.supported);
+    const actions = Array.isArray(cachedNativeLib?.actions) ? cachedNativeLib.actions : [];
+    const sequences = Array.isArray(cachedNativeLib?.sequences) ? cachedNativeLib.sequences : [];
+    const seqRt = cachedNativeLib?.sequence_runtime || {};
+    const actRt = cachedNativeLib?.action_runtime || {};
+
+    if (srcBadge) {
+      if (!supported) {
+        srcBadge.textContent = "当前机型不支持";
+        srcBadge.className = "badge badge-no_result";
+      } else if (cachedNativeLib.source === "mock_pc10_native") {
+        srcBadge.textContent = `本地 Mock 原生库 (${actions.length} 动作 / ${sequences.length} 序列)`;
+        srcBadge.className = "badge badge-info";
+      } else {
+        srcBadge.textContent = cachedNativeLib.connected
+          ? `pc10 实机直连 (${actions.length} 动作 / ${sequences.length} 序列)`
+          : "pc10 离线（待连接）";
+        srcBadge.className = `badge ${cachedNativeLib.connected ? "badge-passed" : "badge-pending"}`;
+      }
+    }
+
+    const phase = String(seqRt.phase || (seqRt.running ? "running" : "idle")).toUpperCase();
+    const waitingOp = Boolean(seqRt.waiting_operator || phase === "WAITING_OPERATOR");
+    if (seqBadge) {
+      seqBadge.textContent = seqRt.sequence_name
+        ? `SEQ: ${seqRt.sequence_name} (${phase})`
+        : `SEQ: ${phase}`;
+      seqBadge.className = waitingOp
+        ? "badge badge-paused"
+        : seqRt.running
+          ? "badge badge-running"
+          : phase === "SUCCEEDED"
+            ? "badge badge-passed"
+            : "badge badge-no_result";
+    }
+    if (btnContinue) {
+      btnContinue.style.outline = waitingOp ? "2px solid var(--warning)" : "";
+    }
+    if (seqLogs) {
+      const mergedLogs = [
+        ...(Array.isArray(actRt.logs) ? actRt.logs.slice(-5) : []),
+        ...(Array.isArray(seqRt.logs) ? seqRt.logs.slice(-8) : []),
+      ];
+      seqLogs.textContent = mergedLogs.length
+        ? mergedLogs.join("\n")
+        : (supported ? "pc10 原生动作与序列库已就绪。可点击单条序列「校验/运行」或动作「执行」。" : "当前机器人无 pc10 原生动作/序列引擎（请切换至 R1 Pro）。");
+    }
+
+    if (seqCountHint) seqCountHint.textContent = `${sequences.length} 条`;
+
+    if (!supported) {
+      seqListEl.innerHTML = `<div style="font-size:12px; color:#94a3b8;">当前机型不支持 pc10 原生序列直通。</div>`;
+      actListEl.innerHTML = `<div style="font-size:12px; color:#94a3b8;">当前机型不支持 pc10 原生动作直通。</div>`;
+      return;
+    }
+
+    if (!sequences.length) {
+      seqListEl.innerHTML = `<div style="font-size:12px; color:#94a3b8;">pc10 sequences.json 暂无序列条目。</div>`;
+    } else {
+      seqListEl.innerHTML = sequences.map((s) => {
+        const sid = String(s.id || s.name || "");
+        const sname = String(s.name || s.id || "");
+        const stepsCount = Array.isArray(s.steps) ? s.steps.length : 0;
+        return `
+          <div style="background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius-sm); padding:8px 10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
+              <strong style="font-size:12px; font-family:var(--font-mono);">${escapeHtml(sname)}</strong>
+              <span class="badge badge-info" style="font-size:10px;">${stepsCount} 步</span>
+            </div>
+            <div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">${escapeHtml(s.description || "pc10 原生序列")}</div>
+            <div style="display:flex; gap:4px; flex-wrap:wrap; justify-content:flex-end;">
+              <button type="button" class="btn btn-sm native-seq-validate" data-key="${escapeHtml(sid)}" style="font-size:10px; padding:2px 6px;">校验</button>
+              <button type="button" class="btn btn-sm btn-primary native-seq-run" data-key="${escapeHtml(sid)}" style="font-size:10px; padding:2px 6px;">运行</button>
+              <button type="button" class="btn btn-sm native-seq-rename" data-key="${escapeHtml(sid)}" style="font-size:10px; padding:2px 6px;">重命名</button>
+              <button type="button" class="btn btn-sm native-seq-del" data-key="${escapeHtml(sid)}" style="font-size:10px; padding:2px 6px; color:var(--danger);">删除</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    const q = (container.querySelector("#nativeActionsSearch")?.value || "").trim().toLowerCase();
+    const filteredActions = actions.filter((a) =>
+      !q || `${a.name || ""} ${a.id || ""} ${a.type || ""} ${a.description || ""}`.toLowerCase().includes(q)
+    );
+    if (!filteredActions.length) {
+      actListEl.innerHTML = `<div style="font-size:12px; color:#94a3b8;">未匹配到原生动作条目。</div>`;
+    } else {
+      actListEl.innerHTML = filteredActions.map((a) => {
+        const aid = String(a.id || a.name || "");
+        const aname = String(a.name || a.id || "");
+        return `
+          <div style="background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius-sm); padding:6px 8px; display:flex; justify-content:space-between; align-items:center; gap:6px;">
+            <div style="min-width:0;">
+              <div style="font-size:12px; font-weight:600; font-family:var(--font-mono); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(aname)}</div>
+              <div style="font-size:10px; color:var(--text-muted);">${escapeHtml(a.type || "action")}${a.description ? ` · ${escapeHtml(a.description)}` : ""}</div>
+            </div>
+            <div style="display:flex; gap:4px; flex-shrink:0;">
+              <button type="button" class="btn btn-sm btn-primary native-act-exec" data-key="${escapeHtml(aid)}" style="font-size:10px; padding:2px 6px;">执行</button>
+              <button type="button" class="btn btn-sm native-act-rename" data-key="${escapeHtml(aid)}" style="font-size:10px; padding:2px 6px;">改名</button>
+              <button type="button" class="btn btn-sm native-act-del" data-key="${escapeHtml(aid)}" style="font-size:10px; padding:2px 6px; color:var(--danger);">删</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    // Bind native sequence row actions
+    seqListEl.querySelectorAll(".native-seq-validate").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        const seqObj = sequences.find((s) => String(s.id || s.name) === key) || { id: key, name: key };
+        try {
+          const res = await api.controlPc10NativeSequence("validate", { sequence: seqObj });
+          notify(res.valid === false ? `序列校验未通过: ${(res.errors || []).join("; ")}` : `序列 '${key}' 校验通过 (${res.steps_checked ?? (seqObj.steps || []).length} 步)`, res.valid === false ? "error" : "success");
+        } catch (err) {
+          notify(`校验序列失败: ${err.message}`, "error");
+        }
+      })
+    );
+    seqListEl.querySelectorAll(".native-seq-run").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        try {
+          const res = await api.controlPc10NativeSequence("run", { id: key, name: key });
+          if (res?.library) _renderNativeLibrary(res.library);
+          notify(`已启动 pc10 原生序列 '${key}'`, "success");
+        } catch (err) {
+          notify(`运行原生序列失败: ${err.message}`, "error");
+        }
+      })
+    );
+    seqListEl.querySelectorAll(".native-seq-rename").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        const next = prompt(`将 pc10 原生序列 '${key}' 重命名为:`, key);
+        if (!next || next.trim() === key) return;
+        try {
+          const res = await api.controlPc10NativeSequence("rename", { id: key, name: key, new_name: next.trim() });
+          if (res?.library) _renderNativeLibrary(res.library);
+          notify(`已将序列重命名为 '${next.trim()}'`, "success");
+        } catch (err) {
+          notify(`重命名序列失败: ${err.message}`, "error");
+        }
+      })
+    );
+    seqListEl.querySelectorAll(".native-seq-del").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        if (!confirm(`确认从 pc10 sequences.json 删除原生序列 '${key}'？`)) return;
+        try {
+          const res = await api.controlPc10NativeSequence("delete", { id: key, name: key });
+          if (res?.library) _renderNativeLibrary(res.library);
+          notify(`已删除原生序列 '${key}'`, "info");
+        } catch (err) {
+          notify(`删除原生序列失败: ${err.message}`, "error");
+        }
+      })
+    );
+
+    // Bind native action row actions
+    actListEl.querySelectorAll(".native-act-exec").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        try {
+          const res = await api.controlPc10NativeAction("execute", { id: key, name: key });
+          if (res?.library) _renderNativeLibrary(res.library);
+          notify(`已执行 pc10 原生动作 '${key}'`, "success");
+        } catch (err) {
+          notify(`执行原生动作失败: ${err.message}`, "error");
+        }
+      })
+    );
+    actListEl.querySelectorAll(".native-act-rename").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        const next = prompt(`将 pc10 原生动作 '${key}' 重命名为:`, key);
+        if (!next || next.trim() === key) return;
+        try {
+          const res = await api.controlPc10NativeAction("rename", { id: key, name: key, new_name: next.trim() });
+          if (res?.library) _renderNativeLibrary(res.library);
+          notify(`已将动作重命名为 '${next.trim()}'`, "success");
+        } catch (err) {
+          notify(`重命名动作失败: ${err.message}`, "error");
+        }
+      })
+    );
+    actListEl.querySelectorAll(".native-act-del").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const key = btn.dataset.key;
+        if (!confirm(`确认从 pc10 actions.json 删除原生动作 '${key}'？`)) return;
+        try {
+          const res = await api.controlPc10NativeAction("delete", { id: key, name: key });
+          if (res?.library) _renderNativeLibrary(res.library);
+          notify(`已删除原生动作 '${key}'`, "info");
+        } catch (err) {
+          notify(`删除原生动作失败: ${err.message}`, "error");
+        }
+      })
+    );
+  }
+
+  async function _loadNativeLibrary() {
+    try {
+      const lib = await api.getPc10NativeLibrary();
+      _renderNativeLibrary(lib);
+    } catch (err) {
+      notify(`加载 pc10 原生动作/序列库失败: ${err.message}`, "error");
+    }
+  }
+
+  container.querySelector("#nativeActionsSearch")?.addEventListener("input", () => _renderNativeLibrary());
+  container.querySelector("#btnNativeRefresh")?.addEventListener("click", async () => {
+    try {
+      await api.controlPc10NativeAction("reload", {}).catch(() => {});
+      await api.controlPc10NativeSequence("reload", {}).catch(() => {});
+      await _loadNativeLibrary();
+      notify("已重载 pc10 原生动作与序列库", "success");
+    } catch (err) {
+      notify(`重载 pc10 原生库失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#btnNativeGenTemplates")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPc10NativeAction("generate_templates", {});
+      if (res?.library) _renderNativeLibrary(res.library);
+      notify(`已生成模板动作 (新增 ${res.added ?? 0} 条)`, "success");
+    } catch (err) {
+      notify(`生成模板动作失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#btnNativeSeqContinue")?.addEventListener("click", async () => {
+    try {
+      const stepIdx = cachedNativeLib?.sequence_runtime?.current_step_index ?? 0;
+      const res = await api.controlPc10NativeSequence("continue", { step_index: stepIdx });
+      if (res?.library) _renderNativeLibrary(res.library);
+      notify("已发送序列 Continue 放行确认", "success");
+    } catch (err) {
+      notify(`继续序列失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#btnNativeSeqStop")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPc10NativeSequence("stop", {});
+      if (res?.library) _renderNativeLibrary(res.library);
+      notify("已下发 pc10 原生序列急停（免 Lease）", "info");
+    } catch (err) {
+      notify(`停止原生序列失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#pushNativeActionBtn")?.addEventListener("click", async () => {
+    const raw = container.querySelector("#r1ImportTextarea").value.trim();
+    if (!raw) return notify("请先在上方输入框粘贴单条动作 JSON", "info");
+    try {
+      const parsed = JSON.parse(raw);
+      const res = await api.controlPc10NativeAction("save", parsed.action ? parsed : { action: parsed });
+      if (res?.library) _renderNativeLibrary(res.library);
+      notify("已保存动作至 pc10 原生 actions.json", "success");
+    } catch (err) {
+      notify(`保存至 pc10 动作库失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#pushNativeSeqBtn")?.addEventListener("click", async () => {
+    const raw = container.querySelector("#r1ImportTextarea").value.trim();
+    if (!raw) return notify("请先在上方输入框粘贴单条序列 JSON", "info");
+    try {
+      const parsed = JSON.parse(raw);
+      const res = await api.controlPc10NativeSequence("save", parsed.sequence ? parsed : { sequence: parsed });
+      if (res?.library) _renderNativeLibrary(res.library);
+      notify("已保存序列至 pc10 原生 sequences.json", "success");
+    } catch (err) {
+      notify(`保存至 pc10 序列库失败: ${err.message}`, "error");
     }
   });
 

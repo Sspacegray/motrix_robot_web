@@ -346,6 +346,45 @@ class MockRobotConnector(RobotConnector):
             {"id": "green_block_x", "name": "绿色 X 方块 (green_block.obj)", "mesh_file": "blocks/assets/green_block.obj", "enabled": True, "detection_prompts": ["block", "cube", "green"]},
             {"id": "liquid_beaker", "name": "液晶倒液烧杯 (beaker.obj)", "mesh_file": "beaker/assets/beaker.obj", "enabled": True, "detection_prompts": ["cup", "beaker", "bottle"]},
         ]
+        self._mock_vla_mcap_eval_result: dict[str, Any] | None = None
+        self._mock_native_actions: list[dict[str, Any]] = [
+            {"id": "home_ready", "name": "home_ready", "type": "joint_targets", "description": "躯干与双臂回安全准备姿态 (pc10 native Mock)", "targets": [{"group": "torso", "index": 0, "value": 0.0, "unit": "deg"}]},
+            {"id": "right_grasp_open", "name": "right_grasp_open", "type": "joint_targets", "description": "右夹爪完全张开 (100%)", "targets": [{"group": "right_gripper", "index": 0, "value": 100.0, "unit": "open_0_100"}]},
+            {"id": "right_grasp_close", "name": "right_grasp_close", "type": "joint_targets", "description": "右夹爪闭合抓取 (12%)", "targets": [{"group": "right_gripper", "index": 0, "value": 12.0, "unit": "open_0_100"}]},
+            {"id": "torso_look_table", "name": "torso_look_table", "type": "joint_targets", "description": "躯干微倾对准工作台面", "targets": [{"group": "torso", "index": 1, "value": 18.0, "unit": "deg"}]},
+        ]
+        self._mock_native_sequences: list[dict[str, Any]] = [
+            {
+                "id": "seq_warehouse_bin_pick",
+                "name": "seq_warehouse_bin_pick",
+                "description": "工位料盆抓放标准原生序列 (含操作员确认暂停点)",
+                "steps": [
+                    {"action": "home_ready", "timeout_s": 3.0},
+                    {"action": "right_grasp_open", "timeout_s": 1.5, "confirm_before": True},
+                    {"action": "right_grasp_close", "timeout_s": 1.5},
+                ],
+            },
+            {
+                "id": "seq_safe_retract",
+                "name": "seq_safe_retract",
+                "description": "双臂快速收拢回零原生序列",
+                "steps": [
+                    {"action": "right_grasp_open", "timeout_s": 1.0},
+                    {"action": "home_ready", "timeout_s": 2.5},
+                ],
+            },
+        ]
+        self._mock_native_action_runtime: dict[str, Any] = {"running": False, "action_name": "", "phase": "idle", "logs": []}
+        self._mock_native_seq_runtime: dict[str, Any] = {
+            "running": False,
+            "sequence_id": "",
+            "sequence_name": "",
+            "phase": "idle",
+            "waiting_operator": False,
+            "current_step_index": 0,
+            "total_steps": 0,
+            "logs": [],
+        }
 
         # Policy state
         if descriptor.robot_type == "piper_dual":
@@ -1284,6 +1323,181 @@ class MockRobotConnector(RobotConnector):
             self._policy.infer_hz = 0.0
             return {"ok": True, "stopped": True}
 
+        if action == "datasets":
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "dataset_root": "/data/vla_datasets",
+                "datasets": [
+                    {
+                        "name": "r1pro_water_tap_mcap_20261120",
+                        "path": "/data/vla_datasets/r1pro_water_tap_mcap_20261120",
+                        "format": "mcap",
+                        "episodes": 12,
+                        "size_mb": 482.5,
+                    },
+                    {
+                        "name": "r1pro_basket_pick_lerobot_v3",
+                        "path": "/data/vla_datasets/r1pro_basket_pick_lerobot_v3",
+                        "format": "lerobot",
+                        "episodes": 24,
+                        "size_mb": 910.2,
+                    },
+                ],
+            }
+
+        if action == "load_dataset":
+            ds_path = str(payload.get("dataset_path") or "/data/vla_datasets/r1pro_water_tap_mcap_20261120")
+            ds_fmt = str(payload.get("dataset_format") or ("lerobot" if "lerobot" in ds_path.lower() else "mcap"))
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "dataset": {
+                    "dataset_path": ds_path,
+                    "dataset_format": ds_fmt,
+                    "episode_count": 12 if ds_fmt == "mcap" else 24,
+                    "fps": 30.0,
+                    "action_dim": len(self.descriptor.joints),
+                    "cameras": [c.key for c in self.descriptor.cameras[:3]],
+                    "episodes": [
+                        {"episode_index": i, "num_frames": 180 + i * 15, "task": self._policy.task_intent}
+                        for i in range(6)
+                    ],
+                },
+            }
+
+        if action == "episode":
+            ds_path = str(payload.get("dataset_path") or "/data/vla_datasets/r1pro_water_tap_mcap_20261120")
+            ds_fmt = str(payload.get("dataset_format") or "mcap")
+            ep_idx = max(0, int(payload.get("episode_index") or 0))
+            num_frames = 180 + ep_idx * 15
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "episode": {
+                    "dataset_path": ds_path,
+                    "dataset_format": ds_fmt,
+                    "episode_index": ep_idx,
+                    "num_frames": num_frames,
+                    "fps": 30.0,
+                    "duration_s": round(num_frames / 30.0, 2),
+                    "task": self._policy.task_intent,
+                },
+            }
+
+        if action == "frame":
+            ep_idx = max(0, int(payload.get("episode_index") or 0))
+            fr_idx = max(0, int(payload.get("frame_index") or 0))
+            t_s = round(fr_idx / 30.0, 3)
+            joint_names = [j.name for j in self.descriptor.joints]
+            state_vec = [round(self._positions.get(n, 0.0) + 0.04 * math.sin(fr_idx * 0.08 + i * 0.3), 4) for i, n in enumerate(joint_names)]
+            action_vec = [round(v + 0.015 * math.cos(fr_idx * 0.08 + i * 0.2), 4) for i, v in enumerate(state_vec)]
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "frame": {
+                    "episode_index": ep_idx,
+                    "frame_index": fr_idx,
+                    "timestamp_s": t_s,
+                    "joint_names": joint_names,
+                    "state": state_vec,
+                    "action": action_vec,
+                    "cameras": {c.key: f"/api/robots/{self.descriptor.id}/camera/{c.key}" for c in self.descriptor.cameras[:3]},
+                },
+            }
+
+        if action == "mcap_channels":
+            ds_path = str(payload.get("dataset_path") or "/data/vla_datasets/r1pro_water_tap_mcap_20261120")
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "dataset_path": ds_path,
+                "files": [
+                    {
+                        "file": f"{ds_path.rstrip('/')}/episode_000.mcap",
+                        "message_count": 5420,
+                        "channels": [
+                            {"topic": "/hdas/feedback_arm_left", "schema": "sensor_msgs/msg/JointState", "count": 900, "hz": 100.0},
+                            {"topic": "/hdas/feedback_arm_right", "schema": "sensor_msgs/msg/JointState", "count": 900, "hz": 100.0},
+                            {"topic": "/hdas/feedback_torso", "schema": "sensor_msgs/msg/JointState", "count": 900, "hz": 100.0},
+                            {"topic": "/hdas/camera_head/left_raw/image_raw_color/compressed", "schema": "sensor_msgs/msg/CompressedImage", "count": 180, "hz": 20.0},
+                            {"topic": "/hdas/camera_wrist_left/color/image_rect_raw/compressed", "schema": "sensor_msgs/msg/CompressedImage", "count": 180, "hz": 20.0},
+                            {"topic": "/hdas/camera_wrist_right/color/image_rect_raw/compressed", "schema": "sensor_msgs/msg/CompressedImage", "count": 180, "hz": 20.0},
+                        ],
+                    }
+                ],
+            }
+
+        if action == "mcap_eval_result":
+            if self._mock_vla_mcap_eval_result is None:
+                self._mock_vla_mcap_eval_result = {
+                    "checkpoint": self._policy.active_checkpoint,
+                    "dataset_path": "/data/vla_datasets/r1pro_water_tap_mcap_20261120",
+                    "execution_schema": self._policy.execution_schema,
+                    "chunks_evaluated": 18,
+                    "total_frames": 180,
+                    "mae_rad": 0.024,
+                    "max_err_rad": 0.089,
+                    "max_first_step_delta_rad": 0.041,
+                    "status": "completed",
+                    "generated_at": utc_iso(),
+                    "data_source": "synthetic_mock",
+                }
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "result": dict(self._mock_vla_mcap_eval_result),
+            }
+
+        if action == "mcap_eval_execute":
+            profile = str(payload.get("profile") or self._mock_control_profile or "sim").strip().lower()
+            if profile == "real" and not bool(payload.get("confirm_real", False)):
+                raise SafetyError(
+                    409,
+                    "confirm_real_required",
+                    "在 real 实机 profile 下执行 MCAP 推理轨迹必须显式传入 confirm_real=true。",
+                )
+            schema = str(payload.get("execution_schema") or self._policy.execution_schema or "upper_body_20")
+            speed = max(0.1, min(1.0, float(payload.get("speed_scale") or self._policy.speed_scale or 0.35)))
+            self._policy.infer_running = True
+            self._policy.infer_hz = 10.0
+            return {
+                "ok": True,
+                "executing": True,
+                "profile": profile,
+                "execution_schema": schema,
+                "speed_scale": speed,
+                "confirm_real": bool(payload.get("confirm_real", False)),
+                "data_source": "synthetic_mock",
+                "message": f"已启动 MCAP 评测轨迹执行 (profile={profile}, schema={schema}, speed={speed}x)",
+            }
+
+        if action == "mcap_eval_execute_stop":
+            self._policy.infer_running = False
+            self._policy.infer_hz = 0.0
+            return {"ok": True, "stopped": True, "message": "MCAP 评测轨迹执行已立即停止 (lease-free)"}
+
+        if action == "raw_playback":
+            ds_path = str(payload.get("dataset_path") or "/data/vla_datasets/r1pro_water_tap_mcap_20261120")
+            ds_fmt = str(payload.get("dataset_format") or "mcap")
+            ep_idx = max(0, int(payload.get("episode_index") or 0))
+            profile = str(payload.get("profile") or self._mock_control_profile or "sim").strip().lower()
+            speed = max(0.1, min(1.0, float(payload.get("speed_scale") or 0.5)))
+            action_schema = str(payload.get("action_schema") or self._policy.execution_schema or "upper_body_20")
+            return {
+                "ok": True,
+                "playing": True,
+                "dataset_path": ds_path,
+                "dataset_format": ds_fmt,
+                "episode_index": ep_idx,
+                "profile": profile,
+                "action_schema": action_schema,
+                "speed_scale": speed,
+                "frames": 180 + ep_idx * 15,
+                "data_source": "synthetic_mock",
+                "message": f"已启动原始轨迹回放 (ep#{ep_idx}, profile={profile}, speed={speed}x)",
+            }
+
         if action == "tag_episode":
             outcome = str(payload.get("outcome") or "unknown")
             if outcome not in ("passed", "failed", "zero_success", "no_result", "unknown"):
@@ -1491,6 +1705,253 @@ class MockRobotConnector(RobotConnector):
         self._mock_control_profile = p
         return {"ok": True, "message": f"control profile switched to {p}", **self.get_control_profiles()}
 
+    def fetch_head_pointcloud(self) -> dict[str, Any]:
+        if not (self.descriptor.capabilities.head_depth or self.descriptor.robot_type == "r1pro"):
+            return {"ok": False, "supported": False, "pointcloud": None, "message": f"{self.descriptor.name} 无头部深度点云相机。"}
+        pts: list[list[float]] = []
+        # Deterministic synthetic tabletop plane in base_link (x in [0.40..0.95], y in [-0.36..0.36], z ~= 0.76m)
+        for ix in range(12):
+            x = round(0.42 + ix * 0.048, 3)
+            for iy in range(15):
+                y = round(-0.35 + iy * 0.05, 3)
+                z = round(0.76 + 0.003 * math.sin(ix * 0.7 + iy * 0.5), 3)
+                pts.append([x, y, z])
+        # Bottle cylinder cluster around (0.68, -0.09, z in [0.77..0.98])
+        for iz in range(12):
+            z = round(0.77 + iz * 0.019, 3)
+            for ia in range(8):
+                ang = ia * (math.pi / 4.0)
+                x = round(0.684 + 0.032 * math.cos(ang), 3)
+                y = round(-0.092 + 0.032 * math.sin(ang), 3)
+                pts.append([x, y, z])
+        # Work tray walls around (0.58, 0.18, z in [0.77..0.86])
+        for k in range(10):
+            t = -0.10 + k * 0.022
+            for z in (0.79, 0.83, 0.86):
+                pts.append([round(0.58 + t, 3), 0.09, z])
+                pts.append([round(0.58 + t, 3), 0.27, z])
+        return {
+            "ok": True,
+            "supported": True,
+            "pointcloud": {
+                "frame_id": "base_link",
+                "topic": "/hdas/camera_head/depth/points",
+                "points": pts,
+                "count": len(pts),
+                "age_s": 0.04,
+                "data_source": "synthetic_mock",
+            },
+        }
+
+    def list_pc10_native_library(self) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            return {
+                "ok": True,
+                "supported": False,
+                "connected": False,
+                "source": "unsupported",
+                "actions": [],
+                "sequences": [],
+                "action_runtime": {"running": False},
+                "sequence_runtime": {"running": False},
+            }
+        return {
+            "ok": True,
+            "supported": True,
+            "connected": True,
+            "source": "mock_pc10_native",
+            "actions": [dict(a) for a in self._mock_native_actions],
+            "sequences": [dict(s) for s in self._mock_native_sequences],
+            "action_runtime": dict(self._mock_native_action_runtime),
+            "sequence_runtime": dict(self._mock_native_seq_runtime),
+        }
+
+    def control_pc10_native_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            raise SafetyError(400, "native_library_unsupported", f"{self.descriptor.name} 不支持 pc10 原生动作库直通。")
+        now_s = utc_iso()
+        if action == "reload":
+            return {"ok": True, "reloaded": True, "count": len(self._mock_native_actions), "library": self.list_pc10_native_library()}
+        if action == "generate_templates":
+            existing_names = {a["name"] for a in self._mock_native_actions}
+            added = 0
+            for tpl in (
+                {"id": "left_grasp_open", "name": "left_grasp_open", "type": "joint_targets", "description": "模板生成：左夹爪张开 (100%)", "targets": [{"group": "left_gripper", "index": 0, "value": 100.0, "unit": "open_0_100"}]},
+                {"id": "left_grasp_close", "name": "left_grasp_close", "type": "joint_targets", "description": "模板生成：左夹爪闭合 (15%)", "targets": [{"group": "left_gripper", "index": 0, "value": 15.0, "unit": "open_0_100"}]},
+            ):
+                if tpl["name"] not in existing_names:
+                    self._mock_native_actions.append(tpl)
+                    added += 1
+            return {"ok": True, "added": added, "library": self.list_pc10_native_library()}
+        if action == "save":
+            raw_act = payload.get("action") if isinstance(payload.get("action"), dict) else payload
+            name = str(raw_act.get("name") or raw_act.get("id") or "").strip()
+            if not name:
+                raise SafetyError(400, "missing_action_name", "保存原生动作需要提供 name。")
+            act_id = str(raw_act.get("id") or name)
+            item = {"id": act_id, "name": name, "type": str(raw_act.get("type") or "joint_targets"), "description": str(raw_act.get("description") or ""), **{k: v for k, v in raw_act.items() if k not in ("id", "name")}}
+            idx = next((i for i, a in enumerate(self._mock_native_actions) if a["id"] == act_id or a["name"] == name), None)
+            if idx is not None:
+                self._mock_native_actions[idx] = item
+            else:
+                self._mock_native_actions.append(item)
+            return {"ok": True, "action": item, "library": self.list_pc10_native_library()}
+        if action == "rename":
+            old_key = str(payload.get("id") or payload.get("name") or "").strip()
+            new_name = str(payload.get("new_name") or "").strip()
+            if not old_key or not new_name:
+                raise SafetyError(400, "invalid_rename", "重命名动作需要提供 id/name 与 new_name。")
+            item = next((a for a in self._mock_native_actions if a["id"] == old_key or a["name"] == old_key), None)
+            if item is None:
+                raise SafetyError(404, "native_action_not_found", f"未找到原生动作: {old_key}")
+            item["name"] = new_name
+            item["id"] = new_name
+            return {"ok": True, "action": dict(item), "library": self.list_pc10_native_library()}
+        if action == "delete":
+            key = str(payload.get("id") or payload.get("name") or "").strip()
+            before = len(self._mock_native_actions)
+            self._mock_native_actions = [a for a in self._mock_native_actions if a["id"] != key and a["name"] != key]
+            if len(self._mock_native_actions) == before:
+                raise SafetyError(404, "native_action_not_found", f"未找到原生动作: {key}")
+            return {"ok": True, "deleted": key, "library": self.list_pc10_native_library()}
+        if action == "execute":
+            key = str(payload.get("id") or payload.get("name") or "").strip()
+            item = next((a for a in self._mock_native_actions if a["id"] == key or a["name"] == key), None)
+            if item is None:
+                raise SafetyError(404, "native_action_not_found", f"未找到原生动作: {key}")
+            logs = list(self._mock_native_action_runtime.get("logs") or [])
+            logs.append(f"[{now_s[11:19]}] EXECUTE native action '{item['name']}' -> succeeded (Mock)")
+            self._mock_native_action_runtime = {
+                "running": False,
+                "action_name": item["name"],
+                "phase": "succeeded",
+                "finished_at": now_s,
+                "logs": logs[-20:],
+            }
+            return {"ok": True, "executed": item["name"], "runtime": dict(self._mock_native_action_runtime), "library": self.list_pc10_native_library()}
+        raise SafetyError(400, "invalid_native_action", f"不支持的 pc10 原生动作接口: {action}")
+
+    def control_pc10_native_sequence(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            raise SafetyError(400, "native_library_unsupported", f"{self.descriptor.name} 不支持 pc10 原生序列库直通。")
+        now_s = utc_iso()
+        if action == "reload":
+            return {"ok": True, "reloaded": True, "count": len(self._mock_native_sequences), "library": self.list_pc10_native_library()}
+        if action == "validate":
+            seq = payload.get("sequence") if isinstance(payload.get("sequence"), dict) else payload
+            key = str(seq.get("id") or seq.get("name") or "").strip()
+            if not seq.get("steps") and key:
+                found = next((s for s in self._mock_native_sequences if s["id"] == key or s["name"] == key), None)
+                if found:
+                    seq = found
+            known = {a["name"] for a in self._mock_native_actions} | {a["id"] for a in self._mock_native_actions}
+            steps = seq.get("steps") if isinstance(seq.get("steps"), list) else []
+            errors: list[str] = []
+            if not steps:
+                errors.append("序列不包含任何步骤 (steps 为空)。")
+            for idx, st in enumerate(steps):
+                act_ref = str(st.get("action") or st.get("action_name") or "").strip() if isinstance(st, dict) else ""
+                if act_ref and act_ref not in known:
+                    errors.append(f"Step #{idx + 1} 引用了不存在的原生动作 '{act_ref}'")
+            return {"ok": True, "valid": len(errors) == 0, "errors": errors, "steps_checked": len(steps), "library": self.list_pc10_native_library()}
+        if action == "save":
+            raw_seq = payload.get("sequence") if isinstance(payload.get("sequence"), dict) else payload
+            name = str(raw_seq.get("name") or raw_seq.get("id") or "").strip()
+            if not name:
+                raise SafetyError(400, "missing_sequence_name", "保存原生序列需要提供 name。")
+            seq_id = str(raw_seq.get("id") or name)
+            item = {"id": seq_id, "name": name, "description": str(raw_seq.get("description") or ""), "steps": list(raw_seq.get("steps") or [])}
+            idx = next((i for i, s in enumerate(self._mock_native_sequences) if s["id"] == seq_id or s["name"] == name), None)
+            if idx is not None:
+                self._mock_native_sequences[idx] = item
+            else:
+                self._mock_native_sequences.append(item)
+            return {"ok": True, "sequence": item, "library": self.list_pc10_native_library()}
+        if action == "rename":
+            old_key = str(payload.get("id") or payload.get("name") or "").strip()
+            new_name = str(payload.get("new_name") or "").strip()
+            if not old_key or not new_name:
+                raise SafetyError(400, "invalid_rename", "重命名序列需要提供 id/name 与 new_name。")
+            item = next((s for s in self._mock_native_sequences if s["id"] == old_key or s["name"] == old_key), None)
+            if item is None:
+                raise SafetyError(404, "native_sequence_not_found", f"未找到原生序列: {old_key}")
+            item["name"] = new_name
+            item["id"] = new_name
+            return {"ok": True, "sequence": dict(item), "library": self.list_pc10_native_library()}
+        if action == "delete":
+            key = str(payload.get("id") or payload.get("name") or "").strip()
+            before = len(self._mock_native_sequences)
+            self._mock_native_sequences = [s for s in self._mock_native_sequences if s["id"] != key and s["name"] != key]
+            if len(self._mock_native_sequences) == before:
+                raise SafetyError(404, "native_sequence_not_found", f"未找到原生序列: {key}")
+            return {"ok": True, "deleted": key, "library": self.list_pc10_native_library()}
+        if action == "run":
+            key = str(payload.get("id") or payload.get("name") or "").strip()
+            item = next((s for s in self._mock_native_sequences if s["id"] == key or s["name"] == key), None)
+            if item is None:
+                raise SafetyError(404, "native_sequence_not_found", f"未找到原生序列: {key}")
+            steps = list(item.get("steps") or [])
+            pause_idx = next((i for i, st in enumerate(steps) if isinstance(st, dict) and (st.get("confirm_before") or st.get("pause_for_operator"))), None)
+            if pause_idx is not None:
+                self._mock_native_seq_runtime = {
+                    "running": True,
+                    "sequence_id": item["id"],
+                    "sequence_name": item["name"],
+                    "phase": "waiting_operator",
+                    "waiting_operator": True,
+                    "current_step_index": pause_idx,
+                    "total_steps": len(steps),
+                    "logs": [
+                        f"[{now_s[11:19]}] RUN sequence '{item['name']}' ({len(steps)} steps)",
+                        f"[{now_s[11:19]}] PAUSED at step #{pause_idx + 1} (waiting_operator) — 请点击「继续 (Continue)」或「停止 (Stop)」",
+                    ],
+                }
+            else:
+                self._mock_native_seq_runtime = {
+                    "running": False,
+                    "sequence_id": item["id"],
+                    "sequence_name": item["name"],
+                    "phase": "succeeded",
+                    "waiting_operator": False,
+                    "current_step_index": len(steps),
+                    "total_steps": len(steps),
+                    "logs": [
+                        f"[{now_s[11:19]}] RUN sequence '{item['name']}' ({len(steps)} steps)",
+                        f"[{now_s[11:19]}] ALL {len(steps)} STEPS SUCCEEDED (Mock)",
+                    ],
+                }
+            return {"ok": True, "runtime": dict(self._mock_native_seq_runtime), "library": self.list_pc10_native_library()}
+        if action == "continue":
+            if not self._mock_native_seq_runtime.get("waiting_operator"):
+                raise SafetyError(409, "not_waiting_operator", "当前没有处于 waiting_operator 暂停状态的原生序列。")
+            logs = list(self._mock_native_seq_runtime.get("logs") or [])
+            step_idx = payload.get("step_index", self._mock_native_seq_runtime.get("current_step_index", 0))
+            logs.append(f"[{now_s[11:19]}] CONTINUE confirmed (step_index={step_idx}) -> remaining steps succeeded")
+            self._mock_native_seq_runtime = {
+                **self._mock_native_seq_runtime,
+                "running": False,
+                "waiting_operator": False,
+                "phase": "succeeded",
+                "current_step_index": self._mock_native_seq_runtime.get("total_steps", 0),
+                "logs": logs[-20:],
+            }
+            return {"ok": True, "continued": True, "runtime": dict(self._mock_native_seq_runtime), "library": self.list_pc10_native_library()}
+        if action == "stop":
+            logs = list(self._mock_native_seq_runtime.get("logs") or [])
+            logs.append(f"[{now_s[11:19]}] STOP requested (lease-free) for '{self._mock_native_seq_runtime.get('sequence_name') or 'none'}'")
+            self._mock_native_seq_runtime = {
+                **self._mock_native_seq_runtime,
+                "running": False,
+                "waiting_operator": False,
+                "phase": "stopped",
+                "logs": logs[-20:],
+            }
+            if self._code_wf_runtime.get("running"):
+                self._code_wf_runtime["running"] = False
+                self._code_wf_runtime["phase"] = "stopped"
+            return {"ok": True, "stopped": True, "runtime": dict(self._mock_native_seq_runtime), "library": self.list_pc10_native_library()}
+        raise SafetyError(400, "invalid_native_sequence", f"不支持的 pc10 原生序列接口: {action}")
+
     def safe_stop(self, reason: str) -> None:
         # Hold current pose, zero chassis vel, halt inference/navigation/depth
         for name, pos in self._positions.items():
@@ -1511,6 +1972,10 @@ class MockRobotConnector(RobotConnector):
         if self._code_wf_runtime.get("running"):
             self._code_wf_runtime["running"] = False
             self._code_wf_runtime["phase"] = "stopped"
+        if self._mock_native_seq_runtime.get("running"):
+            self._mock_native_seq_runtime["running"] = False
+            self._mock_native_seq_runtime["waiting_operator"] = False
+            self._mock_native_seq_runtime["phase"] = "stopped"
         self._log_perc(f"SAFE STOP triggered: {reason}")
 
     def inject_fault(self, fault_type: str) -> dict[str, Any]:

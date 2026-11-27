@@ -358,6 +358,22 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/perception/assets/match`, { prompt, limit });
   }
 
+  fetchHeadPointcloud() {
+    return this.get(`/api/robots/${this.currentRobotId}/perception/head-pointcloud`);
+  }
+
+  getPc10NativeLibrary() {
+    return this.get(`/api/robots/${this.currentRobotId}/r1pro-native/library`);
+  }
+
+  controlPc10NativeAction(action, payload = {}) {
+    return this.post(`/api/robots/${this.currentRobotId}/r1pro-native/actions/${encodeURIComponent(action)}`, payload);
+  }
+
+  controlPc10NativeSequence(action, payload = {}) {
+    return this.post(`/api/robots/${this.currentRobotId}/r1pro-native/sequences/${encodeURIComponent(action)}`, payload);
+  }
+
   sendEEAxialStep(payload) {
     return this.post(`/api/robots/${this.currentRobotId}/ee/axial-step`, payload);
   }

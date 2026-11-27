@@ -910,8 +910,18 @@ class R1ProBridgeConnector(RobotConnector):
         return {"ok": True, "perception": self._perc.model_dump(), **res}
 
     def control_policy(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if action not in ("stop_infer", "mcap_eval_stop"):
+        readonly_actions = {
+            "datasets",
+            "load_dataset",
+            "episode",
+            "frame",
+            "mcap_channels",
+            "mcap_eval_result",
+        }
+        stop_actions = {"stop_infer", "mcap_eval_stop", "mcap_eval_execute_stop"}
+        if action not in readonly_actions | stop_actions:
             self._require_writable(f"control_policy:{action}")
+
         vla_raw = self._raw_state.get("vla") if isinstance(self._raw_state.get("vla"), dict) else {}
         if action == "connect":
             body = {
@@ -924,13 +934,30 @@ class R1ProBridgeConnector(RobotConnector):
             task_id = str(payload.get("task_name") or payload.get("checkpoint_id") or payload.get("task") or "")
             body = {**payload, "task_name": task_id, "task": task_id, "force_reload": bool(payload.get("force_reload", True))}
             return self._post("/api/vla/load_task", body, timeout_s=60.0)
+        if action == "mcap_eval_execute":
+            profile = str(payload.get("profile") or self._active_profile or "sim").strip().lower()
+            if profile == "real" and not bool(payload.get("confirm_real", False)):
+                raise SafetyError(
+                    409,
+                    "confirm_real_required",
+                    "在 real 实机 profile 下执行 MCAP 推理轨迹必须显式传入 confirm_real=true。",
+                )
         route_map: dict[str, tuple[str, float]] = {
             "infer": ("/api/vla/infer", 20.0),
             "start_infer": ("/api/vla/execute", 15.0),
             "stop_infer": ("/api/control/stop", 5.0),
             "offline_eval": ("/api/vla/mcap_eval_start", 20.0),
             "mcap_eval_stop": ("/api/vla/mcap_eval_stop", 6.0),
-            "mcap_dry_run": ("/api/vla/mcap_dry_run", 20.0),
+            "mcap_dry_run": ("/api/vla/mcap_dry_run", 125.0),
+            "datasets": ("/api/vla/datasets", 10.0),
+            "load_dataset": ("/api/vla/load_dataset", 20.0),
+            "episode": ("/api/vla/episode", 15.0),
+            "frame": ("/api/vla/frame", 15.0),
+            "mcap_channels": ("/api/vla/mcap_channels", 30.0),
+            "mcap_eval_result": ("/api/vla/mcap_eval_result", 15.0),
+            "mcap_eval_execute": ("/api/vla/mcap_eval_execute", 30.0),
+            "mcap_eval_execute_stop": ("/api/vla/mcap_eval_execute_stop", 6.0),
+            "raw_playback": ("/api/vla/raw_playback", 30.0),
         }
         if action not in route_map:
             raise SafetyError(400, "unsupported_policy_action", f"不支持的策略动作: {action}")
@@ -1088,6 +1115,89 @@ class R1ProBridgeConnector(RobotConnector):
         self.refresh_sync()
         return {"ok": True, "runtime": dict(self._code_wf_runtime), **res}
 
+    def fetch_head_pointcloud(self) -> dict[str, Any]:
+        """Pull live head 3D point cloud from pc10 `GET /api/pointcloud/head` (read-only)."""
+        ok, err = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            raise SafetyError(400, "r1pro_bridge_url_blocked", err)
+        try:
+            resp = self._http.get(f"{self.base_url}/api/pointcloud/head", timeout=5.0)
+        except Exception as exc:
+            raise SafetyError(502, "r1pro_bridge_unreachable", f"无法拉取 {self.base_url}/api/pointcloud/head: {exc}") from exc
+        if resp.status_code != 200:
+            raise SafetyError(502, "r1pro_head_pcd_failed", f"pc10 /api/pointcloud/head 返回 HTTP {resp.status_code}")
+        data = resp.json()
+        pcd = data.get("pointcloud") if isinstance(data.get("pointcloud"), dict) else data
+        pts = pcd.get("points") if isinstance(pcd.get("points"), list) else []
+        return {
+            "ok": bool(data.get("ok", True)),
+            "supported": True,
+            "pointcloud": {
+                "frame_id": str(pcd.get("frame_id") or "base_link"),
+                "topic": str(pcd.get("topic") or "/hdas/camera_head/depth/points"),
+                "points": pts,
+                "count": int(pcd.get("count") or len(pts)),
+                "age_s": _finite(pcd.get("age_s", 0.0)),
+                "data_source": "r1pro_bridge",
+            },
+        }
+
+    def list_pc10_native_library(self) -> dict[str, Any]:
+        """Extract pc10 native actions.json / sequences.json & live runtime from `/api/state` (read-only)."""
+        if not self._raw_state:
+            self.refresh_sync()
+        raw = self._raw_state if isinstance(self._raw_state, dict) else {}
+        raw_actions = raw.get("actions") if raw.get("actions") is not None else raw.get("actions_summary")
+        actions: list[dict[str, Any]] = []
+        if isinstance(raw_actions, list):
+            actions = [dict(a) for a in raw_actions if isinstance(a, dict)]
+        elif isinstance(raw_actions, dict):
+            for k, v in raw_actions.items():
+                if isinstance(v, dict):
+                    actions.append({"id": str(v.get("id") or k), "name": str(v.get("name") or k), **v})
+        raw_seqs = raw.get("sequences")
+        sequences: list[dict[str, Any]] = []
+        if isinstance(raw_seqs, list):
+            sequences = [dict(s) for s in raw_seqs if isinstance(s, dict)]
+        elif isinstance(raw_seqs, dict):
+            for k, v in raw_seqs.items():
+                if isinstance(v, dict):
+                    sequences.append({"id": str(v.get("id") or k), "name": str(v.get("name") or k), **v})
+        act_rt = raw.get("action_runtime") if isinstance(raw.get("action_runtime"), dict) else {"running": False}
+        seq_rt = raw.get("sequence_runtime") if isinstance(raw.get("sequence_runtime"), dict) else {"running": False}
+        return {
+            "ok": True,
+            "supported": True,
+            "connected": self._connected,
+            "source": "r1pro_bridge",
+            "actions": actions,
+            "sequences": sequences,
+            "action_runtime": dict(act_rt),
+            "sequence_runtime": dict(seq_rt),
+        }
+
+    def control_pc10_native_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"reload", "generate_templates", "save", "rename", "delete", "execute"}
+        if action not in allowed:
+            raise SafetyError(400, "invalid_native_action", f"不支持的 pc10 原生动作接口: {action}")
+        if action != "reload":
+            self._require_writable(f"pc10_native_action:{action}")
+        timeout_s = 30.0 if action == "execute" else 12.0
+        res = self._post(f"/api/actions/{action}", payload, timeout_s=timeout_s)
+        self.refresh_sync()
+        return {**res, "ok": bool(res.get("ok", True)), "library": self.list_pc10_native_library()}
+
+    def control_pc10_native_sequence(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"reload", "validate", "save", "rename", "delete", "run", "continue", "stop"}
+        if action not in allowed:
+            raise SafetyError(400, "invalid_native_sequence", f"不支持的 pc10 原生序列接口: {action}")
+        if action not in ("reload", "validate", "stop"):
+            self._require_writable(f"pc10_native_sequence:{action}")
+        timeout_s = 5.0 if action == "stop" else 15.0
+        res = self._post(f"/api/sequences/{action}", payload, timeout_s=timeout_s)
+        self.refresh_sync()
+        return {**res, "ok": bool(res.get("ok", True)), "library": self.list_pc10_native_library()}
+
     def safe_stop(self, reason: str) -> None:
         """Lease-free immediate stop: halts BOTH upper-body control & mobile chassis."""
         self.last_local_stop_reason = reason
@@ -1110,9 +1220,12 @@ class R1ProBridgeConnector(RobotConnector):
             "state": f"GET {self.base_url}/api/state",
             "snapshot_jpeg": f"GET {self.base_url}/snapshot/{{key}}",
             "camera_mjpeg": f"GET {self.base_url}/stream/{{key}}",
+            "pointcloud_head": f"GET {self.base_url}/api/pointcloud/head",
             "joint_targets": f"POST {self.base_url}/api/control/joint_targets (X-Control-Token)",
             "navigation": f"POST {self.base_url}/api/navigation/{{mode|goal|cancel|clear-global-costmap|emergency_stop}}",
             "vision": f"POST {self.base_url}/api/vision/* & /api/recognition/* & /api/aruco/*",
             "code_workflows": f"POST {self.base_url}/api/code_workflows/{{run|stop|reload}}",
-            "vla": f"POST {self.base_url}/api/vla/{{connect|load_task|infer|execute|mcap_eval_start}}",
+            "native_actions": f"POST {self.base_url}/api/actions/{{reload|generate_templates|save|rename|delete|execute}}",
+            "native_sequences": f"POST {self.base_url}/api/sequences/{{reload|validate|save|rename|delete|run|continue|stop}}",
+            "vla": f"POST {self.base_url}/api/vla/{{connect|load_task|infer|execute|datasets|load_dataset|episode|frame|mcap_channels|mcap_dry_run|mcap_eval_start|mcap_eval_stop|mcap_eval_result|mcap_eval_execute|mcap_eval_execute_stop|raw_playback}}",
         }

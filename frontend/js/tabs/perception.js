@@ -84,6 +84,27 @@ export function initPerceptionTab(container) {
           </div>
         </div>
 
+        <!-- Head Live 3D Pointcloud Preview (GET /api/pointcloud/head) -->
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header" style="margin-bottom:8px; padding-bottom:6px; flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span class="card-title" style="font-size:13px;">头部实时点云预览 (Head 3D Pointcloud)</span>
+              <span class="badge badge-no_result" id="headPcdBadge">未拉取</span>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <select id="headPcdViewSelect" class="select-clean" aria-label="点云投影视角" style="font-size:11px; padding:2px 6px;">
+                <option value="top">俯视 X-Y (Top)</option>
+                <option value="side">侧视 X-Z (Side)</option>
+              </select>
+              <button type="button" class="btn btn-sm btn-primary" id="btnFetchHeadPcd" title="从 pc10 GET /api/pointcloud/head 拉取最新头部点云（只读免 Lease）">↻ 拉取实时点云</button>
+            </div>
+          </div>
+          <canvas id="headPcdCanvas" style="width:100%; height:176px; display:block; background:#0b1220; border-radius:var(--radius-sm); border:1px solid var(--border);"></canvas>
+          <div id="headPcdMeta" style="margin-top:6px; font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">
+            点击「拉取实时点云」预览头部深度相机 <code>base_link</code> 3D 点云投影（只读操作，无需 Lease）。
+          </div>
+        </div>
+
         <!-- Perception Event Logs -->
         <div class="card" style="margin-bottom:0;">
           <div class="card-header" style="margin-bottom:8px; padding-bottom:6px;">
@@ -736,6 +757,128 @@ export function initPerceptionTab(container) {
     }
   }
 
+  // Head Live 3D Pointcloud Preview (`GET /api/pointcloud/head`)
+  const headPcdCanvas = container.querySelector("#headPcdCanvas");
+  const headPcdBadge = container.querySelector("#headPcdBadge");
+  const headPcdMeta = container.querySelector("#headPcdMeta");
+  const headPcdViewSelect = container.querySelector("#headPcdViewSelect");
+  let lastHeadPcd = null;
+
+  function renderHeadPointcloud(pcd) {
+    lastHeadPcd = pcd;
+    if (!headPcdCanvas) return;
+    const rect = headPcdCanvas.getBoundingClientRect();
+    const cssW = Math.max(260, Math.round(rect.width || 480));
+    const cssH = 176;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    headPcdCanvas.width = Math.round(cssW * dpr);
+    headPcdCanvas.height = Math.round(cssH * dpr);
+    const pctx = headPcdCanvas.getContext("2d");
+    if (!pctx) return;
+    pctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    pctx.fillStyle = "#0b1220";
+    pctx.fillRect(0, 0, cssW, cssH);
+
+    const pts = Array.isArray(pcd?.points) ? pcd.points : [];
+    const viewMode = headPcdViewSelect?.value || "top";
+    if (!pts.length) {
+      pctx.fillStyle = "#94a3b8";
+      pctx.font = "500 12px ui-sans-serif, system-ui, sans-serif";
+      pctx.textAlign = "center";
+      pctx.fillText("暂无点云数据（点击右上「拉取实时点云」）", cssW * 0.5, cssH * 0.5 + 4);
+      return;
+    }
+
+    // Compute bounds in selected projection (top: X-Y colored by Z; side: X-Z colored by Y)
+    let minH = Infinity, maxH = -Infinity, minV = Infinity, maxV = -Infinity, minC = Infinity, maxC = -Infinity;
+    for (const pt of pts) {
+      if (!Array.isArray(pt) || pt.length < 3) continue;
+      const [x, y, z] = pt;
+      const hCoord = x;
+      const vCoord = viewMode === "side" ? z : y;
+      const cVal = viewMode === "side" ? y : z;
+      if (!Number.isFinite(hCoord) || !Number.isFinite(vCoord) || !Number.isFinite(cVal)) continue;
+      if (hCoord < minH) minH = hCoord;
+      if (hCoord > maxH) maxH = hCoord;
+      if (vCoord < minV) minV = vCoord;
+      if (vCoord > maxV) maxV = vCoord;
+      if (cVal < minC) minC = cVal;
+      if (cVal > maxC) maxC = cVal;
+    }
+    const padL = 36, padR = 14, padT = 14, padB = 22;
+    const plotW = Math.max(40, cssW - padL - padR);
+    const plotH = Math.max(40, cssH - padT - padB);
+    const spanH = Math.max(0.15, (maxH - minH) * 1.15);
+    const spanV = Math.max(0.15, (maxV - minV) * 1.15);
+    const midH = (minH + maxH) * 0.5;
+    const midV = (minV + maxV) * 0.5;
+    const loH = midH - spanH * 0.5;
+    const loV = midV - spanV * 0.5;
+    const spanC = Math.max(0.05, maxC - minC);
+
+    // Subtle coordinate grid
+    pctx.strokeStyle = "rgba(148,163,184,0.18)";
+    pctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const gx = padL + (plotW * i) / 4;
+      const gy = padT + (plotH * i) / 4;
+      pctx.beginPath(); pctx.moveTo(gx, padT); pctx.lineTo(gx, padT + plotH); pctx.stroke();
+      pctx.beginPath(); pctx.moveTo(padL, gy); pctx.lineTo(padL + plotW, gy); pctx.stroke();
+    }
+
+    // Points colored by height/lateral spectrum
+    for (const pt of pts) {
+      if (!Array.isArray(pt) || pt.length < 3) continue;
+      const [x, y, z] = pt;
+      const hCoord = x;
+      const vCoord = viewMode === "side" ? z : y;
+      const cVal = viewMode === "side" ? y : z;
+      const px = padL + ((hCoord - loH) / spanH) * plotW;
+      const py = padT + (1 - (vCoord - loV) / spanV) * plotH;
+      const t = Math.max(0, Math.min(1, (cVal - minC) / spanC));
+      const hue = Math.round(205 - t * 175); // cyan -> teal -> amber -> orange
+      pctx.fillStyle = `hsl(${hue}, 88%, 60%)`;
+      pctx.fillRect(px - 1.5, py - 1.5, 3, 3);
+    }
+
+    // Axis annotations
+    pctx.fillStyle = "#94a3b8";
+    pctx.font = "500 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    pctx.textAlign = "left";
+    pctx.fillText(`X: ${minH.toFixed(2)}..${maxH.toFixed(2)}m`, padL, cssH - 6);
+    pctx.textAlign = "right";
+    pctx.fillText(viewMode === "side" ? `Z: ${minV.toFixed(2)}..${maxV.toFixed(2)}m (色=Y)` : `Y: ${minV.toFixed(2)}..${maxV.toFixed(2)}m (色=Z)`, cssW - padR, cssH - 6);
+  }
+
+  headPcdViewSelect?.addEventListener("change", () => renderHeadPointcloud(lastHeadPcd));
+  container.querySelector("#btnFetchHeadPcd")?.addEventListener("click", async () => {
+    try {
+      const res = await api.fetchHeadPointcloud();
+      if (!res?.ok || !res.pointcloud) {
+        if (headPcdBadge) {
+          headPcdBadge.textContent = "不支持 / 无数据";
+          headPcdBadge.className = "badge badge-no_result";
+        }
+        notify(res?.message || "当前机器人未提供头部点云数据", "info");
+        return;
+      }
+      const pcd = res.pointcloud;
+      renderHeadPointcloud(pcd);
+      if (headPcdBadge) {
+        headPcdBadge.textContent = `${pcd.count || (pcd.points || []).length} pts · ${pcd.frame_id || "base_link"}`;
+        headPcdBadge.className = "badge badge-passed";
+      }
+      if (headPcdMeta) {
+        const srcTag = pcd.data_source === "synthetic_mock" ? "synthetic_mock (离线模拟)" : "r1pro_bridge (pc10 实机)";
+        headPcdMeta.textContent = `frame=${pcd.frame_id || "base_link"} | topic=${pcd.topic || "--"} | count=${pcd.count || 0} | age=${Number(pcd.age_s || 0).toFixed(2)}s | source=${srcTag}`;
+      }
+      notify(`已拉取头部 3D 点云 (${pcd.count || (pcd.points || []).length} 点)`, "success");
+    } catch (err) {
+      notify(`拉取头部点云失败: ${err.message}`, "error");
+    }
+  });
+
   // Only poll mock camera frames while Perception tab is active & visible (prevents background polling leak!)
   refreshTimer = setInterval(refreshVisibleFrames, 1200);
 
@@ -755,6 +898,12 @@ export function initPerceptionTab(container) {
       if (currentRobotId !== desc.id) {
         currentRobotId = desc.id;
         useLiveMjpeg = false;
+        lastHeadPcd = null;
+        if (headPcdBadge) {
+          headPcdBadge.textContent = "未拉取";
+          headPcdBadge.className = "badge badge-no_result";
+        }
+        renderHeadPointcloud(null);
         if (mjpegBtn) {
           mjpegBtn.textContent = "视频流: 单帧轮询";
           mjpegBtn.style.background = "";

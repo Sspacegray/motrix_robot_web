@@ -146,6 +146,68 @@ export function initPolicyTab(container) {
             </div>
           </div>
         </div>
+
+        <!-- VLA Dataset / MCAP Browser, Eval Execution & Raw Playback (pc10 Full Parity) -->
+        <div class="card" style="margin-bottom:0;">
+          <div class="card-header" style="margin-bottom:8px; flex-wrap:wrap; gap:8px;">
+            <span class="card-title">VLA 数据集 / MCAP 通道浏览、评测执行与原始回放</span>
+            <span class="badge badge-info">pc10 完整对接</span>
+          </div>
+          <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+            数据集扫描、Episode/逐帧检查、MCAP 通道与评测结果读取均为<strong>只读免 Lease</strong>；执行 MCAP 评测轨迹在 <code>real</code> 实机模式下强制要求勾选 <code>confirm_real</code>，急停按钮免 Lease。
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1fr 100px; gap:8px; margin-bottom:8px;">
+            <input type="text" id="vlaDatasetPath" class="form-input" value="/data/vla_datasets/r1pro_water_tap_mcap_20261120" placeholder="数据集路径 (dataset_path)" style="padding:5px 8px; font-family:var(--font-mono); font-size:11px;">
+            <select id="vlaDatasetFormat" class="form-select" aria-label="数据集格式" style="padding:5px 6px; font-family:var(--font-mono); font-size:11px;">
+              <option value="mcap">mcap</option>
+              <option value="lerobot">lerobot</option>
+            </select>
+          </div>
+
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+            <button type="button" class="btn btn-sm" id="btnVlaScanDatasets">扫描数据集</button>
+            <button type="button" class="btn btn-sm" id="btnVlaLoadDataset">加载索引</button>
+            <button type="button" class="btn btn-sm" id="btnVlaMcapChannels">MCAP 通道</button>
+            <button type="button" class="btn btn-sm" id="btnVlaMcapDryRun" title="调用 pc10 /api/vla/mcap_dry_run（长耗时推理预检，需 Lease）">MCAP Dry-Run</button>
+            <button type="button" class="btn btn-sm" id="btnVlaEvalResult">读取评测结果</button>
+          </div>
+          <div id="vlaDatasetListChips" style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;"></div>
+
+          <div style="display:grid; grid-template-columns: 88px 88px 1fr 1fr; gap:6px; align-items:end; margin-bottom:10px; background:var(--bg-subtle); padding:8px; border-radius:var(--radius-sm); border:1px solid var(--border);">
+            <div>
+              <label class="form-label" for="vlaEpisodeIdx" style="font-size:10px;">Episode #</label>
+              <input type="number" id="vlaEpisodeIdx" class="form-input" value="0" min="0" step="1" style="padding:4px 6px; font-family:var(--font-mono); font-size:11px;">
+            </div>
+            <div>
+              <label class="form-label" for="vlaFrameIdx" style="font-size:10px;">Frame #</label>
+              <input type="number" id="vlaFrameIdx" class="form-input" value="0" min="0" step="1" style="padding:4px 6px; font-family:var(--font-mono); font-size:11px;">
+            </div>
+            <button type="button" class="btn btn-sm" id="btnVlaLoadEpisode">读取 Episode</button>
+            <button type="button" class="btn btn-sm" id="btnVlaLoadFrame">逐帧检查</button>
+          </div>
+
+          <div style="background:var(--bg-subtle); padding:8px 10px; border-radius:var(--radius-sm); border:1px solid var(--border); margin-bottom:8px;">
+            <div style="display:grid; grid-template-columns: 92px 1fr; gap:8px; margin-bottom:6px;">
+              <select id="vlaExecProfile" class="form-select" aria-label="轨迹执行 Profile" style="padding:4px 6px; font-family:var(--font-mono); font-size:11px;">
+                <option value="sim">sim</option>
+                <option value="real">real (实机)</option>
+              </select>
+              <input type="text" id="vlaExecSchema" class="form-input" value="upper_body_20" placeholder="execution_schema (如 upper_body_20 / server)" style="padding:4px 8px; font-family:var(--font-mono); font-size:11px;">
+            </div>
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:11px; color:#b45309; cursor:pointer; margin-bottom:8px;">
+              <input type="checkbox" id="vlaConfirmRealChk" style="accent-color:var(--danger);">
+              <span>确认在 <strong>real 实机 profile</strong> 下执行 MCAP 轨迹 (<code>confirm_real=true</code>)</span>
+            </label>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnVlaEvalExecute">执行评测轨迹</button>
+              <button type="button" class="btn btn-sm" id="btnVlaRawPlayback">原始轨迹回放</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btnVlaExecStop" title="免 Lease 立即停止 MCAP 评测轨迹执行">急停回放/执行</button>
+            </div>
+          </div>
+
+          <pre id="vlaBrowserOutput" class="terminal-logs" style="height:142px; font-size:11px;">点击「扫描数据集」或「读取评测结果」（只读免 Lease）开始浏览 VLA 数据集与 MCAP 通道...</pre>
+        </div>
       </div>
 
       <!-- Right Column: Offline Replay, Episode Tagging & Loop Registry -->
@@ -618,6 +680,190 @@ export function initPolicyTab(container) {
       notify("已向 Edge 发送 /v1/reset，safe_stop 锁存已解除", "success");
     } catch (err) {
       notify(`解除 Edge 锁存失败: ${err.message}`, "error");
+    }
+  });
+
+  // VLA Dataset / Episode / Frame / MCAP Channels / Eval Execute / Raw Playback (pc10 Full Parity)
+  const vlaOutEl = container.querySelector("#vlaBrowserOutput");
+  const vlaChipsEl = container.querySelector("#vlaDatasetListChips");
+  const getVlaDatasetArgs = () => ({
+    dataset_path: container.querySelector("#vlaDatasetPath")?.value.trim() || "",
+    dataset_format: container.querySelector("#vlaDatasetFormat")?.value || "mcap",
+    episode_index: Math.max(0, parseInt(container.querySelector("#vlaEpisodeIdx")?.value || "0", 10) || 0),
+    frame_index: Math.max(0, parseInt(container.querySelector("#vlaFrameIdx")?.value || "0", 10) || 0),
+  });
+  const showVlaOutput = (label, data) => {
+    if (!vlaOutEl) return;
+    const body = typeof data === "string" ? data : JSON.stringify(data, null, 2);
+    vlaOutEl.textContent = `[${label}]\n${body}`;
+  };
+
+  container.querySelector("#btnVlaScanDatasets")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPolicy("datasets", {});
+      showVlaOutput("datasets (read-only)", res);
+      const list = Array.isArray(res?.datasets) ? res.datasets : [];
+      if (vlaChipsEl) {
+        vlaChipsEl.innerHTML = list.map((d) =>
+          `<button type="button" class="btn btn-sm vla-ds-chip" data-path="${escapeHtml(d.path || d.name || "")}" data-fmt="${escapeHtml(d.format || "mcap")}" style="font-size:10px; padding:2px 7px; font-family:var(--font-mono);">${escapeHtml(d.name || d.path)} (${escapeHtml(d.format || "mcap")})</button>`
+        ).join("");
+        vlaChipsEl.querySelectorAll(".vla-ds-chip").forEach((chip) => {
+          chip.addEventListener("click", () => {
+            const pathInput = container.querySelector("#vlaDatasetPath");
+            const fmtSelect = container.querySelector("#vlaDatasetFormat");
+            if (pathInput) pathInput.value = chip.dataset.path || "";
+            if (fmtSelect && chip.dataset.fmt) fmtSelect.value = chip.dataset.fmt;
+          });
+        });
+      }
+      notify(`已扫描到 ${list.length} 个 VLA 数据集`, "success");
+    } catch (err) {
+      showVlaOutput("datasets error", err.message);
+      notify(`扫描数据集失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaLoadDataset")?.addEventListener("click", async () => {
+    const args = getVlaDatasetArgs();
+    try {
+      const res = await api.controlPolicy("load_dataset", {
+        dataset_path: args.dataset_path,
+        dataset_format: args.dataset_format,
+      });
+      showVlaOutput("load_dataset (read-only)", res);
+      notify("已加载 VLA 数据集索引", "success");
+    } catch (err) {
+      showVlaOutput("load_dataset error", err.message);
+      notify(`加载数据集索引失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaMcapChannels")?.addEventListener("click", async () => {
+    const args = getVlaDatasetArgs();
+    try {
+      const res = await api.controlPolicy("mcap_channels", { dataset_path: args.dataset_path });
+      showVlaOutput("mcap_channels (read-only)", res);
+      const files = Array.isArray(res?.files) ? res.files : [];
+      notify(`已读取 ${files.length} 个 MCAP 文件通道清单`, "success");
+    } catch (err) {
+      showVlaOutput("mcap_channels error", err.message);
+      notify(`读取 MCAP 通道失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaMcapDryRun")?.addEventListener("click", async () => {
+    const args = getVlaDatasetArgs();
+    try {
+      showVlaOutput("mcap_dry_run", "正在执行 MCAP Dry-Run（实机 CUDA/VLA 推理可能需数十秒）...");
+      const res = await api.controlPolicy("mcap_dry_run", {
+        dataset_path: args.dataset_path,
+        dataset_format: args.dataset_format,
+        episode_index: args.episode_index,
+      });
+      showVlaOutput("mcap_dry_run", res);
+      renderPolicy(await api.getState());
+      notify("MCAP Dry-Run 完成", "success");
+    } catch (err) {
+      showVlaOutput("mcap_dry_run error", err.message);
+      notify(`MCAP Dry-Run 失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaLoadEpisode")?.addEventListener("click", async () => {
+    const args = getVlaDatasetArgs();
+    try {
+      const res = await api.controlPolicy("episode", {
+        dataset_path: args.dataset_path,
+        dataset_format: args.dataset_format,
+        episode_index: args.episode_index,
+      });
+      showVlaOutput(`episode #${args.episode_index} (read-only)`, res);
+      notify(`已读取 Episode #${args.episode_index}`, "success");
+    } catch (err) {
+      showVlaOutput("episode error", err.message);
+      notify(`读取 Episode 失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaLoadFrame")?.addEventListener("click", async () => {
+    const args = getVlaDatasetArgs();
+    try {
+      const res = await api.controlPolicy("frame", args);
+      showVlaOutput(`ep#${args.episode_index} frame#${args.frame_index} (read-only)`, res);
+      notify(`已读取第 ${args.frame_index} 帧数据`, "success");
+    } catch (err) {
+      showVlaOutput("frame error", err.message);
+      notify(`逐帧检查失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaEvalResult")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPolicy("mcap_eval_result", {});
+      showVlaOutput("mcap_eval_result (read-only)", res);
+      notify("已读取最新 MCAP 离线评测结果", "success");
+    } catch (err) {
+      showVlaOutput("mcap_eval_result error", err.message);
+      notify(`读取评测结果失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaEvalExecute")?.addEventListener("click", async () => {
+    const profile = container.querySelector("#vlaExecProfile")?.value || "sim";
+    const execution_schema = container.querySelector("#vlaExecSchema")?.value.trim() || "upper_body_20";
+    const confirm_real = Boolean(container.querySelector("#vlaConfirmRealChk")?.checked);
+    const speed_scale = parseFloat(container.querySelector("#policySpeedInput")?.value || "0.35") || 0.35;
+    if (profile === "real" && !confirm_real) {
+      notify("real 实机模式执行 MCAP 轨迹前，必须先勾选 confirm_real 确认框！", "error");
+      return;
+    }
+    try {
+      const res = await api.controlPolicy("mcap_eval_execute", {
+        profile,
+        execution_schema,
+        speed_scale,
+        confirm_real,
+      });
+      showVlaOutput("mcap_eval_execute", res);
+      renderPolicy(await api.getState());
+      notify(res?.message || `已启动 MCAP 评测轨迹执行 (${profile})`, "success");
+    } catch (err) {
+      showVlaOutput("mcap_eval_execute error", err.message);
+      notify(`执行评测轨迹失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaRawPlayback")?.addEventListener("click", async () => {
+    const args = getVlaDatasetArgs();
+    const profile = container.querySelector("#vlaExecProfile")?.value || "sim";
+    const action_schema = container.querySelector("#vlaExecSchema")?.value.trim() || "upper_body_20";
+    const speed_scale = parseFloat(container.querySelector("#policySpeedInput")?.value || "0.5") || 0.5;
+    try {
+      const res = await api.controlPolicy("raw_playback", {
+        dataset_path: args.dataset_path,
+        dataset_format: args.dataset_format,
+        episode_index: args.episode_index,
+        profile,
+        action_schema,
+        speed_scale,
+      });
+      showVlaOutput("raw_playback", res);
+      notify(res?.message || "已启动原始轨迹回放", "success");
+    } catch (err) {
+      showVlaOutput("raw_playback error", err.message);
+      notify(`原始轨迹回放失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnVlaExecStop")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPolicy("mcap_eval_execute_stop", {});
+      showVlaOutput("mcap_eval_execute_stop (lease-free)", res);
+      renderPolicy(await api.getState());
+      notify("已下发急停 MCAP 轨迹执行/回放指令（免 Lease）", "info");
+    } catch (err) {
+      showVlaOutput("mcap_eval_execute_stop error", err.message);
+      notify(`急停回放/执行失败: ${err.message}`, "error");
     }
   });
 

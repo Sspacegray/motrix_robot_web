@@ -140,6 +140,29 @@ class RobotConnector(ABC):
         """Execute/stop/reload a site code_workflow (run | stop | reload)."""
         return {"ok": False, "message": f"code_workflow '{action}' not supported by this connector."}
 
+    def fetch_head_pointcloud(self) -> dict[str, Any]:
+        """Fetch live head 3D point cloud snapshot (`GET /api/pointcloud/head`, read-only)."""
+        return {"ok": False, "supported": False, "pointcloud": None, "message": "当前连接器不支持头部实时点云预览。"}
+
+    def list_pc10_native_library(self) -> dict[str, Any]:
+        """List upstream pc10 native actions.json / sequences.json & runtime state (read-only)."""
+        return {
+            "ok": True,
+            "supported": False,
+            "actions": [],
+            "sequences": [],
+            "action_runtime": {"running": False},
+            "sequence_runtime": {"running": False},
+        }
+
+    def control_pc10_native_action(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Passthrough to pc10 `/api/actions/{reload|generate_templates|save|rename|delete|execute}`."""
+        return {"ok": False, "message": f"当前连接器不支持原生动作接口: {action}"}
+
+    def control_pc10_native_sequence(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Passthrough to pc10 `/api/sequences/{reload|validate|save|rename|delete|run|continue|stop}`."""
+        return {"ok": False, "message": f"当前连接器不支持原生序列接口: {action}"}
+
     def start_background(self) -> None:
         """Start optional async polling / websocket background loop."""
 

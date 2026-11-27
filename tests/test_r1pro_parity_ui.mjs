@@ -69,3 +69,40 @@ test("Live /map pull, FoundationPose asset selector, EE axial step & control_pro
   assert.match(diag, /id="diagControlProfileSelect"/);
   assert.match(diag, /id="btnDiagSwitchProfile"/);
 });
+
+test("Head 3D pointcloud, VLA dataset/MCAP browser & pc10 native actions/sequences passthrough are wired", async () => {
+  const apiJs = await readFile(new URL("../frontend/js/api.js", import.meta.url), "utf8");
+  const perc = await readFile(new URL("../frontend/js/tabs/perception.js", import.meta.url), "utf8");
+  const pol = await readFile(new URL("../frontend/js/tabs/policy.js", import.meta.url), "utf8");
+  const acts = await readFile(new URL("../frontend/js/tabs/actions.js", import.meta.url), "utf8");
+
+  assert.match(apiJs, /fetchHeadPointcloud\(/);
+  assert.match(apiJs, /getPc10NativeLibrary\(/);
+  assert.match(apiJs, /controlPc10NativeAction\(/);
+  assert.match(apiJs, /controlPc10NativeSequence\(/);
+
+  assert.match(perc, /id="headPcdCanvas"/);
+  assert.match(perc, /id="btnFetchHeadPcd"/);
+  assert.match(perc, /api\.fetchHeadPointcloud\(\)/);
+
+  assert.match(pol, /id="vlaDatasetPath"/);
+  assert.match(pol, /id="btnVlaScanDatasets"/);
+  assert.match(pol, /id="btnVlaMcapChannels"/);
+  assert.match(pol, /id="btnVlaMcapDryRun"/);
+  assert.match(pol, /id="btnVlaLoadEpisode"/);
+  assert.match(pol, /id="btnVlaLoadFrame"/);
+  assert.match(pol, /id="btnVlaEvalResult"/);
+  assert.match(pol, /id="vlaConfirmRealChk"/);
+  assert.match(pol, /id="btnVlaEvalExecute"/);
+  assert.match(pol, /id="btnVlaRawPlayback"/);
+  assert.match(pol, /id="btnVlaExecStop"/);
+
+  assert.match(acts, /id="btnNativeRefresh"/);
+  assert.match(acts, /id="btnNativeGenTemplates"/);
+  assert.match(acts, /id="btnNativeSeqContinue"/);
+  assert.match(acts, /id="btnNativeSeqStop"/);
+  assert.match(acts, /id="nativeSequencesList"/);
+  assert.match(acts, /id="nativeActionsList"/);
+  assert.match(acts, /id="pushNativeActionBtn"/);
+  assert.match(acts, /id="pushNativeSeqBtn"/);
+});

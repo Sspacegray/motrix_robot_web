@@ -1275,6 +1275,12 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         conn, _ = ctx.get_robot(robot_id)
         return conn.match_recognition_assets(str(body.get("prompt") or ""), int(body.get("limit") or 8))
 
+    @app.get("/api/robots/{robot_id}/perception/head-pointcloud")
+    def get_head_pointcloud(robot_id: str) -> dict[str, Any]:
+        """Read-only snapshot of live head 3D point cloud (`GET /api/pointcloud/head`)."""
+        conn, _ = ctx.get_robot(robot_id)
+        return conn.fetch_head_pointcloud()
+
     # ---- Perception (Cameras, Head Depth, Strict 3-step YOLO->Latch->FoundationPose, ArUco) ----
     @app.post("/api/robots/{robot_id}/perception/{action}")
     def perception_action(robot_id: str, action: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1287,13 +1293,49 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             gate.require_control_authority(conn.get_observation())
         return conn.control_perception(action, body or {})
 
-    # ---- Policy, Dynamic Checkpoints, Offline Replay, Episode Tagging ----
+    # ---- Policy, Dynamic Checkpoints, Offline Replay, Dataset/MCAP Browser, Episode Tagging ----
     @app.post("/api/robots/{robot_id}/policy/{action}")
     def policy_action(robot_id: str, action: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         conn, gate = ctx.get_robot(robot_id)
-        if action not in ("stop_infer", "mcap_eval_stop", "capture_cancel"):
+        readonly_vla = {
+            "datasets",
+            "load_dataset",
+            "episode",
+            "frame",
+            "mcap_channels",
+            "mcap_eval_result",
+        }
+        stop_vla = {
+            "stop_infer",
+            "mcap_eval_stop",
+            "mcap_eval_execute_stop",
+            "capture_cancel",
+        }
+        if action not in readonly_vla | stop_vla:
             gate.require_control_authority(conn.get_observation())
         return conn.control_policy(action, body or {})
+
+    # ---- pc10 Native Actions & Sequences Direct Passthrough (`actions.json` / `sequences.json`) ----
+    @app.get("/api/robots/{robot_id}/r1pro-native/library")
+    def get_r1pro_native_library(robot_id: str) -> dict[str, Any]:
+        """Read-only fetch of pc10 native actions.json / sequences.json & live runtime."""
+        conn, _ = ctx.get_robot(robot_id)
+        return conn.list_pc10_native_library()
+
+    @app.post("/api/robots/{robot_id}/r1pro-native/actions/{action}")
+    def r1pro_native_action(robot_id: str, action: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        if action != "reload":
+            gate.require_control_authority(conn.get_observation())
+        return conn.control_pc10_native_action(action, body or {})
+
+    @app.post("/api/robots/{robot_id}/r1pro-native/sequences/{action}")
+    def r1pro_native_sequence(robot_id: str, action: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        # `reload` and `validate` are read-only; `stop` is ALWAYS lease-free for immediate halt.
+        if action not in ("reload", "validate", "stop"):
+            gate.require_control_authority(conn.get_observation())
+        return conn.control_pc10_native_sequence(action, body or {})
 
     # ---- Fault Injection (Mock Interlock Drills) ----
     @app.post("/api/robots/{robot_id}/faults/{fault_type}")
