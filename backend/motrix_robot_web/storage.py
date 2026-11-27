@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .robust_nav_bridge import sanitize_road_network, sanitize_zones
 from .safety import utc_iso
 from .schemas import AtomicAction, ExecutionJob, JobStep, LoopRecord, MapEditOverlay, NavWaypoint, WorkflowDefinition, WorkflowStep
 
@@ -444,6 +445,8 @@ class LocalStore:
         self.loop_path = self.data_dir / "loop_records.json"
         self.waypoints_path = self.data_dir / "waypoints.json"
         self.map_edits_path = self.data_dir / "map_edits.json"
+        self.road_networks_path = self.data_dir / "road_networks.json"
+        self.zones_path = self.data_dir / "zones.json"
 
         self.actions: dict[str, AtomicAction] = {}
         self.workflows: dict[str, WorkflowDefinition] = {}
@@ -451,6 +454,8 @@ class LocalStore:
         self.loop_records: dict[str, LoopRecord] = {}
         self.waypoints: dict[str, NavWaypoint] = {}
         self.map_edits: dict[str, MapEditOverlay] = {}
+        self.road_networks: dict[str, dict[str, Any]] = {}
+        self.zones: dict[str, list[dict[str, Any]]] = {}
         self._load_or_seed()
 
     def _load_or_seed(self) -> None:
@@ -535,6 +540,22 @@ class LocalStore:
             except Exception:
                 self.map_edits = {}
 
+        if self.road_networks_path.exists():
+            try:
+                raw = json.loads(self.road_networks_path.read_text(encoding="utf-8"))
+                for mid, rn in (raw.get("road_networks") or {}).items():
+                    self.road_networks[str(mid)] = sanitize_road_network(rn)
+            except Exception:
+                self.road_networks = {}
+
+        if self.zones_path.exists():
+            try:
+                raw = json.loads(self.zones_path.read_text(encoding="utf-8"))
+                for mid, zlist in (raw.get("zones_by_map") or {}).items():
+                    self.zones[str(mid)] = sanitize_zones({"zones": zlist})
+            except Exception:
+                self.zones = {}
+
     def _save_actions(self) -> None:
         payload = {"version": 2, "actions": [a.model_dump() for a in self.actions.values()]}
         _atomic_write_json(self.actions_path, payload)
@@ -559,6 +580,14 @@ class LocalStore:
     def _save_map_edits(self) -> None:
         payload = {"version": 1, "overlays": [ov.model_dump() for ov in self.map_edits.values()]}
         _atomic_write_json(self.map_edits_path, payload)
+
+    def _save_road_networks(self) -> None:
+        payload = {"version": 1, "road_networks": self.road_networks}
+        _atomic_write_json(self.road_networks_path, payload)
+
+    def _save_zones(self) -> None:
+        payload = {"version": 1, "zones_by_map": self.zones}
+        _atomic_write_json(self.zones_path, payload)
 
     # ---- Actions ----
     def list_actions(self, robot_id: str | None = None) -> list[AtomicAction]:
@@ -918,3 +947,33 @@ class LocalStore:
             del self.map_edits[mid]
             self._save_map_edits()
         return MapEditOverlay(map_id=mid, denoise_level=1, virtual_walls=[], erase_strokes=[], updated_at=utc_iso())
+
+    # ---- Robust-Nav P0+P1 Road Networks (Straight + Cubic Bezier) & Semantic Zones ----
+    def get_road_network(self, map_id: str) -> dict[str, Any]:
+        mid = str(map_id or "fast_slam_20260914").strip()
+        existing = self.road_networks.get(mid)
+        if existing is not None:
+            return dict(existing)
+        return {"map_frame": "map", "nodes": [], "edges": []}
+
+    def save_road_network(self, map_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        mid = str(map_id or "").strip()
+        if not mid:
+            raise ValueError("map_id is required")
+        clean = sanitize_road_network(payload)
+        self.road_networks[mid] = clean
+        self._save_road_networks()
+        return clean
+
+    def get_zones(self, map_id: str) -> list[dict[str, Any]]:
+        mid = str(map_id or "fast_slam_20260914").strip()
+        return list(self.zones.get(mid, []))
+
+    def save_zones(self, map_id: str, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        mid = str(map_id or "").strip()
+        if not mid:
+            raise ValueError("map_id is required")
+        clean = sanitize_zones(payload)
+        self.zones[mid] = clean
+        self._save_zones()
+        return clean

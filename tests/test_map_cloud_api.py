@@ -17,9 +17,17 @@ def test_r1_map_metadata_exposes_fast_slam_hd_mx_map_and_robust_slam_without_lea
         assert payload["pointcloud"]["point_count"] == 981005
         assert "离线静态地图" in payload["pointcloud"]["label"]
 
-        # Map catalog includes Fast-SLAM Plus HD map, pc10 mx_map, and Robust-SLAM comparison map
+        # Map catalog includes Fast-SLAM Plus HD map, pc10 mx_map, Robust-SLAM comparison map, and 7-floor HD garage floors
         map_ids = [m["id"] for m in payload["maps"]]
-        assert map_ids == ["fast_slam_20260914", "mx_map", "r1pro_20260918"]
+        assert map_ids[:3] == ["fast_slam_20260914", "mx_map", "r1pro_20260918"]
+        assert map_ids == [
+            "fast_slam_20260914",
+            "mx_map",
+            "r1pro_20260918",
+            "parking_hd_1f",
+            "parking_hd_2f",
+            "parking_hd_3f",
+        ]
         mx = payload["maps"][1]
         assert mx["image_url"] == "/assets/mx_map.png"
         assert mx["pointcloud"]["source"] == "mock_from_occupancy"
@@ -34,6 +42,9 @@ def test_r1_map_metadata_exposes_fast_slam_hd_mx_map_and_robust_slam_without_lea
         assert client.get("/assets/mx_map.png").status_code == 200
         assert client.get("/assets/mx_map.yaml").status_code == 200
         assert client.get("/assets/maps/r1pro_20260918/r1pro_map.pcd").status_code == 200
+        for fid in (1, 2, 3):
+            assert client.get(f"/assets/maps/parking_hd/floor_{fid}_hd.png").status_code == 200
+            assert client.get(f"/assets/maps/parking_hd/floor_{fid}_hd.yaml").status_code == 200
 
         # Reading maps never acquires lease
         state = client.get("/api/robots/r1pro-mock/state").json()

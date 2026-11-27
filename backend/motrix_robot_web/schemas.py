@@ -180,6 +180,20 @@ class NavigationState(BaseModel):
     chassis_vel: dict[str, float] = Field(default_factory=lambda: {"vx": 0.0, "vy": 0.0, "omega": 0.0})
     path_points: list[list[float]] = Field(default_factory=list)
     path_source: str = ""
+    # Robust-Nav P0+P1 unified telemetry extensions
+    controller_type: Literal["mppi", "mpc", "pure_pursuit_ff"] = "mppi"
+    routing_mode: Literal["FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"] = "ROADMAP_HYBRID"
+    predictive_dynamic_cbf: bool = True
+    recovery_enabled: bool = True
+    recovery_level: str = "NONE"
+    recovery_count: int = 0
+    recovery_status: str = "Normal"
+    active_speed_limit_mps: float = 0.65
+    in_speed_zone: bool = False
+    mppi_rollout: list[list[float]] = Field(default_factory=list)
+    tracked_obstacles: list[dict[str, Any]] = Field(default_factory=list)
+    keepout_zones_count: int = 0
+    speed_zones_count: int = 0
 
 
 class PerceptionState(BaseModel):
@@ -423,6 +437,29 @@ class NavGoalRequest(BaseModel):
     y: float
     yaw: float = 0.0
     path_points: list[list[float]] | None = None
+
+
+class RobustNavConfigRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    controller_type: Literal["mppi", "mpc", "pure_pursuit_ff"] | None = None
+    routing_mode: Literal["FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"] | None = None
+    predictive_dynamic_cbf: bool | None = None
+    recovery_enabled: bool | None = None
+
+
+class RobustNavSimRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    map_id: str = "fast_slam_20260914"
+    start_x: float = 0.0
+    start_y: float = 0.0
+    goal_x: float = 6.0
+    goal_y: float = 0.0
+    controller_type: Literal["mppi", "mpc", "pure_pursuit_ff"] = "mppi"
+    routing_mode: Literal["FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"] = "ROADMAP_HYBRID"
+    predictive_cbf: bool = True
+    with_oncoming_pedestrian: bool = True
+    road_network: dict[str, Any] | None = None
+    zones: list[dict[str, Any]] | None = None
 
 
 class VirtualWall(BaseModel):

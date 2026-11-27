@@ -27,6 +27,15 @@ from .connectors.mock import MockRobotConnector, _piper_descriptor, _r1pro_descr
 from .kinematics import RobotKinematics
 from .motrix_bridge import MotrixReadOnlyBridge
 from .robot_importer import BUILTIN_ROBOT_IDS, RobotPackageManager, build_sample_robot_package_zip
+from .robust_nav_bridge import (
+    MapClearanceField,
+    audit_road_network,
+    auto_center_road_network,
+    parse_road_network_yaml_file,
+    road_network_to_yaml,
+    simulate_robust_nav_preview,
+    zones_to_yaml,
+)
 from .safety import RobotSafetyGate, SafetyError, utc_iso
 from .schemas import (
     ChassisVelRequest,
@@ -38,6 +47,8 @@ from .schemas import (
     LeaseRequest,
     NavGoalRequest,
     RobotDescriptor,
+    RobustNavConfigRequest,
+    RobustNavSimRequest,
     TaskPermission,
     TrajectoryPlanRequest,
     WorkflowDefinition,
@@ -55,6 +66,7 @@ class AppContext:
         self.store = LocalStore(data_dir or DEFAULT_DATA_DIR)
         self.importer = RobotPackageManager(self.store.data_dir / "custom_robots")
         self.motrix_bridge = MotrixReadOnlyBridge()
+        self.esdf_cache: dict[str, MapClearanceField] = {}
         self.connectors: dict[str, RobotConnector] = build_default_mock_connectors()
         self._load_config_connectors(config_path)
 
@@ -675,6 +687,34 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 "label": "真实 R1 Pro Robust-SLAM 压缩建图点云 (r1pro_20260918 · 215,046 点 · 离线静态地图，非实时扫描)",
             },
         }
+        parking_maps: list[dict[str, Any]] = []
+        parking_dir = FRONTEND_DIR / "assets" / "maps" / "parking_hd"
+        for fid, fname, w, h, ox, oy in (
+            (1, "1F 入口大厅", 2576, 3355, -18.5, -141.05),
+            (2, "2F 主车库层", 1597, 1567, 22.8, -57.95),
+            (3, "3F 螺旋坡道层", 1451, 1580, 29.85, -58.35),
+        ):
+            png_f = parking_dir / f"floor_{fid}_hd.png"
+            if png_f.exists():
+                parking_maps.append(
+                    {
+                        "id": f"parking_hd_{fid}f",
+                        "name": f"7层地库 Cartographer 级高清分层图 ({fname} · 0.05m/pix)",
+                        "kind": "hd_floor_map",
+                        "floor_id": fid,
+                        "image_url": f"/assets/maps/parking_hd/floor_{fid}_hd.png",
+                        "yaml_url": f"/assets/maps/parking_hd/floor_{fid}_hd.yaml",
+                        "yaml": {"resolution": 0.05, "origin": [ox, oy, 0.0], "width": w, "height": h},
+                        "pointcloud": {
+                            "available": True,
+                            "live": False,
+                            "source": "mock_from_occupancy",
+                            "pcd_url": None,
+                            "frame": "map",
+                            "label": f"Cartographer 级 0.05m 高清分层底图 ({fname}) · 支持一键载入 3D 骨架路网",
+                        },
+                    }
+                )
         return {
             "supported": True,
             "default_map_id": "fast_slam_20260914",
@@ -682,8 +722,163 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             "image_url": fast_slam_map["image_url"],
             "yaml": fast_slam_map["yaml"],
             "pointcloud": fast_slam_map["pointcloud"],
-            "maps": [fast_slam_map, mx_map, robust_slam_map],
+            "maps": [fast_slam_map, mx_map, robust_slam_map, *parking_maps],
         }
+
+    def _get_map_esdf(map_id: str, zones: list[dict[str, Any]] | None = None) -> MapClearanceField:
+        mid = str(map_id or "fast_slam_20260914").strip()
+        catalog: dict[str, tuple[Path, float, float, float]] = {
+            "fast_slam_20260914": (FRONTEND_DIR / "assets/maps/fast_slam_20260914/bag_20260914_map.png", 0.05, -14.8, -29.1),
+            "mx_map": (FRONTEND_DIR / "assets/mx_map.png", 0.05, -9.19, -7.85),
+            "r1pro_20260918": (FRONTEND_DIR / "assets/maps/r1pro_20260918/r1pro_map.png", 0.15, -28.05, -21.75),
+            "parking_hd_1f": (FRONTEND_DIR / "assets/maps/parking_hd/floor_1_hd.png", 0.05, -18.5, -141.05),
+            "parking_hd_2f": (FRONTEND_DIR / "assets/maps/parking_hd/floor_2_hd.png", 0.05, 22.8, -57.95),
+            "parking_hd_3f": (FRONTEND_DIR / "assets/maps/parking_hd/floor_3_hd.png", 0.05, 29.85, -58.35),
+        }
+        png_p, res, ox, oy = catalog.get(mid, catalog["fast_slam_20260914"])
+        z_sig = json.dumps(zones or [], sort_keys=True)
+        cache_key = f"{mid}:{hash(z_sig)}"
+        if cache_key not in ctx.esdf_cache:
+            if len(ctx.esdf_cache) > 16:
+                ctx.esdf_cache.clear()
+            ctx.esdf_cache[cache_key] = MapClearanceField(png_p, res, ox, oy, zones=zones)
+        return ctx.esdf_cache[cache_key]
+
+    # ---- Robust-Nav P0+P1 Road Network, Zones, ESDF Audit, Corridor Auto-Center & Sim Preview ----
+    @app.get("/api/navigation/road-network")
+    def get_road_network(map_id: str = "fast_slam_20260914") -> dict[str, Any]:
+        rn = ctx.store.get_road_network(map_id)
+        return {"ok": True, "map_id": map_id, "road_network": rn}
+
+    @app.put("/api/navigation/road-network/{map_id}")
+    def save_road_network(map_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            saved = ctx.store.save_road_network(map_id, body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无效路网数据: {exc}") from exc
+        return {
+            "ok": True,
+            "map_id": map_id,
+            "node_count": len(saved["nodes"]),
+            "edge_count": len(saved["edges"]),
+            "road_network": saved,
+        }
+
+    @app.post("/api/navigation/road-network/{map_id}/audit")
+    def audit_map_road_network(map_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        rn = body if body.get("nodes") is not None else ctx.store.get_road_network(map_id)
+        zones = body.get("zones") if isinstance(body.get("zones"), list) else ctx.store.get_zones(map_id)
+        warn_m = float(body.get("warn_clearance_m", 0.50))
+        field = _get_map_esdf(map_id, zones=zones)
+        return audit_road_network(field, rn, warn_clearance_m=warn_m)
+
+    @app.post("/api/navigation/road-network/{map_id}/auto-center")
+    def auto_center_map_road_network(map_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        rn = body if body.get("nodes") is not None else ctx.store.get_road_network(map_id)
+        zones = body.get("zones") if isinstance(body.get("zones"), list) else ctx.store.get_zones(map_id)
+        edge_idx = body.get("edge_index")
+        if edge_idx is not None:
+            edge_idx = int(edge_idx)
+        target_m = float(body.get("target_clearance_m", 0.85))
+        field = _get_map_esdf(map_id, zones=zones)
+        res = auto_center_road_network(field, rn, edge_index=edge_idx, target_clearance_m=target_m)
+        if res.get("ok") and body.get("persist", True):
+            ctx.store.save_road_network(map_id, res["road_network"])
+        return res
+
+    @app.post("/api/navigation/road-network/{map_id}/load-preset")
+    def load_road_network_preset(map_id: str) -> dict[str, Any]:
+        mid = str(map_id or "fast_slam_20260914").strip()
+        if mid.startswith("parking_hd_"):
+            floor_num = int(mid.replace("parking_hd_", "").replace("f", "") or "2")
+            auto_yaml = FRONTEND_DIR / "assets" / "maps" / "parking_hd" / "auto_3d_road_network.yaml"
+            rn = parse_road_network_yaml_file(auto_yaml, floor_filter=floor_num)
+            saved = ctx.store.save_road_network(mid, rn)
+            return {"ok": True, "source": f"auto_3d_road_network.yaml ({floor_num}F)", "road_network": saved}
+        # Default curated Cubic Bezier showcase loop for fast_slam_20260914 / mx_map
+        if mid == "mx_map":
+            preset = {
+                "map_frame": "map",
+                "nodes": [
+                    {"id": 1, "name": "dock_origin", "x": 0.0, "y": 0.0, "z": 0.0, "floor_id": 1, "node_type": "charge"},
+                    {"id": 2, "name": "aisle_mid", "x": 1.15, "y": -0.45, "z": 0.0, "floor_id": 1, "node_type": "waypoint"},
+                    {"id": 3, "name": "station_b", "x": 2.1, "y": 0.65, "z": 0.0, "floor_id": 1, "node_type": "waypoint"},
+                ],
+                "edges": [
+                    {"from": 1, "to": 2, "curve_type": "bezier", "cp1": [0.4, -0.35, 0.0], "cp2": [0.85, -0.55, 0.0], "corridor_width_m": 1.6, "max_speed_mps": 0.55},
+                    {"from": 2, "to": 3, "curve_type": "bezier", "cp1": [1.65, -0.30, 0.0], "cp2": [1.95, 0.15, 0.0], "corridor_width_m": 1.6, "max_speed_mps": 0.55},
+                ],
+            }
+        else:
+            preset = {
+                "map_frame": "map",
+                "nodes": [
+                    {"id": 1, "name": "dock_south", "x": -1.5, "y": -10.0, "z": 0.0, "floor_id": 1, "node_type": "charge"},
+                    {"id": 2, "name": "corridor_mid", "x": 4.2, "y": -9.8, "z": 0.0, "floor_id": 1, "node_type": "transit"},
+                    {"id": 3, "name": "hall_east", "x": 10.5, "y": -10.1, "z": 0.0, "floor_id": 1, "node_type": "waypoint"},
+                ],
+                "edges": [
+                    {"from": 1, "to": 2, "curve_type": "bezier", "cp1": [0.4, -9.5, 0.0], "cp2": [2.4, -10.4, 0.0], "corridor_width_m": 2.2, "max_speed_mps": 0.65},
+                    {"from": 2, "to": 3, "curve_type": "bezier", "cp1": [6.3, -9.2, 0.0], "cp2": [8.4, -10.6, 0.0], "corridor_width_m": 2.4, "max_speed_mps": 0.65},
+                ],
+            }
+        saved = ctx.store.save_road_network(mid, preset)
+        return {"ok": True, "source": f"bezier_preset:{mid}", "road_network": saved}
+
+    @app.get("/api/navigation/zones")
+    def get_nav_zones(map_id: str = "fast_slam_20260914") -> dict[str, Any]:
+        return {"ok": True, "map_id": map_id, "zones": ctx.store.get_zones(map_id)}
+
+    @app.put("/api/navigation/zones/{map_id}")
+    def save_nav_zones(map_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            saved = ctx.store.save_zones(map_id, body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"无效电子围栏区域数据: {exc}") from exc
+        return {"ok": True, "map_id": map_id, "zone_count": len(saved), "zones": saved}
+
+    @app.get("/api/navigation/export-yaml/{map_id}")
+    def export_robust_nav_yaml(map_id: str) -> dict[str, Any]:
+        rn = ctx.store.get_road_network(map_id)
+        zones = ctx.store.get_zones(map_id)
+        return {
+            "ok": True,
+            "map_id": map_id,
+            "road_network_yaml": road_network_to_yaml(rn),
+            "zones_yaml": zones_to_yaml(zones),
+        }
+
+    @app.post("/api/robots/{robot_id}/navigation/robust-config")
+    def set_robot_robust_nav_config(robot_id: str, req: RobustNavConfigRequest) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        gate.require_control_authority(conn.get_observation())
+        return conn.set_robust_nav_config(
+            controller_type=req.controller_type,
+            routing_mode=req.routing_mode,
+            predictive_dynamic_cbf=req.predictive_dynamic_cbf,
+            recovery_enabled=req.recovery_enabled,
+        )
+
+    @app.post("/api/robots/{robot_id}/navigation/robust-sim")
+    def run_robust_nav_sim(robot_id: str, req: RobustNavSimRequest) -> dict[str, Any]:
+        """Read-only P0+P1 closed-loop simulation preview (zero lease, zero hardware motion)."""
+        conn, _ = ctx.get_robot(robot_id)
+        if not conn.descriptor.capabilities.navigation:
+            raise HTTPException(status_code=400, detail=f"{conn.descriptor.name} 无移动底盘导航能力")
+        rn = req.road_network if req.road_network is not None else ctx.store.get_road_network(req.map_id)
+        zones = req.zones if req.zones is not None else ctx.store.get_zones(req.map_id)
+        field = _get_map_esdf(req.map_id, zones=zones)
+        return simulate_robust_nav_preview(
+            field=field,
+            road_network=rn,
+            zones=zones,
+            start_xy=(req.start_x, req.start_y),
+            goal_xy=(req.goal_x, req.goal_y),
+            controller_type=req.controller_type,
+            routing_mode=req.routing_mode,
+            predictive_cbf=req.predictive_cbf,
+            with_oncoming_pedestrian=req.with_oncoming_pedestrian,
+        )
 
     @app.get("/api/navigation/waypoints")
     def list_waypoints(robot_id: str | None = None, map_id: str | None = None) -> dict[str, Any]:

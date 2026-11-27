@@ -69,5 +69,14 @@ class RobotConnector(ABC):
     def safe_stop(self, reason: str) -> None:
         """Immediate software safe-stop (hold position / zero chassis vel / stop policy)."""
 
+    def set_robust_nav_config(
+        self,
+        controller_type: str | None = None,
+        routing_mode: str | None = None,
+        predictive_dynamic_cbf: bool | None = None,
+        recovery_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        return {"ok": False, "message": "Robust-Nav config not supported by this connector."}
+
     def inject_fault(self, fault_type: str) -> dict[str, Any]:
         return {"ok": False, "message": "Fault injection is only supported in Mock mode."}

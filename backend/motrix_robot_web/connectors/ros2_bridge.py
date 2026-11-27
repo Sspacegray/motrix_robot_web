@@ -635,6 +635,30 @@ class Ros2BridgeConnector(RobotConnector):
                 pass
         return {"ok": True, "canceled": True}
 
+    def set_robust_nav_config(
+        self,
+        controller_type: str | None = None,
+        routing_mode: str | None = None,
+        predictive_dynamic_cbf: bool | None = None,
+        recovery_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        self._require_writable("set_robust_nav_config")
+        if controller_type in ("mppi", "mpc", "pure_pursuit_ff"):
+            self._nav.controller_type = controller_type  # type: ignore[assignment]
+        if routing_mode in ("FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"):
+            self._nav.routing_mode = routing_mode  # type: ignore[assignment]
+        if predictive_dynamic_cbf is not None:
+            self._nav.predictive_dynamic_cbf = bool(predictive_dynamic_cbf)
+        if recovery_enabled is not None:
+            self._nav.recovery_enabled = bool(recovery_enabled)
+        return {
+            "ok": True,
+            "controller_type": self._nav.controller_type,
+            "routing_mode": self._nav.routing_mode,
+            "predictive_dynamic_cbf": self._nav.predictive_dynamic_cbf,
+            "recovery_enabled": self._nav.recovery_enabled,
+        }
+
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         self._require_writable("start_localization_spin")
         self._nav.localization_spin_active = active

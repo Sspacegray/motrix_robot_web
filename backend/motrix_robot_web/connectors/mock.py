@@ -499,6 +499,8 @@ class MockRobotConnector(RobotConnector):
                     self._nav.goal_map = None
                     self._nav.path_points = []
                     self._nav.path_source = ""
+                    self._nav.mppi_rollout = []
+                    self._nav.tracked_obstacles = []
                     self._nav.mode = "MANUAL"
                 else:
                     if not pos_done:
@@ -529,6 +531,7 @@ class MockRobotConnector(RobotConnector):
                                     remaining_step = 0.0
                             self._nav.pose_map["x"] = round(cx, 4)
                             self._nav.pose_map["y"] = round(cy, 4)
+                            self._nav.mppi_rollout = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts[:12]]
                             if math.hypot(move_dx, move_dy) > 1e-3 and len(pts) > 2:
                                 desired_yaw = math.atan2(move_dy, move_dx)
                                 d_head = math.atan2(math.sin(desired_yaw - pyaw), math.cos(desired_yaw - pyaw))
@@ -542,6 +545,11 @@ class MockRobotConnector(RobotConnector):
                             step_d = min(dist_g, remaining_step)
                             self._nav.pose_map["x"] = round(px + (dx_g / max(dist_g, 1e-6)) * step_d, 4)
                             self._nav.pose_map["y"] = round(py + (dy_g / max(dist_g, 1e-6)) * step_d, 4)
+                            self._nav.mppi_rollout = [
+                                [round(self._nav.pose_map["x"] + (gx - self._nav.pose_map["x"]) * (k / 8.0), 3),
+                                 round(self._nav.pose_map["y"] + (gy - self._nav.pose_map["y"]) * (k / 8.0), 3)]
+                                for k in range(9)
+                            ]
                             step_y = max(-4.8 * dt, min(4.8 * dt, dyaw_g))
                             self._nav.pose_map["yaw"] = round(pyaw + step_y, 4)
                     else:
@@ -905,7 +913,34 @@ class MockRobotConnector(RobotConnector):
         self._nav.goal_map = None
         self._nav.path_points = []
         self._nav.path_source = ""
+        self._nav.mppi_rollout = []
+        self._nav.tracked_obstacles = []
         return {"accepted": True, "mode": self._nav.mode}
+
+    def set_robust_nav_config(
+        self,
+        controller_type: str | None = None,
+        routing_mode: str | None = None,
+        predictive_dynamic_cbf: bool | None = None,
+        recovery_enabled: bool | None = None,
+    ) -> dict[str, Any]:
+        if not self.descriptor.capabilities.navigation:
+            raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
+        if controller_type in ("mppi", "mpc", "pure_pursuit_ff"):
+            self._nav.controller_type = controller_type  # type: ignore[assignment]
+        if routing_mode in ("FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"):
+            self._nav.routing_mode = routing_mode  # type: ignore[assignment]
+        if predictive_dynamic_cbf is not None:
+            self._nav.predictive_dynamic_cbf = bool(predictive_dynamic_cbf)
+        if recovery_enabled is not None:
+            self._nav.recovery_enabled = bool(recovery_enabled)
+        return {
+            "accepted": True,
+            "controller_type": self._nav.controller_type,
+            "routing_mode": self._nav.routing_mode,
+            "predictive_dynamic_cbf": self._nav.predictive_dynamic_cbf,
+            "recovery_enabled": self._nav.recovery_enabled,
+        }
 
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         if not self.descriptor.capabilities.navigation:
