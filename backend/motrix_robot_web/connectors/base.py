@@ -88,6 +88,46 @@ class RobotConnector(ABC):
     def clear_global_costmap(self) -> dict[str, Any]:
         return {"ok": False, "message": "Global costmap clear is not supported by this connector."}
 
+    def fetch_live_navigation_map(self) -> dict[str, Any]:
+        """Pull live ROS 2 /map occupancy grid & costmap metadata from upstream robot server (read-only)."""
+        return {"ok": False, "supported": False, "message": "当前连接器不支持拉取实时 /map 栅格。"}
+
+    def get_live_navigation_map_png(self) -> bytes | None:
+        """Return latest cached PNG bytes of live upstream /map grid."""
+        return None
+
+    def list_recognition_assets(self) -> dict[str, Any]:
+        """Return available FoundationPose 3D mesh assets (`GET /api/assets/list`)."""
+        return {"ok": True, "supported": False, "assets": []}
+
+    def match_recognition_assets(self, prompt: str, limit: int = 8) -> dict[str, Any]:
+        """Match a prompt against FoundationPose 3D mesh assets (`POST /api/assets/match`)."""
+        return {"ok": False, "matched": False, "asset": None, "candidates": [], "message": "当前连接器不支持资产匹配。"}
+
+    def send_ee_axial_step(
+        self,
+        arm: str,
+        delta_angle_deg: float,
+        max_axis_speed_deg_s: float = 10.0,
+        axis_offset_lateral_m: float = 0.0,
+        axis_offset_vertical_m: float = 0.0,
+        timeout_s: float = 0.6,
+    ) -> dict[str, Any]:
+        """Rotate end-effector around its distal L axis (`/api/control/ee_axial_step`)."""
+        return {"ok": False, "message": "当前连接器不支持末端绕 L 轴微调。"}
+
+    def stop_ee_axial(self, arm: str = "right") -> dict[str, Any]:
+        """Lease-free stop for axial EE rotation (`/api/control/ee_axial_stop`)."""
+        return {"ok": True, "stopped": True, "arm": arm}
+
+    def get_control_profiles(self) -> dict[str, Any]:
+        """Return available control profiles (`real` / `sim`) and active selection."""
+        return {"ok": True, "supported": False, "active_control_profile": "", "control_profiles": {}}
+
+    def select_control_profile(self, profile: str) -> dict[str, Any]:
+        """Switch upstream control profile (`/api/control_profile/select`)."""
+        return {"ok": False, "message": "当前连接器不支持在线切换 control_profile。"}
+
     def fetch_camera_jpeg(self, stream_key: str) -> bytes | None:
         """Return live JPEG bytes from an upstream camera stream if supported, else None to fall back to SVG."""
         return None

@@ -346,6 +346,34 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/clear-costmap`, {});
   }
 
+  fetchLiveNavMap() {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/fetch-live-map`, {});
+  }
+
+  listPerceptionAssets() {
+    return this.get(`/api/robots/${this.currentRobotId}/perception/assets`);
+  }
+
+  matchPerceptionAssets(prompt, limit = 8) {
+    return this.post(`/api/robots/${this.currentRobotId}/perception/assets/match`, { prompt, limit });
+  }
+
+  sendEEAxialStep(payload) {
+    return this.post(`/api/robots/${this.currentRobotId}/ee/axial-step`, payload);
+  }
+
+  stopEEAxial(arm = "right") {
+    return this.post(`/api/robots/${this.currentRobotId}/ee/axial-stop`, { arm });
+  }
+
+  getControlProfiles() {
+    return this.get(`/api/robots/${this.currentRobotId}/control-profiles`);
+  }
+
+  selectControlProfile(profile) {
+    return this.post(`/api/robots/${this.currentRobotId}/control-profiles/select`, { profile });
+  }
+
   probeR1ProBridge(baseUrl, controlToken = "") {
     return this.post("/api/robots/r1pro/probe", { base_url: baseUrl, control_token: controlToken });
   }

@@ -52,3 +52,20 @@ test("Imported custom robots can be removed from quick pills, topbar and Diagnos
   assert.match(joints, /api\.deleteCustomRobot/);
   assert.match(diag, /c\.is_custom/);
 });
+
+test("Live /map pull, FoundationPose asset selector, EE axial step & control_profile switcher are wired", async () => {
+  const nav = await readFile(new URL("../frontend/js/tabs/navigation.js", import.meta.url), "utf8");
+  const perc = await readFile(new URL("../frontend/js/tabs/perception.js", import.meta.url), "utf8");
+  const joints = await readFile(new URL("../frontend/js/tabs/joints.js", import.meta.url), "utf8");
+  const diag = await readFile(new URL("../frontend/js/tabs/diagnostics.js", import.meta.url), "utf8");
+  assert.match(nav, /id="navFetchLiveMapBtn"/);
+  assert.match(nav, /api\.fetchLiveNavMap\(\)/);
+  assert.match(perc, /id="fpAssetSelect"/);
+  assert.match(perc, /id="btnMatchFpAsset"/);
+  assert.match(perc, /api\.matchPerceptionAssets/);
+  assert.match(joints, /id="btnEeAxialNeg"/);
+  assert.match(joints, /id="btnEeAxialPos"/);
+  assert.match(joints, /id="btnEeAxialStop"/);
+  assert.match(diag, /id="diagControlProfileSelect"/);
+  assert.match(diag, /id="btnDiagSwitchProfile"/);
+});

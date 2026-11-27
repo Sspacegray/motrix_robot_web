@@ -9,6 +9,7 @@ from typing import Any
 
 import math
 import re
+import time
 import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
@@ -781,6 +782,48 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         res = conn.send_ee_step(req.arm, req.dx, req.dy, req.dz, req.droll_deg, req.dpitch_deg, req.dyaw_deg)
         return {"result": res}
 
+    @app.post("/api/robots/{robot_id}/ee/axial-step")
+    def send_ee_axial_step(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        gate.require_control_authority(conn.get_observation())
+        arm = str(body.get("arm") or "right")
+        if arm not in ("left", "right"):
+            raise SafetyError(400, "invalid_arm", f"无效机械臂标识: {arm}")
+        try:
+            delta_deg = float(body.get("delta_angle_deg", 0.0))
+            max_spd = float(body.get("max_axis_speed_deg_s", 10.0))
+            lat = float(body.get("axis_offset_lateral_m", 0.0))
+            vert = float(body.get("axis_offset_vertical_m", 0.0))
+            tout = float(body.get("timeout_s", 0.6))
+        except (TypeError, ValueError) as exc:
+            raise SafetyError(400, "invalid_number", f"轴向微调参数必须为数字: {exc}") from exc
+        if not all(math.isfinite(v) for v in (delta_deg, max_spd, lat, vert, tout)):
+            raise SafetyError(422, "invalid_number", "轴向微调参数包含非法值 (NaN/Inf)")
+        if abs(delta_deg) > 90.0 or max_spd <= 0.0 or max_spd > 60.0 or abs(lat) > 0.5 or abs(vert) > 0.5:
+            raise SafetyError(400, "axial_limit_exceeded", "轴向微调参数超出安全范围 (|Δθ|≤90°, 速度 0-60°/s, 偏置≤0.5m)")
+        return conn.send_ee_axial_step(arm, delta_deg, max_spd, lat, vert, tout)
+
+    @app.post("/api/robots/{robot_id}/ee/axial-stop")
+    def stop_ee_axial(robot_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Lease-free immediate stop for continuous/step L-axis rotation."""
+        conn, _ = ctx.get_robot(robot_id)
+        arm = str((body or {}).get("arm") or "right")
+        return conn.stop_ee_axial(arm)
+
+    @app.get("/api/robots/{robot_id}/control-profiles")
+    def get_robot_control_profiles(robot_id: str) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        return conn.get_control_profiles()
+
+    @app.post("/api/robots/{robot_id}/control-profiles/select")
+    def select_robot_control_profile(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        gate.require_control_authority(conn.get_observation())
+        profile = str(body.get("profile") or "").strip()
+        if not profile:
+            raise SafetyError(400, "profile_required", "必须指定目标 control_profile")
+        return conn.select_control_profile(profile)
+
     # ---- Read-Only URDF FK/IK & Quintic Trajectory Planning (Zero Lease, Zero Motion!) ----
     @app.post("/api/robots/{robot_id}/kinematics/fk")
     def kinematics_fk(robot_id: str, req: KinematicsFKRequest | None = None) -> dict[str, Any]:
@@ -1200,6 +1243,37 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         conn, gate = ctx.get_robot(robot_id)
         gate.require_control_authority(conn.get_observation())
         return conn.start_localization_spin(bool(body.get("active", True)))
+
+    @app.post("/api/robots/{robot_id}/navigation/fetch-live-map")
+    def fetch_live_nav_map(robot_id: str) -> dict[str, Any]:
+        """Read-only fetch of live ROS 2 /map occupancy grid from pc10 (`GET /api/navigation/map`)."""
+        conn, _ = ctx.get_robot(robot_id)
+        res = conn.fetch_live_navigation_map()
+        if res.get("ok") and isinstance(res.get("map"), dict):
+            res["map"]["image_url"] = f"/api/robots/{robot_id}/navigation/live-map.png?_t={int(time.time() * 1000)}"
+        return res
+
+    @app.get("/api/robots/{robot_id}/navigation/live-map.png")
+    def get_live_nav_map_png(robot_id: str) -> Response:
+        conn, _ = ctx.get_robot(robot_id)
+        png = conn.get_live_navigation_map_png()
+        if not png:
+            raise HTTPException(status_code=404, detail="尚未拉取实时 /map 栅格图像，请先点击「拉取实机 /map」。")
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/api/robots/{robot_id}/perception/assets")
+    def list_perception_assets(robot_id: str) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        return conn.list_recognition_assets()
+
+    @app.post("/api/robots/{robot_id}/perception/assets/match")
+    def match_perception_assets(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        return conn.match_recognition_assets(str(body.get("prompt") or ""), int(body.get("limit") or 8))
 
     # ---- Perception (Cameras, Head Depth, Strict 3-step YOLO->Latch->FoundationPose, ArUco) ----
     @app.post("/api/robots/{robot_id}/perception/{action}")

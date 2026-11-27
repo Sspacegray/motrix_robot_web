@@ -10,6 +10,7 @@ dual-layer authority, Lease, 3s heartbeat watchdog, and lease-free E-Stop.
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import ipaddress
 import math
@@ -195,6 +196,8 @@ class R1ProBridgeConnector(RobotConnector):
         self._code_workflows: list[dict[str, Any]] = []
         self._code_wf_runtime: dict[str, Any] = {"running": False}
         self._active_profile = ""
+        self._live_map_png: bytes | None = None
+        self._live_map_meta: dict[str, Any] = {}
 
         self._http = httpx.Client(timeout=httpx.Timeout(connect=1.5, read=3.5, write=2.0, pool=1.5))
         self._task: asyncio.Task[Any] | None = None
@@ -941,6 +944,140 @@ class R1ProBridgeConnector(RobotConnector):
             "workflows": list(self._code_workflows),
             "runtime": dict(self._code_wf_runtime),
         }
+
+    def fetch_live_navigation_map(self) -> dict[str, Any]:
+        """Pull live ROS 2 /map occupancy grid PNG + metadata from pc10 `GET /api/navigation/map`."""
+        ok, err = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            raise SafetyError(400, "r1pro_bridge_url_blocked", err)
+        try:
+            resp = self._http.get(f"{self.base_url}/api/navigation/map", timeout=6.0)
+        except Exception as exc:
+            raise SafetyError(502, "r1pro_bridge_unreachable", f"无法拉取 {self.base_url}/api/navigation/map: {exc}") from exc
+        if resp.status_code != 200:
+            raise SafetyError(502, "r1pro_nav_map_failed", f"pc10 /api/navigation/map 返回 HTTP {resp.status_code}")
+        data = resp.json()
+        grid = data.get("map") if isinstance(data.get("map"), dict) else None
+        if not grid:
+            raise SafetyError(404, "pc10_map_not_ready", "pc10 当前尚未收到 ROS 2 /map 栅格消息。")
+        data_url = str(grid.get("data_url") or "")
+        png_bytes: bytes | None = None
+        if "," in data_url and "base64" in data_url[:40]:
+            try:
+                png_bytes = base64.b64decode(data_url.split(",", 1)[1])
+            except Exception as exc:
+                raise SafetyError(502, "pc10_map_decode_failed", f"解码 pc10 /map PNG 失败: {exc}") from exc
+        if not png_bytes:
+            raise SafetyError(502, "pc10_map_empty", "pc10 /api/navigation/map 未包含有效图像数据。")
+        self._live_map_png = png_bytes
+        origin = grid.get("origin") if isinstance(grid.get("origin"), dict) else {}
+        ox = _finite(origin.get("x_m", origin.get("x", 0.0)))
+        oy = _finite(origin.get("y_m", origin.get("y", 0.0)))
+        oyaw = _finite(origin.get("yaw_rad", origin.get("yaw", 0.0)))
+        yaml_meta = {
+            "resolution": round(_finite(grid.get("resolution", 0.05), 0.05), 5),
+            "origin": [round(ox, 4), round(oy, 4), round(oyaw, 4)],
+            "width": int(grid.get("width", 0) or 0),
+            "height": int(grid.get("height", 0) or 0),
+            "occupied_thresh": 0.65,
+            "free_thresh": 0.25,
+            "negate": 0,
+        }
+        self._live_map_meta = yaml_meta
+        return {
+            "ok": True,
+            "supported": True,
+            "map": {
+                "id": "pc10_live_map",
+                "name": f"pc10 实时 ROS 2 /map ({yaml_meta['width']}x{yaml_meta['height']} · {yaml_meta['resolution']}m/pix)",
+                "kind": "live_ros2_map",
+                "yaml": yaml_meta,
+                "version": int(grid.get("version", 0) or 0),
+                "has_global_costmap": bool(data.get("global_costmap")),
+                "has_local_costmap": bool(data.get("local_costmap")),
+                "pointcloud": {"available": False, "live": False, "source": None},
+            },
+        }
+
+    def get_live_navigation_map_png(self) -> bytes | None:
+        return self._live_map_png
+
+    def list_recognition_assets(self) -> dict[str, Any]:
+        """Fetch enabled FoundationPose 3D `.obj` assets from pc10 `GET /api/assets/list`."""
+        ok, err = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            raise SafetyError(400, "r1pro_bridge_url_blocked", err)
+        try:
+            resp = self._http.get(f"{self.base_url}/api/assets/list", timeout=5.0)
+        except Exception as exc:
+            raise SafetyError(502, "r1pro_bridge_unreachable", f"无法拉取 {self.base_url}/api/assets/list: {exc}") from exc
+        if resp.status_code != 200:
+            raise SafetyError(502, "r1pro_assets_failed", f"pc10 /api/assets/list 返回 HTTP {resp.status_code}")
+        data = resp.json()
+        assets = [a for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("enabled", True)]
+        return {"ok": True, "supported": True, "assets": assets}
+
+    def match_recognition_assets(self, prompt: str, limit: int = 8) -> dict[str, Any]:
+        """Match target prompt against pc10 FoundationPose assets (`POST /api/assets/match`)."""
+        return self._post("/api/assets/match", {"prompt": str(prompt or "").strip(), "limit": max(1, min(20, int(limit)))}, timeout_s=5.0)
+
+    def send_ee_axial_step(
+        self,
+        arm: str,
+        delta_angle_deg: float,
+        max_axis_speed_deg_s: float = 10.0,
+        axis_offset_lateral_m: float = 0.0,
+        axis_offset_vertical_m: float = 0.0,
+        timeout_s: float = 0.6,
+    ) -> dict[str, Any]:
+        self._require_writable("send_ee_axial_step")
+        return self._post(
+            "/api/control/ee_axial_step",
+            {
+                "arm": str(arm),
+                "delta_angle_deg": float(delta_angle_deg),
+                "max_axis_speed_deg_s": max(0.5, float(max_axis_speed_deg_s)),
+                "axis_offset_lateral_m": float(axis_offset_lateral_m),
+                "axis_offset_vertical_m": float(axis_offset_vertical_m),
+                "timeout_s": max(0.1, float(timeout_s)),
+            },
+            timeout_s=max(5.0, float(timeout_s) + 3.0),
+        )
+
+    def stop_ee_axial(self, arm: str = "right") -> dict[str, Any]:
+        ok, _ = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            return {"ok": True, "stopped": True, "arm": arm}
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if self.control_token:
+            headers["X-Control-Token"] = self.control_token
+        try:
+            resp = self._http.post(
+                f"{self.base_url}/api/control/ee_axial_stop",
+                json={"arm": str(arm)},
+                headers=headers,
+                timeout=2.0,
+            )
+            return resp.json() if resp.status_code == 200 else {"ok": True, "stopped": True, "arm": arm}
+        except Exception:
+            return {"ok": True, "stopped": True, "arm": arm}
+
+    def get_control_profiles(self) -> dict[str, Any]:
+        raw = self._raw_state.get("control_profiles")
+        return {
+            "ok": True,
+            "supported": True,
+            "active_control_profile": self._active_profile or (raw.get("active") if isinstance(raw, dict) else ""),
+            "control_profiles": raw if isinstance(raw, dict) else {},
+        }
+
+    def select_control_profile(self, profile: str) -> dict[str, Any]:
+        self._require_writable("select_control_profile")
+        res = self._post("/api/control_profile/select", {"profile": str(profile).strip()}, timeout_s=8.0)
+        if res.get("active_control_profile"):
+            self._active_profile = str(res["active_control_profile"])
+        self.refresh_sync()
+        return res
 
     def control_code_workflow(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         if action not in ("run", "stop", "reload"):

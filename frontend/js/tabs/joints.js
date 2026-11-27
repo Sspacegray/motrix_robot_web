@@ -202,6 +202,24 @@ export function initJointsTab(container) {
           <div style="margin-top:8px; font-family:var(--font-mono); font-size:11px; color:var(--text-muted); background:var(--bg-subtle); padding:6px 8px; border-radius:var(--radius-sm);" id="eePoseDisplay">
             Pos: x=0.000 y=0.000 z=0.000 | RPY: 0.0° 0.0° 0.0°
           </div>
+          <!-- End-Effector Axial Rotation around distal L axis (pc10 /api/control/ee_axial_step) -->
+          <div style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--border);">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:6px; flex-wrap:wrap;">
+              <span style="font-size:11px; font-weight:600; color:var(--text-main);">末端绕 L 轴微调 (Axial Step · 需 Lease)</span>
+              <span id="eeAxialStatus" style="font-size:10px; font-family:var(--font-mono); color:var(--text-muted);">就绪</span>
+            </div>
+            <div style="display:grid; grid-template-columns: repeat(4, 1fr); gap:4px; margin-bottom:6px; font-size:10px;">
+              <label style="display:flex; flex-direction:column; gap:2px;"><span>角度 (°)</span><input type="number" id="eeAxialDeg" class="form-input" value="5" min="0.5" max="90" step="1" style="padding:2px 4px; font-size:11px; font-family:var(--font-mono);"></label>
+              <label style="display:flex; flex-direction:column; gap:2px;"><span>限速 (°/s)</span><input type="number" id="eeAxialSpeed" class="form-input" value="10" min="1" max="60" step="1" style="padding:2px 4px; font-size:11px; font-family:var(--font-mono);"></label>
+              <label style="display:flex; flex-direction:column; gap:2px;"><span>横向偏置m</span><input type="number" id="eeAxialLat" class="form-input" value="0" min="-0.3" max="0.3" step="0.005" style="padding:2px 4px; font-size:11px; font-family:var(--font-mono);"></label>
+              <label style="display:flex; flex-direction:column; gap:2px;"><span>垂向偏置m</span><input type="number" id="eeAxialVert" class="form-input" value="0" min="-0.3" max="0.3" step="0.005" style="padding:2px 4px; font-size:11px; font-family:var(--font-mono);"></label>
+            </div>
+            <div style="display:flex; gap:6px;">
+              <button type="button" class="btn btn-sm" id="btnEeAxialNeg" style="flex:1;">绕 L 轴 -Δθ</button>
+              <button type="button" class="btn btn-sm" id="btnEeAxialPos" style="flex:1;">绕 L 轴 +Δθ</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btnEeAxialStop" title="立即停止末端轴向旋转（免 Lease）">停轴向</button>
+            </div>
+          </div>
         </div>
 
         <!-- Joint Sliders Container (Grouped) -->
@@ -1295,6 +1313,50 @@ export function initJointsTab(container) {
         notify("6D 姿态点动失败: " + err.message, "error");
       }
     });
+  });
+
+  async function runAxialStep(dirSign) {
+    const deg = Math.abs(parseFloat(container.querySelector("#eeAxialDeg")?.value) || 5) * dirSign;
+    const speed = parseFloat(container.querySelector("#eeAxialSpeed")?.value) || 10;
+    const lat = parseFloat(container.querySelector("#eeAxialLat")?.value) || 0;
+    const vert = parseFloat(container.querySelector("#eeAxialVert")?.value) || 0;
+    const stEl = container.querySelector("#eeAxialStatus");
+    if (stEl) stEl.textContent = `下发 ${activeEEArm} 绕 L ${deg > 0 ? "+" : ""}${deg.toFixed(1)}°...`;
+    try {
+      const res = await api.sendEEAxialStep({
+        arm: activeEEArm,
+        delta_angle_deg: deg,
+        max_axis_speed_deg_s: speed,
+        axis_offset_lateral_m: lat,
+        axis_offset_vertical_m: vert,
+        timeout_s: 0.6,
+      });
+      if (res?.ee_axis) {
+        if (Number.isFinite(Number(res.ee_axis.next_offset_lateral_m))) {
+          container.querySelector("#eeAxialLat").value = Number(res.ee_axis.next_offset_lateral_m).toFixed(4);
+        }
+        if (Number.isFinite(Number(res.ee_axis.next_offset_vertical_m))) {
+          container.querySelector("#eeAxialVert").value = Number(res.ee_axis.next_offset_vertical_m).toFixed(4);
+        }
+      }
+      if (stEl) stEl.textContent = `已发送 ${deg > 0 ? "+" : ""}${deg.toFixed(1)}°`;
+      notify(`已下发 ${activeEEArm} 末端绕 L 轴 ${deg > 0 ? "+" : ""}${deg.toFixed(1)}°`, "success");
+    } catch (err) {
+      if (stEl) stEl.textContent = "被拦截";
+      notify("末端轴向微调失败: " + err.message, "error");
+    }
+  }
+  container.querySelector("#btnEeAxialNeg")?.addEventListener("click", () => runAxialStep(-1));
+  container.querySelector("#btnEeAxialPos")?.addEventListener("click", () => runAxialStep(1));
+  container.querySelector("#btnEeAxialStop")?.addEventListener("click", async () => {
+    try {
+      await api.stopEEAxial(activeEEArm);
+      const stEl = container.querySelector("#eeAxialStatus");
+      if (stEl) stEl.textContent = "已停止";
+      notify(`已停止 ${activeEEArm} 末端轴向运动（免 Lease）`, "info");
+    } catch (err) {
+      notify("停止轴向运动失败: " + err.message, "error");
+    }
   });
 
   function updateDiffBadges() {

@@ -145,8 +145,16 @@ export function initPerceptionTab(container) {
               <span class="badge badge-no_result" id="step3StatusBadge">等待锁存</span>
             </div>
             <div style="font-size:11px; color:var(--text-muted); margin-bottom:8px;">
-              基于锁存的目标区域与深度反算物体在 base_link 下的完整 6D 位姿。
+              基于锁存的目标区域与深度反算物体在 base_link 下的完整 6D 位姿；当同提示词匹配到多个 3D 模型时，可在下方下拉指定 <code>asset_id</code>。
             </div>
+            <div style="display:flex; gap:6px; align-items:center; margin-bottom:6px;">
+              <select id="fpAssetSelect" class="select-clean" aria-label="选择 FoundationPose 3D 资产模型" style="flex:1; font-size:11px; padding:4px 6px; font-family:var(--font-mono);">
+                <option value="">自动匹配 (按提示词唯一匹配)</option>
+              </select>
+              <button type="button" class="btn btn-sm" id="btnMatchFpAsset" title="调用 pc10 /api/assets/match 按提示词筛选候选资产">匹配</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshFpAssets" title="从 pc10 /api/assets/list 刷新可用 .obj 资产列表">↻</button>
+            </div>
+            <div id="fpAssetMatchHint" style="font-size:11px; color:var(--text-muted); margin-bottom:8px; display:none;"></div>
             <div style="display:flex; gap:8px;">
               <button class="btn btn-sm btn-primary" id="btnStart6D" style="flex:1;">启动 6D 姿态解算</button>
               <button class="btn btn-sm" id="btnReregister6D" title="物体轻微移动后触发 FoundationPose 重新配准">重注册</button>
@@ -401,10 +409,64 @@ export function initPerceptionTab(container) {
     }
   });
 
+  // FoundationPose Asset Catalog & Prompt Matching
+  const fpAssetSelect = container.querySelector("#fpAssetSelect");
+  const fpAssetMatchHint = container.querySelector("#fpAssetMatchHint");
+
+  async function loadPerceptionAssets(silent = true) {
+    if (!fpAssetSelect) return;
+    try {
+      const res = await api.listPerceptionAssets();
+      const assets = Array.isArray(res?.assets) ? res.assets : [];
+      const prev = fpAssetSelect.value;
+      fpAssetSelect.innerHTML =
+        `<option value="">自动匹配 (按提示词唯一匹配)</option>` +
+        assets
+          .map((a) => `<option value="${escapeHtml(a.id)}">${escapeHtml(a.name || a.id)} [${escapeHtml(a.id)}]</option>`)
+          .join("");
+      if (prev && assets.some((a) => String(a.id) === prev)) fpAssetSelect.value = prev;
+      if (!silent) notify(`已加载 ${assets.length} 个 FoundationPose 3D 资产`, "info");
+    } catch (err) {
+      if (!silent) notify(`刷新资产列表失败: ${err.message}`, "error");
+    }
+  }
+
+  container.querySelector("#btnRefreshFpAssets")?.addEventListener("click", () => loadPerceptionAssets(false));
+  container.querySelector("#btnMatchFpAsset")?.addEventListener("click", async () => {
+    const prompt = container.querySelector("#yoloPromptInput").value.trim() || "bottle";
+    try {
+      const res = await api.matchPerceptionAssets(prompt, 8);
+      const cands = Array.isArray(res?.candidates) ? res.candidates : [];
+      if (res?.matched && res?.asset?.id && fpAssetSelect) {
+        fpAssetSelect.value = String(res.asset.id);
+      }
+      if (fpAssetMatchHint) {
+        fpAssetMatchHint.style.display = "block";
+        if (res?.matched && res?.asset) {
+          fpAssetMatchHint.style.color = "var(--success)";
+          fpAssetMatchHint.textContent = `✓ 已唯一匹配资产: ${res.asset.name || res.asset.id} (${res.asset.id})`;
+        } else if (cands.length > 0) {
+          fpAssetMatchHint.style.color = "#b45309";
+          const listStr = cands.slice(0, 4).map((c) => `${c.asset?.id || "?"}(${c.score || 0})`).join(", ");
+          fpAssetMatchHint.textContent = `发现 ${cands.length} 个候选 [${listStr}]，请在上方下拉框手工指定！`;
+          if (fpAssetSelect && cands[0]?.asset?.id && !fpAssetSelect.value) {
+            fpAssetSelect.value = String(cands[0].asset.id);
+          }
+        } else {
+          fpAssetMatchHint.style.color = "var(--danger)";
+          fpAssetMatchHint.textContent = res?.message || `未匹配到与 "${prompt}" 相关的资产`;
+        }
+      }
+    } catch (err) {
+      notify(`资产匹配失败: ${err.message}`, "error");
+    }
+  });
+
   // Step 2: Latch Best Segment
   container.querySelector("#btnLatchSegment").addEventListener("click", async () => {
+    const asset_id = fpAssetSelect?.value || "";
     try {
-      const res = await api.controlPerception("latch_yolo", {});
+      const res = await api.controlPerception("latch_yolo", asset_id ? { asset_id } : {});
       syncPerceptionState(res.perception);
       refreshVisibleFrames();
       notify(`步骤② 已锁存最佳分割 (gen=${res.perception?.latched_mask?.generation})`, "success");
@@ -417,8 +479,14 @@ export function initPerceptionTab(container) {
   container.querySelector("#btnStart6D").addEventListener("click", async () => {
     const camera = latchedMask?.camera || slotStreams[0] || "head_left_rgb";
     const classes = latchedMask?.class_name || container.querySelector("#yoloPromptInput").value.trim() || "bottle";
+    const asset_id = fpAssetSelect?.value || "";
     try {
-      const res = await api.controlPerception("start_foundation_pose", { camera, classes });
+      const res = await api.controlPerception("start_foundation_pose", {
+        camera,
+        classes,
+        target_prompt: classes,
+        ...(asset_id ? { asset_id } : {}),
+      });
       syncPerceptionState(res.perception);
       refreshVisibleFrames();
       notify("步骤③ FoundationPose 6D 已启动（注册完成前锁定停止 YOLO）", "success");
@@ -428,8 +496,15 @@ export function initPerceptionTab(container) {
   });
 
   container.querySelector("#btnReregister6D")?.addEventListener("click", async () => {
+    const camera = latchedMask?.camera || slotStreams[0] || "head_left_rgb";
+    const prompt = container.querySelector("#yoloPromptInput").value.trim() || "bottle";
+    const asset_id = fpAssetSelect?.value || "";
     try {
-      const res = await api.controlPerception("reregister", {});
+      const res = await api.controlPerception("reregister", {
+        camera,
+        target_prompt: prompt,
+        ...(asset_id ? { asset_id } : {}),
+      });
       if (res?.perception) syncPerceptionState(res.perception);
       refreshVisibleFrames();
       notify("已触发 FoundationPose 重新配准", "info");
@@ -688,6 +763,7 @@ export function initPerceptionTab(container) {
         clicked3DPoint = null;
         container.querySelectorAll(".cam-slot-crosshair").forEach(el => { el.style.display = "none"; });
         configureCameraSlots(cams);
+        if (caps.yolo_foundation_pose) loadPerceptionAssets(true);
       } else if (container.classList.contains("active") && imgTick === 0 && cams.length) {
         refreshVisibleFrames();
       }

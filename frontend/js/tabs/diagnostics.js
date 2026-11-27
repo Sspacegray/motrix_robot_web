@@ -56,10 +56,17 @@ export function initDiagnosticsTab(container) {
       </div>
 
       <!-- Action Buttons Row -->
-      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-        <button class="btn btn-sm btn-primary" id="btnDiagAcquireLease">申请底层控制 Lease</button>
-        <button class="btn btn-sm btn-danger" id="btnDiagReleaseLease">释放 Lease 停机</button>
-        <button class="btn btn-sm" id="btnDiagForceHeartbeat">手动补发心跳</button>
+      <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:space-between;">
+        <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+          <button class="btn btn-sm btn-primary" id="btnDiagAcquireLease">申请底层控制 Lease</button>
+          <button class="btn btn-sm btn-danger" id="btnDiagReleaseLease">释放 Lease 停机</button>
+          <button class="btn btn-sm" id="btnDiagForceHeartbeat">手动补发心跳</button>
+        </div>
+        <div id="diagControlProfileWrap" style="display:none; align-items:center; gap:6px; background:var(--bg-subtle); padding:4px 8px; border-radius:var(--radius-sm); border:1px solid var(--border);">
+          <span style="font-size:11px; color:var(--text-muted);">Control Profile:</span>
+          <select id="diagControlProfileSelect" class="select-clean" style="font-size:11px; padding:2px 6px; font-family:var(--font-mono);"></select>
+          <button type="button" class="btn btn-sm" id="btnDiagSwitchProfile" title="切换 pc10 控制配置 (real / sim，切换前自动停机并需 Lease)">切换 Profile</button>
+        </div>
       </div>
     </div>
 
@@ -537,6 +544,49 @@ export function initDiagnosticsTab(container) {
     }
   });
 
+  let lastProfileRobotId = null;
+
+  async function refreshControlProfiles() {
+    const wrap = container.querySelector("#diagControlProfileWrap");
+    const sel = container.querySelector("#diagControlProfileSelect");
+    if (!wrap || !sel) return;
+    try {
+      const res = await api.getControlProfiles();
+      if (!res?.supported) {
+        wrap.style.display = "none";
+        return;
+      }
+      const profilesMap = res.control_profiles?.profiles || {};
+      const entries = Object.values(profilesMap);
+      const active = res.active_control_profile || res.control_profiles?.active || "";
+      const list = entries.length
+        ? entries
+        : [
+            { key: "real", label: "real (Real R1 Pro)" },
+            { key: "sim", label: "sim (Sim R1 Pro)" },
+          ];
+      sel.innerHTML = list
+        .map((p) => `<option value="${escapeHtml(p.key)}" ${p.key === active ? "selected" : ""}>${escapeHtml(p.label || p.key)}${p.online ? " · 在线" : ""}</option>`)
+        .join("");
+      if (active) sel.value = active;
+      wrap.style.display = "inline-flex";
+    } catch {
+      wrap.style.display = "none";
+    }
+  }
+
+  container.querySelector("#btnDiagSwitchProfile")?.addEventListener("click", async () => {
+    const profile = container.querySelector("#diagControlProfileSelect")?.value;
+    if (!profile) return;
+    try {
+      const res = await api.selectControlProfile(profile);
+      notify(res?.message || `已切换 control_profile 至 ${profile}`, "success");
+      await refreshControlProfiles();
+    } catch (err) {
+      notify(`切换 control_profile 失败: ${err.message}`, "error");
+    }
+  });
+
   return {
     update(state) {
       if (!state) return;
@@ -544,6 +594,11 @@ export function initDiagnosticsTab(container) {
       const desc = state.descriptor || {};
       const obs = state.observation || {};
       const auth = state.authority || {};
+
+      if (lastProfileRobotId !== desc.id) {
+        lastProfileRobotId = desc.id;
+        refreshControlProfiles();
+      }
 
       // Sync permission selector only when changed on server
       const permSelect = container.querySelector("#diagPermSelect");

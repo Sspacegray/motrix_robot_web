@@ -211,3 +211,143 @@ def test_step2_perception_costmap_and_vla_parity_on_mock(tmp_path):
         assert vla_c.status_code == 200 and vla_c.json()["ok"] is True
         vla_i = client.post("/api/robots/r1pro-mock/policy/infer", json={})
         assert vla_i.status_code == 200 and vla_i.json()["ok"] is True
+
+        # Offline mock parity for: live /map fetch, FoundationPose assets list/match, EE axial step/stop, control_profile select
+        lm = client.post("/api/robots/r1pro-mock/navigation/fetch-live-map")
+        assert lm.status_code == 200 and lm.json()["ok"] is True and lm.json()["map"]["id"] == "pc10_live_map"
+        png = client.get("/api/robots/r1pro-mock/navigation/live-map.png")
+        assert png.status_code == 200 and png.headers["content-type"] == "image/png"
+
+        alist = client.get("/api/robots/r1pro-mock/perception/assets").json()
+        assert alist["ok"] is True and len(alist["assets"]) >= 3
+        amatch = client.post("/api/robots/r1pro-mock/perception/assets/match", json={"prompt": "bottle"}).json()
+        assert amatch["ok"] is True and len(amatch["candidates"]) >= 2
+
+        ax = client.post("/api/robots/r1pro-mock/ee/axial-step", json={"arm": "right", "delta_angle_deg": 5.0})
+        assert ax.status_code == 200 and ax.json()["ok"] is True
+        client.post("/api/robots/r1pro-mock/lease/release")
+        # axial-stop MUST work lease-free!
+        assert client.post("/api/robots/r1pro-mock/ee/axial-stop", json={"arm": "right"}).status_code == 200
+
+        profs = client.get("/api/robots/r1pro-mock/control-profiles").json()
+        assert profs["active_control_profile"] == "real"
+        assert client.post("/api/robots/r1pro-mock/control-profiles/select", json={"profile": "sim"}).status_code == 403
+        assert client.post("/api/robots/r1pro-mock/lease/acquire", json={"operator_name": "op", "confirm_safety": True}).status_code == 200
+        sw = client.post("/api/robots/r1pro-mock/control-profiles/select", json={"profile": "sim"})
+        assert sw.status_code == 200 and sw.json()["active_control_profile"] == "sim"
+
+
+def test_pc10_live_map_assets_axial_and_control_profile_wire_contracts(tmp_path):
+    import base64
+
+    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+    recorded: list[tuple[str, dict[str, Any]]] = []
+    cur_profile = {"val": "real"}
+
+    class MockPc10ExtrasHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _json(self, obj: dict[str, Any], code: int = 200):
+            raw = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/api/state":
+                return self._json(
+                    {
+                        "ok": True,
+                        "active_control_profile": cur_profile["val"],
+                        "control_profiles": {
+                            "active": cur_profile["val"],
+                            "profiles": {"real": {"key": "real", "label": "Real"}, "sim": {"key": "sim", "label": "Sim"}},
+                        },
+                        "feedback": {},
+                    }
+                )
+            if self.path == "/api/navigation/map":
+                b64 = base64.b64encode(fake_png).decode("ascii")
+                return self._json(
+                    {
+                        "ok": True,
+                        "map": {
+                            "width": 320,
+                            "height": 240,
+                            "resolution": 0.05,
+                            "origin": {"x_m": -5.0, "y_m": -4.0, "yaw_rad": 0.0},
+                            "version": 7,
+                            "data_url": f"data:image/png;base64,{b64}",
+                        },
+                        "global_costmap": {"width": 320},
+                    }
+                )
+            if self.path == "/api/assets/list":
+                return self._json(
+                    {
+                        "ok": True,
+                        "assets": [
+                            {"id": "wahaha", "name": "Wahaha", "enabled": True},
+                            {"id": "disabled_x", "name": "Disabled", "enabled": False},
+                        ],
+                    }
+                )
+            self._json({"ok": False}, 404)
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(ln).decode()) if ln > 0 else {}
+            recorded.append((self.path, body))
+            if self.path == "/api/assets/match":
+                return self._json({"ok": True, "matched": True, "asset": {"id": "wahaha", "name": "Wahaha"}, "candidates": [{"asset": {"id": "wahaha"}, "score": 95}]})
+            if self.path == "/api/control/ee_axial_step":
+                return self._json({"ok": True, "ee_axis": {"motion_duration_s": 0.5, "next_offset_lateral_m": 0.01, "next_offset_vertical_m": 0.0}})
+            if self.path == "/api/control/ee_axial_stop":
+                return self._json({"ok": True, "message": "stopped"})
+            if self.path == "/api/control_profile/select":
+                cur_profile["val"] = str(body.get("profile") or "real")
+                return self._json({"ok": True, "active_control_profile": cur_profile["val"]})
+            return self._json({"ok": True})
+
+    srv, base_url = _start_server(MockPc10ExtrasHandler)
+    try:
+        with TestClient(create_app(data_dir=tmp_path)) as client:
+            reg = client.post(
+                "/api/robots/bridges/register",
+                json={"id": "pc10-ext", "connector": "r1pro", "base_url": base_url, "readonly_only": False},
+            )
+            assert reg.status_code == 200
+            conn = client.app.state.ctx.connectors["pc10-ext"]
+            assert conn.refresh_sync() is True
+
+            # 1. Live /map fetch (read-only, no lease required!)
+            fm = client.post("/api/robots/pc10-ext/navigation/fetch-live-map")
+            assert fm.status_code == 200 and fm.json()["map"]["yaml"]["width"] == 320
+            png = client.get("/api/robots/pc10-ext/navigation/live-map.png")
+            assert png.status_code == 200 and png.content == fake_png
+
+            # 2. FoundationPose assets list & match (filters disabled assets cleanly)
+            al = client.get("/api/robots/pc10-ext/perception/assets").json()
+            assert [a["id"] for a in al["assets"]] == ["wahaha"]
+            am = client.post("/api/robots/pc10-ext/perception/assets/match", json={"prompt": "bottle"}).json()
+            assert am["matched"] is True and am["asset"]["id"] == "wahaha"
+
+            # 3. EE axial step (Lease-gated) + axial stop (lease-free) + control_profile select
+            assert client.post("/api/robots/pc10-ext/ee/axial-step", json={"arm": "right", "delta_angle_deg": 10.0}).status_code == 403
+            assert client.post("/api/robots/pc10-ext/lease/acquire", json={"operator_name": "op", "confirm_safety": True}).status_code == 200
+            assert client.post("/api/robots/pc10-ext/ee/axial-step", json={"arm": "right", "delta_angle_deg": 10.0, "max_axis_speed_deg_s": 12.0}).status_code == 200
+            assert client.post("/api/robots/pc10-ext/control-profiles/select", json={"profile": "sim"}).status_code == 200
+            client.post("/api/robots/pc10-ext/lease/release")
+            assert client.post("/api/robots/pc10-ext/ee/axial-stop", json={"arm": "right"}).status_code == 200
+
+            paths = [p for p, _ in recorded]
+            assert "/api/assets/match" in paths
+            assert "/api/control/ee_axial_step" in paths
+            assert "/api/control/ee_axial_stop" in paths
+            assert "/api/control_profile/select" in paths
+    finally:
+        srv.shutdown()
+        srv.server_close()

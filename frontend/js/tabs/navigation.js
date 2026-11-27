@@ -76,11 +76,12 @@ export function initNavigationTab(container) {
             <div>
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                 <span class="card-title">地图导航</span>
-                <select id="navMapSelect" class="select-clean" aria-label="选择地图数据集" style="font-size:12px; padding:3px 8px; max-width:380px;">
+                <select id="navMapSelect" class="select-clean" aria-label="选择地图数据集" style="font-size:12px; padding:3px 8px; max-width:340px;">
                   <option value="fast_slam_20260914">R1 Pro Fast-SLAM Plus 高精地图 (bag_20260914 · 0.05m/pix + 98.1万点)</option>
                   <option value="mx_map">R1 Pro pc10 Web 现场 2D 地图 (mx_map · 0.05m/pix)</option>
                   <option value="r1pro_20260918">R1 Pro Robust-SLAM 压缩对照图 (r1pro_20260918 · 0.15m/pix)</option>
                 </select>
+                <button type="button" class="btn btn-sm" id="navFetchLiveMapBtn" title="免 Lease 只读从 pc10 拉取当前正在运行的 ROS 2 /map 动态栅格并切换显示">拉取实机 /map</button>
                 <span class="badge badge-info" id="navResolutionBadge">分辨率: 0.05m/pix</span>
               </div>
               <div class="map-view-tabs" role="tablist" aria-label="地图视图">
@@ -1245,6 +1246,34 @@ export function initNavigationTab(container) {
   mapSelect.addEventListener("change", () => {
     const found = mapCatalog.find(m => m.id === mapSelect.value);
     if (found) applySelectedMap(found);
+  });
+
+  // Live ROS 2 /map dynamic grid pull from pc10 (`GET /api/navigation/map`)
+  container.querySelector("#navFetchLiveMapBtn")?.addEventListener("click", async () => {
+    const btn = container.querySelector("#navFetchLiveMapBtn");
+    try {
+      if (btn) btn.disabled = true;
+      const res = await api.fetchLiveNavMap();
+      if (!res?.ok || !res?.map) {
+        notify(res?.message || "拉取实机 /map 失败", "error");
+        return;
+      }
+      const liveMap = res.map;
+      const existingIdx = mapCatalog.findIndex((m) => m.id === liveMap.id);
+      if (existingIdx >= 0) mapCatalog[existingIdx] = liveMap;
+      else mapCatalog.unshift(liveMap);
+      mapSelect.innerHTML = mapCatalog
+        .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
+        .join("");
+      mapSelect.value = liveMap.id;
+      setMapView("occupancy2d");
+      applySelectedMap(liveMap);
+      notify(`已拉取实时 /map 栅格 (${liveMap.yaml?.width || "--"}×${liveMap.yaml?.height || "--"} · ${liveMap.yaml?.resolution || 0.05}m/pix)`, "success");
+    } catch (err) {
+      notify(`拉取实机 /map 失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   // Real 3D PCD & Point-Cloud Planning Controls

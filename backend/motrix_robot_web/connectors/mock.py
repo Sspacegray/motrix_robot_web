@@ -338,6 +338,14 @@ class MockRobotConnector(RobotConnector):
             "finished_at": "",
             "logs": [],
         }
+        self._mock_control_profile: str = "real"
+        self._mock_assets: list[dict[str, Any]] = [
+            {"id": "drink_wahaha", "name": "娃哈哈饮料瓶 (V_wahaha_mi.obj)", "mesh_file": "drink_Wahaha/assets/V_wahaha_mi.obj", "enabled": True, "detection_prompts": ["bottle", "drink", "wahaha"]},
+            {"id": "water_bottle_clear", "name": "透明矿泉水瓶 (water_bottle.obj)", "mesh_file": "water_bottle/assets/water_bottle.obj", "enabled": True, "detection_prompts": ["bottle", "water"]},
+            {"id": "work_tray_blue", "name": "蓝色料盆 (work_tray.obj)", "mesh_file": "work_tray/assets/work_tray.obj", "enabled": True, "detection_prompts": ["box", "tray", "basket"]},
+            {"id": "green_block_x", "name": "绿色 X 方块 (green_block.obj)", "mesh_file": "blocks/assets/green_block.obj", "enabled": True, "detection_prompts": ["block", "cube", "green"]},
+            {"id": "liquid_beaker", "name": "液晶倒液烧杯 (beaker.obj)", "mesh_file": "beaker/assets/beaker.obj", "enabled": True, "detection_prompts": ["cup", "beaker", "bottle"]},
+        ]
 
         # Policy state
         if descriptor.robot_type == "piper_dual":
@@ -1365,6 +1373,123 @@ class MockRobotConnector(RobotConnector):
             "logs": logs,
         }
         return {"ok": True, "workflow_id": wf["id"], "dry_run": dry_run, "runtime": dict(self._code_wf_runtime)}
+
+    def fetch_live_navigation_map(self) -> dict[str, Any]:
+        if not self.descriptor.capabilities.navigation:
+            raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
+        return {
+            "ok": True,
+            "supported": True,
+            "map": {
+                "id": "pc10_live_map",
+                "name": "pc10 实时 ROS 2 /map (Mock 模拟 · 0.05m/pix)",
+                "kind": "live_ros2_map",
+                "yaml": {"resolution": 0.05, "origin": [-14.8, -29.1, 0.0], "width": 709, "height": 755, "occupied_thresh": 0.65, "free_thresh": 0.25, "negate": 0},
+                "version": 1,
+                "has_global_costmap": True,
+                "has_local_costmap": True,
+                "pointcloud": {"available": False, "live": False, "source": None},
+            },
+        }
+
+    def get_live_navigation_map_png(self) -> bytes | None:
+        if not self.descriptor.capabilities.navigation:
+            return None
+        p = Path(__file__).resolve().parents[3] / "frontend" / "assets" / "maps" / "fast_slam_20260914" / "bag_20260914_map.png"
+        return p.read_bytes() if p.is_file() else None
+
+    def list_recognition_assets(self) -> dict[str, Any]:
+        if not self.descriptor.capabilities.yolo_foundation_pose:
+            return {"ok": True, "supported": False, "assets": []}
+        return {"ok": True, "supported": True, "assets": [dict(a) for a in self._mock_assets]}
+
+    def match_recognition_assets(self, prompt: str, limit: int = 8) -> dict[str, Any]:
+        if not self.descriptor.capabilities.yolo_foundation_pose:
+            return {"ok": False, "matched": False, "asset": None, "candidates": [], "message": "当前机型不支持 FoundationPose 资产库"}
+        q = str(prompt or "").strip().lower()
+        scored: list[dict[str, Any]] = []
+        for a in self._mock_assets:
+            prompts = [str(p).lower() for p in (a.get("detection_prompts") or [])]
+            score = 0
+            if q and (q in prompts or q == a["id"].lower()):
+                score = 96
+            elif q and any(q in p or p in q for p in prompts + [a["name"].lower(), a["id"].lower()]):
+                score = 84
+            if score > 0:
+                scored.append({"asset": dict(a), "score": score})
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        scored = scored[: max(1, int(limit))]
+        unique_match = len(scored) == 1 or (len(scored) >= 2 and scored[0]["score"] - scored[1]["score"] >= 8)
+        return {
+            "ok": True,
+            "matched": unique_match and bool(scored),
+            "asset": scored[0]["asset"] if (unique_match and scored) else None,
+            "candidates": scored,
+            "status": "matched" if (unique_match and scored) else ("ambiguous" if len(scored) > 1 else "not_found"),
+            "message": f"匹配到 {len(scored)} 个候选资产" if scored else f"未找到与 '{prompt}' 匹配的资产",
+        }
+
+    def send_ee_axial_step(
+        self,
+        arm: str,
+        delta_angle_deg: float,
+        max_axis_speed_deg_s: float = 10.0,
+        axis_offset_lateral_m: float = 0.0,
+        axis_offset_vertical_m: float = 0.0,
+        timeout_s: float = 0.6,
+    ) -> dict[str, Any]:
+        if not self.descriptor.capabilities.ee_6d:
+            raise SafetyError(400, "ee_unsupported", f"{self.descriptor.name} 未声明末端 6D 控制能力。")
+        jname = f"{arm}_arm_7" if f"{arm}_arm_7" in self._targets else f"{arm}_arm_6"
+        if jname in self._targets:
+            spec = next((j for j in self.descriptor.joints if j.name == jname), None)
+            nxt = self._targets[jname] + math.radians(float(delta_angle_deg))
+            if spec:
+                nxt = max(spec.lower, min(spec.upper, nxt))
+            self._targets[jname] = round(nxt, 5)
+        motion_s = max(float(timeout_s), abs(float(delta_angle_deg)) / max(0.5, float(max_axis_speed_deg_s)), 0.05)
+        return {
+            "ok": True,
+            "arm": arm,
+            "ee_axis": {
+                "delta_angle_deg": float(delta_angle_deg),
+                "max_axis_speed_deg_s": float(max_axis_speed_deg_s),
+                "next_offset_lateral_m": round(float(axis_offset_lateral_m), 6),
+                "next_offset_vertical_m": round(float(axis_offset_vertical_m), 6),
+                "motion_duration_s": round(motion_s, 3),
+            },
+        }
+
+    def stop_ee_axial(self, arm: str = "right") -> dict[str, Any]:
+        for j in self.descriptor.joints:
+            if j.group == f"{arm}_arm":
+                self._targets[j.name] = self._positions[j.name]
+        return {"ok": True, "stopped": True, "arm": arm}
+
+    def get_control_profiles(self) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            return {"ok": True, "supported": False, "active_control_profile": "", "control_profiles": {}}
+        return {
+            "ok": True,
+            "supported": True,
+            "active_control_profile": self._mock_control_profile,
+            "control_profiles": {
+                "active": self._mock_control_profile,
+                "profiles": {
+                    "real": {"key": "real", "label": "Real R1 Pro (HDAS /motion_target)", "online": True},
+                    "sim": {"key": "sim", "label": "Sim R1 Pro (/sim_target)", "online": True},
+                },
+            },
+        }
+
+    def select_control_profile(self, profile: str) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            raise SafetyError(400, "profile_unsupported", f"{self.descriptor.name} 不支持 control_profile 切换。")
+        p = str(profile or "").strip()
+        if p not in ("real", "sim"):
+            raise SafetyError(400, "unknown_control_profile", f"未知 control_profile: {p}")
+        self._mock_control_profile = p
+        return {"ok": True, "message": f"control profile switched to {p}", **self.get_control_profiles()}
 
     def safe_stop(self, reason: str) -> None:
         # Hold current pose, zero chassis vel, halt inference/navigation/depth
