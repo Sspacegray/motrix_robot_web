@@ -78,5 +78,33 @@ class RobotConnector(ABC):
     ) -> dict[str, Any]:
         return {"ok": False, "message": "Robust-Nav config not supported by this connector."}
 
+    def push_robust_nav_assets(
+        self,
+        road_network_yaml: str | None = None,
+        zones_yaml: str | None = None,
+    ) -> dict[str, Any]:
+        return {"ok": False, "message": "Live road-network/zones push is not supported by this connector."}
+
+    def clear_global_costmap(self) -> dict[str, Any]:
+        return {"ok": False, "message": "Global costmap clear is not supported by this connector."}
+
+    def fetch_camera_jpeg(self, stream_key: str) -> bytes | None:
+        """Return live JPEG bytes from an upstream camera stream if supported, else None to fall back to SVG."""
+        return None
+
+    def list_code_workflows(self) -> dict[str, Any]:
+        """Return available Python code workflows & runtime state (e.g. R1 Pro site scripts)."""
+        return {"supported": False, "workflows": [], "runtime": {"running": False}}
+
+    def control_code_workflow(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Execute/stop/reload a site code_workflow (run | stop | reload)."""
+        return {"ok": False, "message": f"code_workflow '{action}' not supported by this connector."}
+
+    def start_background(self) -> None:
+        """Start optional async polling / websocket background loop."""
+
+    async def stop_background(self) -> None:
+        """Stop optional async polling / websocket background loop."""
+
     def inject_fault(self, fault_type: str) -> dict[str, Any]:
         return {"ok": False, "message": "Fault injection is only supported in Mock mode."}

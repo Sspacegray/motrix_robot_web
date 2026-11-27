@@ -1,0 +1,53 @@
+# Motphys Robot Web — R1 Pro 第一步真机平滑替代配置示例
+# 用法：
+#   export R1PRO_CONTROL_TOKEN="<pc10上的control token>"
+#   export MOTRIX_ROBOT_CONFIG=config/r1pro_live.example.yaml
+#   .venv/bin/uvicorn motrix_robot_web.app:app --host 0.0.0.0 --port 18096
+#
+# 安全默认：所有真机通道默认 readonly_only: true（只读观测），
+# 现场联调核对遥测/相机画面无误后，再将需要下发控制的通道改为 readonly_only: false。
+
+robots:
+  # 通道 1：接管 pc10 原有 r1pro_web_server（无界面底层能力服务）
+  # 提供：20-DOF HDAS + 100Hz 重发、4路真实 JPEG 相机、头部深度、YOLO/FoundationPose/ArUco、12个 code_workflows、VLA
+  - id: r1pro-pc10-live
+    name: "Galaxea R1 Pro (pc10 完整真机能力桥 · 20 DOF)"
+    robot_type: r1pro
+    connector: r1pro
+    mode: real
+    base_url: "http://192.168.3.5:8080"
+    control_token: ""   # 或通过环境变量 R1PRO_CONTROL_TOKEN 注入
+    readonly_only: true
+    notes: "复用 pc10 现场视觉/标定/code_workflows/VLA，统一由本 Web 做安全门禁与操作入口"
+
+  # 通道 2：对接 warehouse-robot commit ee2674ad (r1pro_edge_bridge :8090) 或 motrix-edge
+  # 提供：双臂 14-DOF + 夹爪 2-DOF 高层目标转发 + rosbag2/MCAP 采数（急停与下方底盘导航双向联动）
+  - id: r1pro-edge-arms
+    name: "Galaxea R1 Pro Edge 双臂通道 (r1pro_edge_bridge :8090)"
+    robot_type: r1pro
+    connector: edge
+    edge_mode: r1pro_edge_bridge   # 可选 auto | motrix_edge | r1pro_edge_bridge
+    mode: real
+    base_url: "http://127.0.0.1:8090"
+    readonly_only: true
+    coupled_nav_robot_id: r1pro-robust-nav
+    notes: "双臂+夹爪+MCAP 走 Edge；急停时自动级联停止 r1pro-robust-nav 底盘"
+
+  # 通道 3：同域 ROS 2 (ROS_DOMAIN_ID=102) 接入我们落地的 Robust-Nav P0+P1 导航引擎
+  # 提供：贝塞尔路网/电子围栏热下发 (/robust_nav/control)、MPPI-3D + 动态追踪 + L1/L2/L3 自恢复 (/robust_nav/status)
+  - id: r1pro-robust-nav
+    name: "Galaxea R1 Pro Robust-Nav P0+P1 底盘导航 (ROS 2)"
+    robot_type: r1pro
+    connector: ros2_bridge
+    mode: real
+    readonly_only: true
+    ros2_config:
+      ws_url: "ws://192.168.3.5:9090"
+      ros_domain_id: 102
+      joint_states_topic: "/joint_states"
+      odom_topic: "/odom"
+      battery_topic: "/hdas/bms"
+      cmd_vel_topic: "/cmd_vel"
+      nav_goal_topic: "/goal_pose"
+      nav_plan_topic: "/plan"
+    notes: "配合 presets/galaxea_overlay/r1pro_robust_nav_bridge.launch.py 与 cmd_vel_to_twist_stamped 使用"

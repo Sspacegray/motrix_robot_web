@@ -1130,6 +1130,16 @@ class WorkflowRunner:
                 "settlement": {"kind": "perception", "pipeline": pipeline},
             }
         if kind == "policy_intent":
+            wf_id = params.get("workflow_id")
+            if wf_id:
+                res = connector.control_code_workflow(
+                    "run",
+                    {"workflow_id": str(wf_id), "params": params.get("params") or {}},
+                )
+                return {
+                    "detail": f"code_workflow '{wf_id}' -> {res.get('message', 'dispatched')}",
+                    "settlement": {"kind": "duration", "duration_s": float(params.get("duration_s", 0.35))},
+                }
             ckpt = params.get("checkpoint")
             if ckpt:
                 connector.control_policy("switch_checkpoint", {"checkpoint_id": ckpt})

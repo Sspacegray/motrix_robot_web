@@ -19,11 +19,19 @@ def acquire(client, rid="r1pro-mock"):
     return response.json()["authority"]
 
 
-@pytest.mark.parametrize("adapter", [EdgeConnector, R1ProBridgeConnector, PiperLeLabConnector, DexW1ReadOnlyConnector])
-def test_adapters_never_fallback_or_claim_delivery(adapter):
+@pytest.mark.parametrize(
+    "adapter,expected_status",
+    [
+        (EdgeConnector, "live"),
+        (R1ProBridgeConnector, "live"),
+        (PiperLeLabConnector, "unimplemented"),
+        (DexW1ReadOnlyConnector, "unimplemented"),
+    ],
+)
+def test_adapters_never_fallback_or_claim_delivery(adapter, expected_status):
     conn = adapter(_piper_descriptor().model_copy(update={"mode": "real", "readonly_only": False}), "http://must-not-connect.invalid")
     assert conn.descriptor.readonly_only
-    assert conn.descriptor.integration_status == "unimplemented"
+    assert conn.descriptor.integration_status == expected_status
     obs = conn.get_observation()
     assert not obs.connected and obs.measured_hz == 0
     assert obs.telemetry_source == "unavailable" and obs.joint_positions == {}

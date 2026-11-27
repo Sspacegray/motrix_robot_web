@@ -259,6 +259,8 @@ class Ros2BridgeConnector(RobotConnector):
                         subs.append((self.config.odom_topic, "nav_msgs/msg/Odometry"))
                     if self.descriptor.capabilities.navigation and self.config.nav_plan_topic:
                         subs.append((self.config.nav_plan_topic, "nav_msgs/msg/Path"))
+                    if self.descriptor.capabilities.navigation:
+                        subs.append(("/robust_nav/status", "std_msgs/msg/String"))
                     for topic, msg_type in subs:
                         if topic:
                             await ws.send(json.dumps({"op": "subscribe", "topic": topic, "type": msg_type}))
@@ -306,12 +308,39 @@ class Ros2BridgeConnector(RobotConnector):
         assert self._outbox is not None
         while True:
             item = await self._outbox.get()
+            if item.get("op") == "call_service":
+                await ws.send(
+                    json.dumps(
+                        {
+                            "op": "call_service",
+                            "service": item["service"],
+                            "type": item.get("type"),
+                            "args": item.get("args") or {},
+                        }
+                    )
+                )
+                continue
             topic = item.get("topic")
             msg_type = item.get("type")
             if topic and msg_type and topic not in self._advertised:
                 await ws.send(json.dumps({"op": "advertise", "topic": topic, "type": msg_type}))
                 self._advertised.add(topic)
             await ws.send(json.dumps({"op": "publish", "topic": topic, "msg": item["msg"]}))
+
+    def _enqueue_service_call(self, service: str, srv_type: str, args: dict[str, Any]) -> None:
+        if not self._connected or self._outbox is None or self._loop is None:
+            raise SafetyError(503, "ros2_disconnected", f"ROS 2 Bridge 未连接 ({self.config.ws_url})，无法调用服务 {service}")
+
+        def _put() -> None:
+            assert self._outbox is not None
+            if self._outbox.full():
+                try:
+                    self._outbox.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            self._outbox.put_nowait({"op": "call_service", "service": service, "type": srv_type, "args": args})
+
+        self._loop.call_soon_threadsafe(_put)
 
     def _enqueue_publish(self, topic: str, msg_type: str, msg: dict[str, Any]) -> None:
         if not self._connected or self._outbox is None or self._loop is None:
@@ -404,6 +433,16 @@ class Ros2BridgeConnector(RobotConnector):
                 self._nav.path_points = pts
                 self._nav.path_source = "nav2_plan" if pts else ""
 
+        elif topic == "/robust_nav/status":
+            raw_json = msg.get("data")
+            if isinstance(raw_json, str) and raw_json.strip():
+                try:
+                    st = json.loads(raw_json)
+                except Exception:
+                    st = None
+                if isinstance(st, dict):
+                    self._ingest_robust_nav_status(st)
+
         elif topic == self.config.battery_topic:
             pct = _finite_float(msg.get("percentage")) or 0.0
             if 0.0 < pct <= 1.0:
@@ -414,6 +453,46 @@ class Ros2BridgeConnector(RobotConnector):
                 current_a=round(_finite_float(msg.get("current")) or 0.0, 2),
                 source="ros2_bridge",
             )
+
+    def _ingest_robust_nav_status(self, st: dict[str, Any]) -> None:
+        """Ingest live `/robust_nav/status` JSON emitted by C++ `robust_nav_engine`."""
+        ctrl = str(st.get("controller_type") or self._nav.controller_type)
+        if ctrl in ("mppi", "mpc", "pure_pursuit_ff"):
+            self._nav.controller_type = ctrl  # type: ignore[assignment]
+        rmode = str(st.get("routing_mode") or self._nav.routing_mode)
+        if rmode in ("FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"):
+            self._nav.routing_mode = rmode  # type: ignore[assignment]
+        if "recovery_level" in st:
+            rl = st["recovery_level"]
+            if isinstance(rl, int):
+                level_map = {0: "NONE", 1: "L1_BACKUP", 2: "L2_ESCAPE", 3: "L3_STOP"}
+                self._nav.recovery_level = level_map.get(max(0, min(3, rl)), "NONE")
+            else:
+                self._nav.recovery_level = str(rl or "NONE")
+        if "recovery_status" in st or "recovery_state" in st:
+            self._nav.recovery_status = str(st.get("recovery_status") or st.get("recovery_state") or "Normal")
+        if "recovery_count" in st:
+            try:
+                self._nav.recovery_count = max(0, int(st["recovery_count"]))
+            except (TypeError, ValueError):
+                pass
+        speed_raw = st.get("active_speed_limit_mps", st.get("effective_speed_limit_mps"))
+        if speed_raw is not None:
+            v = _finite_float(speed_raw)
+            if v is not None:
+                self._nav.active_speed_limit_mps = round(v, 3)
+        if "in_speed_zone" in st:
+            self._nav.in_speed_zone = bool(st["in_speed_zone"])
+        if isinstance(st.get("mppi_rollout"), list):
+            rollout: list[list[float]] = []
+            for p in st["mppi_rollout"][:40]:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    px, py = _finite_float(p[0]), _finite_float(p[1])
+                    if px is not None and py is not None:
+                        rollout.append([round(px, 3), round(py, 3)])
+            self._nav.mppi_rollout = rollout
+        if isinstance(st.get("tracked_obstacles"), list):
+            self._nav.tracked_obstacles = [ob for ob in st["tracked_obstacles"][:24] if isinstance(ob, dict)]
 
     def _measure_hz(self, hits: deque[float], now: float) -> float:
         recent = [t for t in hits if now - t <= 3.0]
@@ -645,8 +724,20 @@ class Ros2BridgeConnector(RobotConnector):
         self._require_writable("set_robust_nav_config")
         if controller_type in ("mppi", "mpc", "pure_pursuit_ff"):
             self._nav.controller_type = controller_type  # type: ignore[assignment]
+            if self._connected:
+                self._enqueue_service_call(
+                    "/robust_nav/control",
+                    "robust_nav_ros2/srv/NavControl",
+                    {"command": "set_controller", "arg": controller_type},
+                )
         if routing_mode in ("FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"):
             self._nav.routing_mode = routing_mode  # type: ignore[assignment]
+            if self._connected:
+                self._enqueue_service_call(
+                    "/robust_nav/control",
+                    "robust_nav_ros2/srv/NavControl",
+                    {"command": "set_routing_mode", "arg": routing_mode},
+                )
         if predictive_dynamic_cbf is not None:
             self._nav.predictive_dynamic_cbf = bool(predictive_dynamic_cbf)
         if recovery_enabled is not None:
@@ -657,7 +748,40 @@ class Ros2BridgeConnector(RobotConnector):
             "routing_mode": self._nav.routing_mode,
             "predictive_dynamic_cbf": self._nav.predictive_dynamic_cbf,
             "recovery_enabled": self._nav.recovery_enabled,
+            "ros_dispatched": self._connected,
         }
+
+    def push_robust_nav_assets(
+        self,
+        road_network_yaml: str | None = None,
+        zones_yaml: str | None = None,
+    ) -> dict[str, Any]:
+        self._require_writable("push_robust_nav_assets")
+        dispatched: list[str] = []
+        if road_network_yaml:
+            self._enqueue_service_call(
+                "/robust_nav/control",
+                "robust_nav_ros2/srv/NavControl",
+                {"command": "load_road_network_yaml", "arg": road_network_yaml},
+            )
+            dispatched.append("road_network_yaml")
+        if zones_yaml:
+            self._enqueue_service_call(
+                "/robust_nav/control",
+                "robust_nav_ros2/srv/NavControl",
+                {"command": "load_zones_yaml", "arg": zones_yaml},
+            )
+            dispatched.append("zones_yaml")
+        return {"ok": True, "dispatched": dispatched, "service": "/robust_nav/control"}
+
+    def clear_global_costmap(self) -> dict[str, Any]:
+        self._require_writable("clear_global_costmap")
+        self._enqueue_service_call(
+            "/robust_nav/control",
+            "robust_nav_ros2/srv/NavControl",
+            {"command": "clear_costmap", "arg": ""},
+        )
+        return {"ok": True, "service": "/robust_nav/control"}
 
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         self._require_writable("start_localization_spin")
@@ -679,6 +803,14 @@ class Ros2BridgeConnector(RobotConnector):
                     self.config.cmd_vel_topic,
                     "geometry_msgs/msg/Twist",
                     {"linear": {"x": 0.0, "y": 0.0, "z": 0.0}, "angular": {"x": 0.0, "y": 0.0, "z": 0.0}},
+                )
+            except Exception:
+                pass
+            try:
+                self._enqueue_service_call(
+                    "/robust_nav/control",
+                    "robust_nav_ros2/srv/NavControl",
+                    {"command": "stop", "arg": reason},
                 )
             except Exception:
                 pass

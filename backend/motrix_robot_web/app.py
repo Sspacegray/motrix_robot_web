@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from .connectors import (
     RobotConnector,
     Ros2BridgeConnector,
     build_default_mock_connectors,
+    probe_edge_bridge,
+    probe_r1pro_bridge,
     probe_ros2_bridge,
 )
 from .connectors.mock import MockRobotConnector, _piper_descriptor, _r1pro_descriptor, _w1_descriptor
@@ -67,8 +70,11 @@ class AppContext:
         self.importer = RobotPackageManager(self.store.data_dir / "custom_robots")
         self.motrix_bridge = MotrixReadOnlyBridge()
         self.esdf_cache: dict[str, MapClearanceField] = {}
+        self.coupled_estop_peers: dict[str, set[str]] = {}
         self.connectors: dict[str, RobotConnector] = build_default_mock_connectors()
-        self._load_config_connectors(config_path)
+        env_cfg = os.environ.get("MOTRIX_ROBOT_CONFIG", "").strip()
+        resolved_cfg = config_path or (Path(env_cfg) if env_cfg else None)
+        self._load_config_connectors(resolved_cfg)
 
         self.gates: dict[str, RobotSafetyGate] = {
             rid: RobotSafetyGate(conn.descriptor) for rid, conn in self.connectors.items()
@@ -106,6 +112,7 @@ class AppContext:
             conn.start_background()
         elif desc.connector_type == "r1pro":
             conn = R1ProBridgeConnector(desc, desc.endpoint)
+            conn.start_background()
         elif desc.connector_type == "piper_lelab":
             conn = PiperLeLabConnector(desc, desc.endpoint)
         elif desc.connector_type == "dex_w1":
@@ -113,6 +120,7 @@ class AppContext:
         else:
             # Mainline EdgeConnector (or generic HTTP bridge defaulting to readonly)
             conn = EdgeConnector(desc, desc.endpoint)
+            conn.start_background()
 
         gate = RobotSafetyGate(conn.descriptor)
         rid = desc.id
@@ -136,7 +144,7 @@ class AppContext:
         if robot_id in self.gates:
             self.gates[robot_id].release_lease()
         old_conn = self.connectors.pop(robot_id, None)
-        if isinstance(old_conn, Ros2BridgeConnector):
+        if old_conn is not None:
             try:
                 loop = asyncio.get_running_loop()
                 loop.create_task(old_conn.stop_background())
@@ -145,14 +153,30 @@ class AppContext:
         self.gates.pop(robot_id, None)
         self.kinematics.pop(robot_id, None)
 
-    def stop_robot(self, robot_id: str, reason: str) -> None:
+    def stop_robot(self, robot_id: str, reason: str, _visited: set[str] | None = None) -> None:
+        visited = _visited if _visited is not None else set()
+        if robot_id in visited or robot_id not in self.connectors:
+            return
+        visited.add(robot_id)
         self.connectors[robot_id].safe_stop(reason)
         self.runner.abort_robot_jobs(robot_id, reason)
+        for peer_id in list(self.coupled_estop_peers.get(robot_id) or ()):
+            self.stop_robot(peer_id, f"coupled_from:{robot_id}:{reason}", _visited=visited)
+
+    def _link_coupled_estop(self, a_id: str, b_id: str) -> None:
+        if not a_id or not b_id or a_id == b_id:
+            return
+        self.coupled_estop_peers.setdefault(a_id, set()).add(b_id)
+        self.coupled_estop_peers.setdefault(b_id, set()).add(a_id)
+        ca = self.connectors.get(a_id)
+        if isinstance(ca, EdgeConnector):
+            ca.set_coupled_stop_hook(lambda why, target=b_id: self.stop_robot(target, why))
 
     def _load_config_connectors(self, config_path: Path | None) -> None:
         if not config_path or not config_path.exists():
             return
         cfg = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+        pending_couples: list[tuple[str, str]] = []
         for entry in cfg.get("robots") or []:
             if not isinstance(entry, dict) or not entry.get("id"):
                 continue
@@ -163,17 +187,24 @@ class AppContext:
             mode = str(entry.get("mode", "real"))
             name = str(entry.get("name", rid))
             notes = str(entry.get("notes", ""))
+            rtype = str(entry.get("robot_type") or "")
+            coupled = str(entry.get("coupled_nav_robot_id") or "").strip()
+            if coupled:
+                pending_couples.append((rid, coupled))
 
             if ctype == "edge":
-                desc = _piper_descriptor().model_copy(
+                base_desc = _r1pro_descriptor() if rtype == "r1pro" else _piper_descriptor()
+                desc = base_desc.model_copy(
                     update={"id": rid, "name": name, "mode": mode, "connector_type": "edge", "readonly_only": readonly, "network_note": notes}
                 )
-                self.connectors[rid] = EdgeConnector(desc, base_url)
+                edge_mode = str(entry.get("edge_mode") or "auto")
+                self.connectors[rid] = EdgeConnector(desc, base_url, edge_mode=edge_mode)
             elif ctype == "r1pro":
                 desc = _r1pro_descriptor().model_copy(
                     update={"id": rid, "name": name, "mode": mode, "connector_type": "r1pro", "readonly_only": readonly, "network_note": notes}
                 )
-                self.connectors[rid] = R1ProBridgeConnector(desc, base_url)
+                token = str(entry.get("control_token") or "")
+                self.connectors[rid] = R1ProBridgeConnector(desc, base_url, control_token=token)
             elif ctype == "piper_lelab":
                 desc = _piper_descriptor().model_copy(
                     update={"id": rid, "name": name, "mode": mode, "connector_type": "piper_lelab", "readonly_only": readonly, "network_note": notes}
@@ -182,7 +213,7 @@ class AppContext:
             elif ctype == "ros2_bridge":
                 from .schemas import Ros2BridgeConfig
                 r2_cfg = Ros2BridgeConfig.model_validate(entry.get("ros2_config") or {"ws_url": base_url or "ws://127.0.0.1:9090"})
-                base_desc = _r1pro_descriptor() if entry.get("robot_type") == "r1pro" else _w1_descriptor() if entry.get("robot_type") == "dexforce_w1" else _piper_descriptor()
+                base_desc = _r1pro_descriptor() if rtype == "r1pro" else _w1_descriptor() if rtype == "dexforce_w1" else _piper_descriptor()
                 desc = base_desc.model_copy(
                     update={"id": rid, "name": name, "mode": mode, "connector_type": "ros2_bridge", "readonly_only": readonly, "endpoint": r2_cfg.ws_url, "ros2_config": r2_cfg, "network_note": notes}
                 )
@@ -192,6 +223,10 @@ class AppContext:
                     update={"id": rid, "name": name, "mode": mode, "connector_type": "dex_w1", "readonly_only": True, "network_note": notes}
                 )
                 self.connectors[rid] = DexW1ReadOnlyConnector(desc, base_url)
+
+        for a_id, b_id in pending_couples:
+            if a_id in self.connectors and b_id in self.connectors:
+                self._link_coupled_estop(a_id, b_id)
 
     def get_robot(self, robot_id: str) -> tuple[RobotConnector, RobotSafetyGate]:
         if robot_id not in self.connectors:
@@ -232,8 +267,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         for conn in list(ctx.connectors.values()):
-            if isinstance(conn, Ros2BridgeConnector):
-                conn.start_background()
+            conn.start_background()
         ctx._bg_task = asyncio.create_task(ctx.background_loop())
         try:
             yield
@@ -245,8 +279,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 except asyncio.CancelledError:
                     pass
             for conn in list(ctx.connectors.values()):
-                if isinstance(conn, Ros2BridgeConnector):
-                    await conn.stop_background()
+                await conn.stop_background()
 
     app = FastAPI(title="Motphys Robot Control & Perception Web", version="0.1.0", lifespan=lifespan)
     app.state.ctx = ctx
@@ -441,6 +474,16 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     @app.get("/api/robots/{robot_id}/camera/{stream_key}")
     def get_camera_frame(robot_id: str, stream_key: str) -> Response:
         conn, _ = ctx.get_robot(robot_id)
+        jpeg_bytes = conn.fetch_camera_jpeg(stream_key)
+        if jpeg_bytes:
+            return Response(
+                content=jpeg_bytes,
+                media_type="image/jpeg",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         svg = conn.get_camera_svg(stream_key)
         return Response(
             content=svg,
@@ -451,6 +494,33 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 "X-Content-Type-Options": "nosniff",
             },
         )
+
+    @app.post("/api/robots/r1pro/probe")
+    async def probe_r1pro_route(body: dict[str, Any]) -> dict[str, Any]:
+        return await probe_r1pro_bridge(
+            base_url=str(body.get("base_url") or ""),
+            control_token=str(body.get("control_token") or ""),
+            timeout_s=min(5.0, max(0.5, float(body.get("timeout_s") or 2.5))),
+        )
+
+    @app.post("/api/robots/edge/probe")
+    async def probe_edge_route(body: dict[str, Any]) -> dict[str, Any]:
+        return await probe_edge_bridge(
+            base_url=str(body.get("base_url") or ""),
+            timeout_s=min(5.0, max(0.5, float(body.get("timeout_s") or 2.5))),
+        )
+
+    @app.get("/api/robots/{robot_id}/code-workflows")
+    def list_robot_code_workflows(robot_id: str) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        return conn.list_code_workflows()
+
+    @app.post("/api/robots/{robot_id}/code-workflows/{action}")
+    def control_robot_code_workflow(robot_id: str, action: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        if action != "stop":
+            gate.require_control_authority(conn.get_observation())
+        return conn.control_code_workflow(action, body or {})
 
     # ---- Authority: High-Level Permission vs Underlying Lease & Lease-Free E-Stop ----
     @app.post("/api/robots/{robot_id}/permission")
@@ -501,13 +571,24 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
 
     @app.post("/api/robots/{robot_id}/estop")
     def trigger_estop(robot_id: str, req: EstopRequest | None = None) -> dict[str, Any]:
-        """Always allowed WITHOUT lease or task permission."""
+        """Always allowed WITHOUT lease or task permission (cascades to coupled Edge/Nav peers)."""
         conn, gate = ctx.get_robot(robot_id)
         payload = req or EstopRequest()
-        conn.safe_stop(f"estop:{payload.reason}")
-        ctx.runner.abort_robot_jobs(robot_id, f"estop:{payload.reason}")
+        ctx.stop_robot(robot_id, f"estop:{payload.reason}")
         auth = gate.trigger_estop(source=payload.source, reason=payload.reason)
-        return {"accepted": True, "bypass_lease": True, "scope": "local_mock" if conn.descriptor.connector_type == "mock" else "local_latch_only", "remote_stop_confirmed": False, "authority": auth.model_dump()}
+        coupled = sorted(ctx.coupled_estop_peers.get(robot_id) or ())
+        for peer_id in coupled:
+            peer_gate = ctx.gates.get(peer_id)
+            if peer_gate is not None:
+                peer_gate.trigger_estop(source=payload.source, reason=f"coupled_from:{robot_id}:{payload.reason}")
+        return {
+            "accepted": True,
+            "bypass_lease": True,
+            "coupled_peers_stopped": coupled,
+            "scope": "local_mock" if conn.descriptor.connector_type == "mock" else "forwarded_safe_stop",
+            "remote_stop_confirmed": conn.descriptor.connector_type in ("r1pro", "edge", "ros2_bridge"),
+            "authority": auth.model_dump(),
+        }
 
     @app.post("/api/robots/{robot_id}/estop/clear")
     def clear_estop(robot_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -858,6 +939,22 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             predictive_dynamic_cbf=req.predictive_dynamic_cbf,
             recovery_enabled=req.recovery_enabled,
         )
+
+    @app.post("/api/robots/{robot_id}/navigation/sync-robust-assets")
+    def sync_robust_nav_assets_to_robot(robot_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Push current map's road_network.yaml & zones.yaml to live ROS 2 `robust_nav_engine` (Lease-gated)."""
+        conn, gate = ctx.get_robot(robot_id)
+        gate.require_control_authority(conn.get_observation())
+        map_id = str((body or {}).get("map_id") or "fast_slam_20260914")
+        rn_yaml = road_network_to_yaml(ctx.store.get_road_network(map_id))
+        z_yaml = zones_to_yaml(ctx.store.get_zones(map_id))
+        return conn.push_robust_nav_assets(road_network_yaml=rn_yaml, zones_yaml=z_yaml)
+
+    @app.post("/api/robots/{robot_id}/navigation/clear-costmap")
+    def clear_robot_global_costmap(robot_id: str) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        gate.require_control_authority(conn.get_observation())
+        return conn.clear_global_costmap()
 
     @app.post("/api/robots/{robot_id}/navigation/robust-sim")
     def run_robust_nav_sim(robot_id: str, req: RobustNavSimRequest) -> dict[str, Any]:

@@ -255,7 +255,7 @@ class PolicyState(BaseModel):
 
 
 class ObservationSnapshot(BaseModel):
-    telemetry_source: Literal["mock", "ros2_bridge", "unavailable"] = "mock"
+    telemetry_source: Literal["mock", "ros2_bridge", "r1pro_bridge", "edge", "unavailable"] = "mock"
     robot_id: str
     timestamp: float
     connected: bool = True

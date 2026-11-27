@@ -92,11 +92,30 @@ def test_policy_wizard_no_skip_and_synthetic_eval(client):
 
 def test_configured_real_connector_fail_closed(tmp_path):
     config = tmp_path / "robots.yaml"
-    # Reserved test hostname: constructing this adapter must never do IO.
-    config.write_text("robots:\n  - id: edge-test\n    connector: edge\n    mode: real\n    readonly_only: false\n    base_url: http://robot.invalid\n")
+    # Reserved test hostname: constructing these adapters must never do IO and MUST fail closed.
+    config.write_text(
+        "robots:\n"
+        "  - id: edge-test\n"
+        "    connector: edge\n"
+        "    mode: real\n"
+        "    readonly_only: false\n"
+        "    base_url: http://robot.invalid\n"
+        "  - id: piper-unimpl\n"
+        "    connector: piper_lelab\n"
+        "    mode: real\n"
+        "    readonly_only: false\n"
+        "    base_url: http://robot.invalid\n"
+    )
     with TestClient(create_app(data_dir=tmp_path / "data", config_path=config)) as c:
-        state = c.get("/api/robots/edge-test/state").json()
-        assert state["descriptor"]["integration_status"] == "unimplemented"
-        assert state["observation"]["telemetry_source"] == "unavailable"
-        assert not state["observation"]["connected"]
+        edge_state = c.get("/api/robots/edge-test/state").json()
+        assert edge_state["descriptor"]["integration_status"] == "live"
+        assert edge_state["descriptor"]["readonly_only"] is True
+        assert edge_state["observation"]["telemetry_source"] == "unavailable"
+        assert not edge_state["observation"]["connected"]
         assert c.post("/api/robots/edge-test/lease/acquire", json={"confirm_safety": True}).status_code == 403
+
+        piper_state = c.get("/api/robots/piper-unimpl/state").json()
+        assert piper_state["descriptor"]["integration_status"] == "unimplemented"
+        assert piper_state["observation"]["telemetry_source"] == "unavailable"
+        assert not piper_state["observation"]["connected"]
+        assert c.post("/api/robots/piper-unimpl/lease/acquire", json={"confirm_safety": True}).status_code == 403

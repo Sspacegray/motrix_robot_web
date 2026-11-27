@@ -281,6 +281,7 @@ export function initNavigationTab(container) {
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="button" class="btn btn-sm btn-primary" id="navRunRobustSimBtn" style="flex:1;" title="免 Lease 只读运行 P0+P1 闭环仿真并叠加 MPPI 预测扇形与迎面行人避让轨迹">P0+P1 闭环仿真预演</button>
             <button type="button" class="btn btn-sm" id="navApplyRobustCfgBtn" title="下发实机控制器与路由模式（需 Lease 授权）">应用实机参数</button>
+            <button type="button" class="btn btn-sm" id="navSyncRobustAssetsBtn" title="将当前地图的贝塞尔路网与电子围栏 YAML 热下发至真机 robust_nav_engine（需 Lease）">下发路网/围栏</button>
             <button type="button" class="btn btn-sm" id="navClearRobustSimBtn" hidden>清除预演</button>
           </div>
           <div class="robust-kpi-grid">
@@ -1620,6 +1621,20 @@ export function initNavigationTab(container) {
       notify(`已下发实机导航参数: ${controller_type.toUpperCase()} · ${routing_mode}`, "success");
     } catch (err) {
       notify(`下发导航参数被拒: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navSyncRobustAssetsBtn")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    try {
+      const res = await api.syncRobustNavAssetsToRobot(activeMap.id);
+      if (res?.ok) {
+        notify(`已将 ${activeMap.id} 路网与电子围栏 YAML 热下发至真机`, "success");
+      } else {
+        notify(res?.message || "当前连接器暂不支持在线热下发路网/围栏（Mock 模式可点「导出 YAML」）", "info");
+      }
+    } catch (err) {
+      notify(`下发路网/围栏被拒: ${err.message}`, "error");
     }
   });
 

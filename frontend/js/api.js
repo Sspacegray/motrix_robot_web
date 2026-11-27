@@ -338,6 +338,30 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/robust-config`, payload);
   }
 
+  syncRobustNavAssetsToRobot(mapId) {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/sync-robust-assets`, { map_id: mapId });
+  }
+
+  clearGlobalCostmap() {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/clear-costmap`, {});
+  }
+
+  probeR1ProBridge(baseUrl, controlToken = "") {
+    return this.post("/api/robots/r1pro/probe", { base_url: baseUrl, control_token: controlToken });
+  }
+
+  probeEdgeBridge(baseUrl) {
+    return this.post("/api/robots/edge/probe", { base_url: baseUrl });
+  }
+
+  listCodeWorkflows() {
+    return this.get(`/api/robots/${this.currentRobotId}/code-workflows`);
+  }
+
+  controlCodeWorkflow(action, payload = {}) {
+    return this.post(`/api/robots/${this.currentRobotId}/code-workflows/${encodeURIComponent(action)}`, payload);
+  }
+
   runRobustNavSim(payload) {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/robust-sim`, payload);
   }
