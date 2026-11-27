@@ -310,12 +310,39 @@ export function initJointsTab(container) {
 
   // Dynamic quick robot switcher pills -> delegates through header #robotSelector (preserves safe Lease release!)
   const quickSwitchWrap = container.querySelector(".robot-quick-switch");
+  const builtinRobotIds = new Set(["r1pro-mock", "piper-dual-mock", "dex-w1-mock"]);
   function renderQuickRobotButtons(robots) {
     if (!quickSwitchWrap || !Array.isArray(robots) || !robots.length) return;
     quickSwitchWrap.innerHTML = robots.map((r) => {
       const shortName = r.id === "r1pro-mock" ? "R1 Pro" : r.id === "piper-dual-mock" ? "Piper Dual" : r.id === "dex-w1-mock" ? "Dexforce W1" : r.name;
-      return `<button type="button" class="quick-robot-btn ${r.id === currentDescriptor?.id ? "active" : ""}" data-quick-robot="${escapeHtml(r.id)}">${escapeHtml(shortName)} (${r.dof} DOF)</button>`;
+      const removable = !builtinRobotIds.has(r.id);
+      const delChip = removable
+        ? `<span class="quick-robot-del" role="button" tabindex="0" data-del-robot="${escapeHtml(r.id)}" data-del-custom="${r.is_custom ? "1" : "0"}" data-del-name="${escapeHtml(shortName)}" title="取消/移除该导入机型">×</span>`
+        : "";
+      return `<button type="button" class="quick-robot-btn ${r.id === currentDescriptor?.id ? "active" : ""}" data-quick-robot="${escapeHtml(r.id)}"><span>${escapeHtml(shortName)} (${r.dof} DOF)</span>${delChip}</button>`;
     }).join("");
+    quickSwitchWrap.querySelectorAll("[data-del-robot]").forEach((chip) => {
+      const doRemove = async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const rid = chip.dataset.delRobot;
+        const isCustom = chip.dataset.delCustom === "1";
+        const rname = chip.dataset.delName || rid;
+        if (!confirm(`确定取消并移除「${rname}」(${rid})？`)) return;
+        try {
+          if (isCustom) await api.deleteCustomRobot(rid);
+          else await api.unregisterLiveBridge(rid);
+          notify(`已移除机型: ${rname}`, "info");
+          window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: "r1pro-mock" } }));
+        } catch (err) {
+          notify(`移除机型失败: ${err.message}`, "error");
+        }
+      };
+      chip.addEventListener("click", doRemove);
+      chip.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") doRemove(ev);
+      });
+    });
     quickSwitchWrap.querySelectorAll("[data-quick-robot]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const targetId = btn.dataset.quickRobot;

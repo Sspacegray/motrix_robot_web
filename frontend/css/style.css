@@ -1098,10 +1098,12 @@ dialog:modal {margin:auto;}
 @keyframes pulse-green {0%, 100% {opacity:1;} 50% {opacity:0.4;}}
 
 /* Upgrade v7: 3-Robot URDF Studio Switcher, Loading Progress, Real 3D PCD Controls & Saved Waypoints */
-.robot-quick-switch {display:inline-flex; align-items:center; gap:4px; background:var(--bg-subtle); padding:3px; border:1px solid var(--border); border-radius:6px;}
-.quick-robot-btn {border:1px solid transparent; background:transparent; color:var(--text-muted); font-size:12px; font-weight:500; padding:4px 10px; border-radius:4px; cursor:pointer; transition:all .15s ease; white-space:nowrap;}
+.robot-quick-switch {display:inline-flex; align-items:center; gap:4px; background:var(--bg-subtle); padding:3px; border:1px solid var(--border); border-radius:6px; flex-wrap:wrap;}
+.quick-robot-btn {display:inline-flex; align-items:center; gap:6px; border:1px solid transparent; background:transparent; color:var(--text-muted); font-size:12px; font-weight:500; padding:4px 10px; border-radius:4px; cursor:pointer; transition:all .15s ease; white-space:nowrap;}
 .quick-robot-btn:hover {color:var(--text-main); background:rgba(255,255,255,.7);}
 .quick-robot-btn.active {background:var(--bg-surface); color:var(--accent); border-color:#c5e3e5; font-weight:600; box-shadow:0 1px 2px rgba(15,23,42,.06);}
+.quick-robot-del {display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; border-radius:999px; font-size:12px; line-height:1; color:var(--text-muted); background:rgba(148,163,184,.18); transition:all .15s ease;}
+.quick-robot-del:hover {background:var(--danger); color:#fff;}
 
 .viewport-loading-overlay {position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); min-width:220px; max-width:80%; background:rgba(15,23,42,.86); border:1px solid rgba(255,255,255,.16); border-radius:8px; padding:12px 16px; color:#f1f5f9; z-index:5; backdrop-filter:blur(6px); pointer-events:none; box-shadow:0 8px 24px rgba(0,0,0,.3);}
 .viewport-loading-overlay[hidden] {display:none!important;}

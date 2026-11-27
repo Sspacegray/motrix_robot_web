@@ -449,6 +449,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                     "type": c.descriptor.connector_type,
                     "mode": c.descriptor.mode,
                     "readonly_only": c.descriptor.readonly_only,
+                    "is_custom": c.descriptor.is_custom,
                     "mapping": c.contract_mapping() if hasattr(c, "contract_mapping") else {"transport": "in-process mock"},
                 }
                 for c in ctx.connectors.values()

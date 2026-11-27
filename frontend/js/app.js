@@ -149,6 +149,7 @@ class MotphysRobotApp {
         }
         const robot = this.allRobots.find((r) => r.id === targetId);
         if (robot) this._updateCapabilitiesUI(robot.capabilities);
+        this._syncRemoveRobotButton(robot);
       }
     } catch (err) {
       console.error("Failed to load robots:", err);
@@ -156,7 +157,41 @@ class MotphysRobotApp {
     }
   }
 
+  _syncRemoveRobotButton(robot) {
+    const btn = document.querySelector("#btnRemoveActiveCustomRobot");
+    if (!btn) return;
+    const builtin = new Set(["r1pro-mock", "piper-dual-mock", "dex-w1-mock"]);
+    const removable = Boolean(robot && !builtin.has(robot.id));
+    btn.hidden = !removable;
+    if (removable) {
+      btn.dataset.robotId = robot.id;
+      btn.dataset.isCustom = robot.is_custom ? "1" : "0";
+      btn.textContent = robot.is_custom ? "移除已导入机型" : "移除该实机通道";
+    }
+  }
+
   _setupHeaderControls() {
+    // Contextual delete button for currently selected imported custom robot / runtime bridge
+    const removeBtn = document.querySelector("#btnRemoveActiveCustomRobot");
+    if (removeBtn) {
+      removeBtn.addEventListener("click", async () => {
+        const rid = removeBtn.dataset.robotId;
+        const isCustom = removeBtn.dataset.isCustom === "1";
+        if (!rid) return;
+        const robot = this.allRobots.find((r) => r.id === rid);
+        const label = robot?.name || rid;
+        if (!confirm(`确定移除「${label}」(${rid})？移除后将自动切回 R1 Pro。`)) return;
+        try {
+          if (isCustom) await api.deleteCustomRobot(rid);
+          else await api.unregisterLiveBridge(rid);
+          this._showToast(`已移除机型: ${label}`, "info");
+          await this._loadRobots("r1pro-mock");
+        } catch (err) {
+          this._showToast(`移除机型失败: ${err.message}`, "danger");
+        }
+      });
+    }
+
     // Robot Selector change
     const selector = document.querySelector("#robotSelector");
     selector.addEventListener("change", async (e) => {
@@ -182,6 +217,7 @@ class MotphysRobotApp {
       if (robot) {
         this._updateCapabilitiesUI(robot.capabilities);
       }
+      this._syncRemoveRobotButton(robot);
     });
 
     // Task Permission Pill click -> quick switch

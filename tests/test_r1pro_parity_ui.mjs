@@ -42,3 +42,13 @@ test("Perception, Navigation and Policy tabs wire MJPEG, reregister, ArUco fine,
   assert.match(pol, /id="btnVlaConnect"/);
   assert.match(pol, /id="btnEdgeResetSafeStop"/);
 });
+
+test("Imported custom robots can be removed from quick pills, topbar and Diagnostics", async () => {
+  const html = await readFile(new URL("../frontend/index.html", import.meta.url), "utf8");
+  const joints = await readFile(new URL("../frontend/js/tabs/joints.js", import.meta.url), "utf8");
+  const diag = await readFile(new URL("../frontend/js/tabs/diagnostics.js", import.meta.url), "utf8");
+  assert.match(html, /id="btnRemoveActiveCustomRobot"/);
+  assert.match(joints, /data-del-robot/);
+  assert.match(joints, /api\.deleteCustomRobot/);
+  assert.match(diag, /c\.is_custom/);
+});

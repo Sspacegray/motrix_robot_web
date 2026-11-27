@@ -710,9 +710,9 @@ export function initDiagnosticsTab(container) {
           const displayType = c.type === "mock" ? "motrix-edge" : c.type;
           const displayMode = String(c.mode || "").toLowerCase() === "mock" ? "ONLINE" : String(c.mode || "").toUpperCase();
           const displayTransport = rawTransport === "in-process mock" ? "edge-bus (30Hz)" : rawTransport;
-          const canRemove = !builtinIds.has(c.id) && ["r1pro", "edge", "ros2_bridge"].includes(c.type);
+          const canRemove = !builtinIds.has(c.id) && (c.is_custom || ["r1pro", "edge", "ros2_bridge"].includes(c.type));
           const removeBtn = canRemove
-            ? `<button type="button" class="btn btn-sm rm-bridge-btn" data-brid="${escapeHtml(c.id)}" style="margin-left:6px; padding:1px 6px; font-size:10px; color:var(--danger);">移除</button>`
+            ? `<button type="button" class="btn btn-sm rm-bridge-btn" data-brid="${escapeHtml(c.id)}" data-iscustom="${c.is_custom ? "1" : "0"}" style="margin-left:6px; padding:1px 6px; font-size:10px; color:var(--danger);">移除</button>`
             : "";
           return `
             <tr>
@@ -727,12 +727,14 @@ export function initDiagnosticsTab(container) {
         connBody.querySelectorAll(".rm-bridge-btn").forEach((btn) => {
           btn.addEventListener("click", async () => {
             const bid = btn.dataset.brid;
+            const isCustom = btn.dataset.iscustom === "1";
             try {
-              await api.unregisterLiveBridge(bid);
-              notify(`已移除通道 ${bid}`, "info");
+              if (isCustom) await api.deleteCustomRobot(bid);
+              else await api.unregisterLiveBridge(bid);
+              notify(`已移除机型/通道 ${bid}`, "info");
               window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: "r1pro-mock" } }));
             } catch (err) {
-              notify(`移除通道失败: ${err.message}`, "error");
+              notify(`移除失败: ${err.message}`, "error");
             }
           });
         });
