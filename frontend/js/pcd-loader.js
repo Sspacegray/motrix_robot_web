@@ -150,18 +150,64 @@ function intensityColor(t) {
   return [0.15 + 0.85 * Math.pow(c, 0.7), 0.30 + 0.68 * c, 0.52 + 0.44 * (1 - Math.abs(c - 0.45))];
 }
 
-// Dual-stage offline 3D dynamic-obstacle / walking-ghost filter (zero API / network imports):
-// Stage A: Pure 3D column density + vertical Z-span + 8-connected blob pruning (removes sparse
-//          mid-air trails and small detached pedestrian blobs while keeping static walls, floor & ceiling).
-// Stage B: Optional aligned 2D occupancy free-space carving (carves mid-body 3D ghosts hovering above
-//          verified ray-carved 2D free corridors far from physical walls, plus honors 2D eraser strokes).
+// Helper: fast O(W*H) separable Chebyshev/box dilation on a 2D Uint8Array mask.
+function dilateMask2D(src, w, h, radPx) {
+  const n = w * h;
+  const horiz = new Uint8Array(n);
+  const out = new Uint8Array(n);
+  const r = Math.max(1, radPx);
+  for (let y = 0; y < h; y++) {
+    const row = y * w;
+    let run = 0;
+    for (let x = 0; x < w; x++) {
+      if (src[row + x]) run = r + 1;
+      else if (run > 0) run--;
+      if (run > 0) horiz[row + x] = 1;
+    }
+    run = 0;
+    for (let x = w - 1; x >= 0; x--) {
+      if (src[row + x]) run = r + 1;
+      else if (run > 0) run--;
+      if (run > 0) horiz[row + x] = 1;
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let run = 0;
+    for (let y = 0; y < h; y++) {
+      const idx = y * w + x;
+      if (horiz[idx]) run = r + 1;
+      else if (run > 0) run--;
+      if (run > 0) out[idx] = 1;
+    }
+    run = 0;
+    for (let y = h - 1; y >= 0; y--) {
+      const idx = y * w + x;
+      if (horiz[idx]) run = r + 1;
+      else if (run > 0) run--;
+      if (run > 0) out[idx] = 1;
+    }
+  }
+  return out;
+}
+
+// Static-Preserving 3D Dynamic-Obstacle / Walking-Ghost Filter (zero API / network imports):
+// Key physical principle (Occlusion-Shadow + Wall-Skin Conservation):
+//   - Static obstacles (walls, desks, workstations, cabinets, racks, far walls) persistently block
+//     LiDAR rays -> their 3D connected component ALWAYS retains 2D occupied legs/edges and/or 2D
+//     unknown occlusion shadow (or hugs a wall face as a dense surface overhang).
+//   - Walking pedestrians / moving carts are transient -> once they move on, subsequent LiDAR scans
+//     carve 92-100% of their footprint to 2D FREE with ~0% occlusion shadow, leaving only detached
+//     corridor ghosts.
+//   - When no aligned 2D map is supplied, falls back strictly to conservative isolated sparse-speckle
+//     pruning so standalone static furniture, tables, and far walls are NEVER deleted.
 export function filterDynamicObstacles3D(parsed, {
   obsMinH = 0.16,
-  obsMaxH = 1.98,
+  obsMaxH = 2.02,
   colRes = 0.14,
   aligned2dGrid = null,
   mapYaml = null,
-  freeCarveMarginM = 0.24,
+  wallTightMarginM = 0.14,
+  wallNearMarginM = 0.28,
 } = {}) {
   if (!parsed || !parsed.count || !parsed.positions) return parsed;
   const pos = parsed.positions;
@@ -169,20 +215,32 @@ export function filterDynamicObstacles3D(parsed, {
   const n = parsed.count;
   const b = parsed.bounds;
 
-  // Estimate dominant ground floor Z from low points
-  let zSum = 0;
+  // Estimate dominant ground floor Z from low points (robust median via histogram)
+  const zBins = new Int32Array(220); // -0.75..0.35 in 5mm bins
   let zCnt = 0;
   const sampleStride = n > 200000 ? 4 : 1;
   for (let i = 0; i < n; i += sampleStride) {
     const z = pos[i * 3 + 2];
     if (z > -0.75 && z < 0.35) {
-      zSum += z;
+      const bi = Math.max(0, Math.min(219, Math.floor((z + 0.75) * 200)));
+      zBins[bi]++;
       zCnt++;
     }
   }
-  const zFloor = zCnt > 0 ? zSum / zCnt : Math.max(-0.5, Math.min(0.15, b.minZ));
+  let zFloor = Math.max(-0.5, Math.min(0.15, b.minZ));
+  if (zCnt > 0) {
+    let acc = 0;
+    const half = zCnt >> 1;
+    for (let bi = 0; bi < 220; bi++) {
+      acc += zBins[bi];
+      if (acc >= half) {
+        zFloor = -0.75 + (bi + 0.5) / 200;
+        break;
+      }
+    }
+  }
 
-  // Stage A: 3D XY column obstacle density, vertical Z-span, and small-blob pruning
+  // Build 3D XY obstacle column statistics for points in [zFloor + obsMinH, zFloor + obsMaxH]
   const ox = b.minX - 0.5;
   const oy = b.minY - 0.5;
   const spanX = Math.max(1.0, b.maxX - b.minX + 1.0);
@@ -194,56 +252,173 @@ export function filterDynamicObstacles3D(parsed, {
   const cells = w * h;
   const inv = 1.0 / res;
 
-  const obsCnt = new Uint16Array(cells);
-  const obsMinZ = new Float32Array(cells).fill(Infinity);
-  const obsMaxZ = new Float32Array(cells).fill(-Infinity);
+  const colCnt = new Uint16Array(cells);
+  const colMinZ = new Float32Array(cells).fill(99);
+  const colMaxZ = new Float32Array(cells).fill(-99);
+
+  // Prepare aligned 2D occupancy masks (physicalCls ignores software virtual walls)
+  let has2d = false;
+  let g2w = 0, g2h = 0, g2res = 0.05, g2ox = 0, g2oy = 0;
+  let pCls = null;
+  let occTight = null;
+  let occNear = null;
+  if (aligned2dGrid && mapYaml && Array.isArray(mapYaml.origin)) {
+    g2w = aligned2dGrid.width;
+    g2h = aligned2dGrid.height;
+    g2res = Math.max(1e-4, Number(mapYaml.resolution) || aligned2dGrid.resolution || 0.05);
+    g2ox = Number(mapYaml.origin[0]) || 0;
+    g2oy = Number(mapYaml.origin[1]) || 0;
+    const rawCls = aligned2dGrid.physicalCls || aligned2dGrid.cls;
+    if (rawCls && rawCls.length === g2w * g2h) {
+      has2d = true;
+      pCls = rawCls;
+      const occBin = new Uint8Array(g2w * g2h);
+      for (let i = 0; i < g2w * g2h; i++) {
+        if (pCls[i] === 2) occBin[i] = 1;
+      }
+      occTight = dilateMask2D(occBin, g2w, g2h, Math.max(1, Math.round(wallTightMarginM / g2res)));
+      occNear = dilateMask2D(occBin, g2w, g2h, Math.max(2, Math.round(wallNearMarginM / g2res)));
+    }
+  }
+
+  const cOcc = has2d ? new Uint16Array(cells) : null;
+  const cNear = has2d ? new Uint16Array(cells) : null;
+  const cUnk = has2d ? new Uint16Array(cells) : null;
+  const cFree = has2d ? new Uint16Array(cells) : null;
 
   for (let i = 0; i < n; i++) {
     const o = i * 3;
     const z = pos[o + 2];
     const rh = z - zFloor;
     if (rh < obsMinH || rh > obsMaxH) continue;
-    const gx = Math.floor((pos[o] - ox) * inv);
-    const gy = Math.floor((pos[o + 1] - oy) * inv);
+    const x = pos[o];
+    const y = pos[o + 1];
+    const gx = Math.floor((x - ox) * inv);
+    const gy = Math.floor((y - oy) * inv);
     if (gx < 0 || gx >= w || gy < 0 || gy >= h) continue;
     const idx = gy * w + gx;
-    if (obsCnt[idx] < 65535) obsCnt[idx]++;
-    if (z < obsMinZ[idx]) obsMinZ[idx] = z;
-    if (z > obsMaxZ[idx]) obsMaxZ[idx] = z;
-  }
+    if (colCnt[idx] < 65535) colCnt[idx]++;
+    if (rh < colMinZ[idx]) colMinZ[idx] = rh;
+    if (rh > colMaxZ[idx]) colMaxZ[idx] = rh;
 
-  // Density-adaptive thresholds for dense static walls vs transient pedestrian trails
-  const denseThresh = n >= 250000 ? 20 : n >= 40000 ? 6 : 2;
-  const tallThresh = n >= 250000 ? 9 : n >= 40000 ? 3 : 2;
-  const maxBlobCells = n >= 40000 ? 18 : 6;
-  const maxBlobPts = n >= 250000 ? 750 : n >= 40000 ? 180 : 30;
-
-  const isStaticWall = new Uint8Array(cells);
-  for (let i = 0; i < cells; i++) {
-    if (obsCnt[i] === 0) continue;
-    const span = obsMaxZ[i] - obsMinZ[i];
-    if (obsCnt[i] >= denseThresh || (obsCnt[i] >= tallThresh && span >= 0.72)) {
-      isStaticWall[i] = 1;
+    if (has2d) {
+      const px = Math.floor((x - g2ox) / g2res);
+      const py = Math.floor(g2h - (y - g2oy) / g2res);
+      if (px >= 0 && px < g2w && py >= 0 && py < g2h) {
+        const pi = py * g2w + px;
+        if (occTight[pi]) {
+          if (cOcc[idx] < 65535) cOcc[idx]++;
+        } else if (pCls[pi] === 0) {
+          if (cUnk[idx] < 65535) cUnk[idx]++;
+        } else if (pCls[pi] === 1) {
+          if (cFree[idx] < 65535) cFree[idx]++;
+        }
+        if (occNear[pi] && cNear[idx] < 65535) cNear[idx]++;
+      }
     }
   }
 
-  // Connected-component pruning of small detached dynamic blobs inside corridors
+  const dynCell = new Uint8Array(cells);
+  const protectedStatic = new Uint8Array(cells);
   const vis = new Uint8Array(cells);
   const q = new Int32Array(cells);
   const n8 = [-1, 1, -w, w, -w - 1, -w + 1, w - 1, w + 1];
   let prunedBlobs = 0;
+  let carvedByFreeSpace = 0;
 
+  // Stage A (when 2D ray-carved occupancy map is available):
+  // Connected-component Occlusion-Shadow + Wall-Skin + Overhang analysis on non-wall cells.
+  if (has2d) {
+    const cand = new Uint8Array(cells);
+    for (let i = 0; i < cells; i++) {
+      if (colCnt[i] === 0) continue;
+      if (cOcc[i] > 0) {
+        protectedStatic[i] = 1;
+        continue; // Strict physical wall/furniture edge
+      }
+      if (cNear[i] > 0 && colCnt[i] >= 14) {
+        protectedStatic[i] = 1;
+        continue; // Dense static wall/counter/table overhang
+      }
+      cand[i] = 1;
+    }
+
+    for (let i = 0; i < cells; i++) {
+      if (!cand[i] || vis[i]) continue;
+      let hd = 0;
+      let tl = 0;
+      q[tl++] = i;
+      vis[i] = 1;
+      let totPts = 0;
+      let unkPts = 0;
+      let freePts = 0;
+      let nearCells = 0;
+      let maxCol = 0;
+      while (hd < tl) {
+        const cur = q[hd++];
+        const cc = colCnt[cur];
+        totPts += cc;
+        unkPts += cUnk[cur];
+        freePts += cFree[cur];
+        if (cNear[cur] > 0) nearCells++;
+        if (cc > maxCol) maxCol = cc;
+        const cx = cur % w;
+        const cy = (cur - cx) / w;
+        if (cx === 0 || cx === w - 1 || cy === 0 || cy === h - 1) continue;
+        for (let d = 0; d < 8; d++) {
+          const ni = cur + n8[d];
+          if (cand[ni] && !vis[ni]) {
+            vis[ni] = 1;
+            q[tl++] = ni;
+          }
+        }
+      }
+
+      const fUnk = unkPts / Math.max(1, totPts);
+      const fFree = freePts / Math.max(1, totPts);
+      const fNear = nearCells / Math.max(1, tl);
+      const meanCol = totPts / Math.max(1, tl);
+
+      // Rule 1: Any real 2D occlusion shadow -> static desk / cabinet / ramp / inner room!
+      // Rule 2: Thin wall/furniture skin plastered onto 2D OCC -> protect static structure!
+      // Rule 3: Massive ultra-dense static overhang/counter without shadow -> protect!
+      if (fUnk >= 0.04 || fNear >= 0.55 || (maxCol >= 55 && meanCol >= 22 && totPts >= 900)) {
+        for (let k = 0; k < tl; k++) protectedStatic[q[k]] = 1;
+        continue;
+      }
+      // Rule 4: Component sits >= 92% inside ray-carved 2D FREE space with ~0 occlusion shadow -> dynamic ghost!
+      if (fFree >= 0.92) {
+        prunedBlobs++;
+        for (let k = 0; k < tl; k++) dynCell[q[k]] = 1;
+      } else {
+        for (let k = 0; k < tl; k++) protectedStatic[q[k]] = 1;
+      }
+    }
+  }
+
+  // Stage B: Conservative Pure-3D Isolated Floating Sparse-Speckle Pruner
+  // Runs over whole remaining 3D components (never slicing fringes off Stage-A protected static objects!).
+  vis.fill(0);
   for (let i = 0; i < cells; i++) {
-    if (!isStaticWall[i] || vis[i]) continue;
+    if (colCnt[i] === 0 || dynCell[i] || vis[i]) continue;
     let hd = 0;
     let tl = 0;
     q[tl++] = i;
     vis[i] = 1;
     let totPts = 0;
+    let maxCol = 0;
+    let minZ = 99;
+    let touchesProtected = false;
     let touchesEdge = false;
     while (hd < tl) {
       const cur = q[hd++];
-      totPts += obsCnt[cur];
+      const cc = colCnt[cur];
+      totPts += cc;
+      if (cc > maxCol) maxCol = cc;
+      if (colMinZ[cur] < minZ) minZ = colMinZ[cur];
+      if (protectedStatic[cur] || (has2d && (cOcc[cur] > 0 || cNear[cur] > 0 || cUnk[cur] > 0))) {
+        touchesProtected = true;
+      }
       const cx = cur % w;
       const cy = (cur - cx) / w;
       if (cx === 0 || cx === w - 1 || cy === 0 || cy === h - 1) {
@@ -252,82 +427,16 @@ export function filterDynamicObstacles3D(parsed, {
       }
       for (let d = 0; d < 8; d++) {
         const ni = cur + n8[d];
-        if (isStaticWall[ni] && !vis[ni]) {
+        if (colCnt[ni] > 0 && !dynCell[ni] && !vis[ni]) {
           vis[ni] = 1;
           q[tl++] = ni;
         }
       }
     }
-    if (!touchesEdge && tl <= maxBlobCells && totPts < maxBlobPts) {
+    const meanCol = totPts / Math.max(1, tl);
+    if (!touchesProtected && !touchesEdge && tl <= 10 && totPts <= 45 && maxCol <= 6 && meanCol <= 3.5 && (minZ >= 0.28 || totPts <= 15)) {
       prunedBlobs++;
-      for (let k = 0; k < tl; k++) isStaticWall[q[k]] = 0;
-    }
-  }
-
-  // 1-cell dilation keeps true structural wall edges crisp & continuous
-  const keepObs = new Uint8Array(isStaticWall);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const idx = row + x;
-      if (isStaticWall[idx]) continue;
-      if (isStaticWall[idx - 1] || isStaticWall[idx + 1] || isStaticWall[idx - w] || isStaticWall[idx + w]) {
-        keepObs[idx] = 1;
-      }
-    }
-  }
-
-  // Stage B: Precompute physical-wall protection mask on aligned 2D occupancy map (ignores virtual walls!)
-  let freeCarveMask = null;
-  let g2w = 0, g2h = 0, g2res = 0.05, g2ox = 0, g2oy = 0;
-  if (aligned2dGrid && mapYaml && Array.isArray(mapYaml.origin)) {
-    g2w = aligned2dGrid.width;
-    g2h = aligned2dGrid.height;
-    g2res = Math.max(1e-4, Number(mapYaml.resolution) || aligned2dGrid.resolution || 0.05);
-    g2ox = Number(mapYaml.origin[0]) || 0;
-    g2oy = Number(mapYaml.origin[1]) || 0;
-    const pCls = aligned2dGrid.physicalCls || aligned2dGrid.cls;
-    if (pCls && pCls.length === g2w * g2h) {
-      // Dilate physical 2D walls by freeCarveMarginM so real wall points are strictly protected
-      const radPx = Math.max(1, Math.round(freeCarveMarginM / g2res));
-      const nearWall = new Uint8Array(g2w * g2h);
-      // Fast separable horizontal + vertical box dilation of physical walls
-      const horiz = new Uint8Array(g2w * g2h);
-      for (let y = 0; y < g2h; y++) {
-        const row = y * g2w;
-        let run = 0;
-        for (let x = 0; x < g2w; x++) {
-          if (pCls[row + x] === 2) run = radPx + 1;
-          else if (run > 0) run--;
-          if (run > 0) horiz[row + x] = 1;
-        }
-        run = 0;
-        for (let x = g2w - 1; x >= 0; x--) {
-          if (pCls[row + x] === 2) run = radPx + 1;
-          else if (run > 0) run--;
-          if (run > 0) horiz[row + x] = 1;
-        }
-      }
-      for (let x = 0; x < g2w; x++) {
-        let run = 0;
-        for (let y = 0; y < g2h; y++) {
-          const idx = y * g2w + x;
-          if (horiz[idx]) run = radPx + 1;
-          else if (run > 0) run--;
-          if (run > 0) nearWall[idx] = 1;
-        }
-        run = 0;
-        for (let y = g2h - 1; y >= 0; y--) {
-          const idx = y * g2w + x;
-          if (horiz[idx]) run = radPx + 1;
-          else if (run > 0) run--;
-          if (run > 0) nearWall[idx] = 1;
-        }
-      }
-      freeCarveMask = new Uint8Array(g2w * g2h);
-      for (let i = 0; i < g2w * g2h; i++) {
-        if (pCls[i] === 1 && !nearWall[i]) freeCarveMask[i] = 1;
-      }
+      for (let k = 0; k < tl; k++) dynCell[q[k]] = 1;
     }
   }
 
@@ -335,7 +444,6 @@ export function filterDynamicObstacles3D(parsed, {
   const keepFlags = new Uint8Array(n);
   let kept = 0;
   let dynamicRemoved = 0;
-  let carvedByFreeSpace = 0;
 
   for (let i = 0; i < n; i++) {
     const o = i * 3;
@@ -346,22 +454,11 @@ export function filterDynamicObstacles3D(parsed, {
     let isDynamic = false;
 
     if (rh >= obsMinH && rh <= obsMaxH) {
-      // Check Stage B (ray-carved 2D open corridor free space) first
-      if (freeCarveMask) {
-        const px = Math.floor((x - g2ox) / g2res);
-        const py = Math.floor(g2h - (y - g2oy) / g2res);
-        if (px >= 0 && px < g2w && py >= 0 && py < g2h && freeCarveMask[py * g2w + px]) {
-          isDynamic = true;
-          carvedByFreeSpace++;
-        }
-      }
-      // Check Stage A (3D geometric density + detached blob pruner)
-      if (!isDynamic) {
-        const gx = Math.floor((x - ox) * inv);
-        const gy = Math.floor((y - oy) * inv);
-        if (gx >= 0 && gx < w && gy >= 0 && gy < h && !keepObs[gy * w + gx]) {
-          isDynamic = true;
-        }
+      const gx = Math.floor((x - ox) * inv);
+      const gy = Math.floor((y - oy) * inv);
+      if (gx >= 0 && gx < w && gy >= 0 && gy < h && dynCell[gy * w + gx]) {
+        isDynamic = true;
+        if (has2d && cFree[gy * w + gx] > 0) carvedByFreeSpace++;
       }
     }
 

@@ -159,3 +159,91 @@ test('buildColoredPcdCloud with hideGround removes tilted floor while keeping st
     assert.ok(noGnd.positions[i * 3 + 2] >= 0.30, 'no floor points should remain');
   }
 });
+
+test('filterDynamicObstacles3D preserves static desks, cabinets, and far walls while removing corridor pedestrian ghosts', () => {
+  const pts = [];
+  // Floor (0..10m x 0..10m)
+  for (let x = 0; x <= 10; x += 0.25) {
+    for (let y = 0; y <= 10; y += 0.25) pts.push([x, y, 0.0, 20]);
+  }
+  // 1. Static wall along x = 0.4
+  for (let y = 0.5; y <= 9.5; y += 0.1) {
+    for (let z = 0.2; z <= 1.8; z += 0.2) pts.push([0.4, y, z, 80]);
+  }
+  // 2. Standalone static low desk/table at x in [2.0, 3.6], y in [2.0, 3.0], z in [0.25, 0.78]
+  //    (even though tabletop sits partly over 2D free pixels, its interior casts a 2D unknown occlusion shadow)
+  for (let x = 2.0; x <= 3.6; x += 0.08) {
+    for (let y = 2.0; y <= 3.0; y += 0.08) {
+      pts.push([x, y, 0.75, 60]); // flat tabletop
+    }
+  }
+  for (const [lx, ly] of [[2.05, 2.05], [3.55, 2.05], [2.05, 2.95], [3.55, 2.95]]) {
+    for (let z = 0.22; z <= 0.72; z += 0.08) pts.push([lx, ly, z, 65]); // desk legs
+  }
+  // 3. Far-range static wall at x = 9.2 (sparse low density, sits in 2D unknown)
+  for (let y = 1.0; y <= 9.0; y += 0.35) {
+    for (let z = 0.5; z <= 1.7; z += 0.45) pts.push([9.2, y, z, 50]);
+  }
+  // 4. Walking pedestrian ghost trail in open 2D FREE corridor around x in [5.4, 6.2], y in [4.0, 7.0]
+  for (let s = 0; s < 6; s++) {
+    const cy = 4.2 + s * 0.48;
+    for (let k = 0; k < 18; k++) {
+      pts.push([5.7 + (k % 3) * 0.09, cy + Math.floor(k / 3) * 0.04, 0.35 + (k % 6) * 0.24, 40]);
+    }
+  }
+
+  // Construct aligned 2D occupancy grid (0.10m/px, 100x100, origin [0, 0])
+  const g2w = 100;
+  const g2h = 100;
+  const g2res = 0.10;
+  const physicalCls = new Uint8Array(g2w * g2h).fill(1); // default 2D FREE
+  const setCell = (wx, wy, val) => {
+    const px = Math.floor(wx / g2res);
+    const py = Math.floor(g2h - wy / g2res);
+    if (px >= 0 && px < g2w && py >= 0 && py < g2h) physicalCls[py * g2w + px] = val;
+  };
+  // Wall is 2D OCC
+  for (let y = 0.4; y <= 9.6; y += 0.05) setCell(0.4, y, 2);
+  // Desk interior shadow is 2D UNK (0) with 2D OCC legs, while outer tabletop rim sits over 2D FREE (1)
+  for (let x = 2.2; x <= 3.4; x += 0.05) {
+    for (let y = 2.2; y <= 2.8; y += 0.05) setCell(x, y, 0);
+  }
+  for (const [lx, ly] of [[2.05, 2.05], [3.55, 2.05], [2.05, 2.95], [3.55, 2.95]]) setCell(lx, ly, 2);
+  // Far wall is in 2D UNK (0)
+  for (let x = 8.9; x <= 9.6; x += 0.05) {
+    for (let y = 0.8; y <= 9.2; y += 0.05) setCell(x, y, 0);
+  }
+
+  const parsed = parsePcdBuffer(makeBinaryPcd(pts));
+  const cleaned = filterDynamicObstacles3D(parsed, {
+    aligned2dGrid: { width: g2w, height: g2h, resolution: g2res, physicalCls },
+    mapYaml: { resolution: g2res, origin: [0, 0, 0] },
+  });
+
+  let deskKept = 0;
+  let farWallKept = 0;
+  let ghostKept = 0;
+  for (let i = 0; i < cleaned.count; i++) {
+    const x = cleaned.positions[i * 3];
+    const y = cleaned.positions[i * 3 + 1];
+    const z = cleaned.positions[i * 3 + 2];
+    if (z < 0.2) continue;
+    if (x >= 1.9 && x <= 3.7 && y >= 1.9 && y <= 3.1) deskKept++;
+    if (x >= 9.0 && x <= 9.4) farWallKept++;
+    if (x >= 5.2 && x <= 6.4 && y >= 3.8 && y <= 7.5) ghostKept++;
+  }
+  assert.ok(deskKept >= 280, `static desk must survive completely intact, got ${deskKept}`);
+  assert.ok(farWallKept >= 60, `far low-density wall must survive completely intact, got ${farWallKept}`);
+  assert.equal(ghostKept, 0, `corridor walking pedestrian ghosts must be fully removed, got ${ghostKept}`);
+
+  // Pure 3D mode (no 2D grid) must ALSO keep the standalone static desk intact!
+  const cleaned3d = filterDynamicObstacles3D(parsed);
+  let deskKept3d = 0;
+  for (let i = 0; i < cleaned3d.count; i++) {
+    const x = cleaned3d.positions[i * 3];
+    const y = cleaned3d.positions[i * 3 + 1];
+    const z = cleaned3d.positions[i * 3 + 2];
+    if (z >= 0.2 && x >= 1.9 && x <= 3.7 && y >= 1.9 && y <= 3.1) deskKept3d++;
+  }
+  assert.ok(deskKept3d >= 280, `static desk must survive in pure-3D mode too, got ${deskKept3d}`);
+});
