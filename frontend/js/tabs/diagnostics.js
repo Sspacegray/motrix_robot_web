@@ -131,22 +131,78 @@ export function initDiagnosticsTab(container) {
           </div>
         </div>
 
-        <!-- ROS 2 WebSocket Bridge Integration & Live Probe -->
+        <!-- Unified Live Bridge Probe & One-Click Registration Wizard (R1 Pro pc10 / Edge / ROS 2) -->
         <div class="card" style="margin-bottom:0;">
-          <div class="card-header" style="margin-bottom:8px;">
-            <span class="card-title">ROS 2 通信接入探针 (rosbridge WebSocket · 零 rclpy 依赖)</span>
-            <span class="badge badge-info">默认只读镜像</span>
+          <div class="card-header" style="margin-bottom:8px; flex-wrap:wrap; gap:8px;">
+            <span class="card-title">实机通道一键探测与接入向导 (pc10 / Edge / ROS 2)</span>
+            <span class="badge badge-info">默认只读镜像 · Fail-Closed</span>
           </div>
-          <div style="font-size:12px; color:var(--text-muted); line-height:1.5;">
-            推荐在 ROS 2 机器人侧启动标准 <code>rosbridge_server</code>，Web 端通过 <code>Ros2BridgeConnector</code> 跨网段接入 <code>/joint_states</code>、<code>/odom</code>、<code>/battery_state</code>（主线仍优先对接 <code>motrix-edge /v1</code>，严禁产生第二 CAN 写者）：
+          <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="r1pro" style="background:var(--accent-light); color:var(--accent);">R1 Pro (pc10:8080)</button>
+            <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="edge">Edge Bridge (:8090)</button>
+            <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="ros2">ROS 2 Robust-Nav (:9090)</button>
           </div>
-          <div class="ros2-cmd-box">ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090</div>
-          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-            <input type="text" class="form-input" id="diagRos2ProbeUrl" value="ws://127.0.0.1:9090" placeholder="ws://<robot-ip>:9090" style="flex:1; min-width:200px; font-family:var(--font-mono); font-size:12px;">
-            <button type="button" class="btn btn-sm btn-primary" id="btnDiagRos2Probe">测试连通并发现 Topic</button>
+
+          <!-- Mode 1: R1 Pro pc10:8080 -->
+          <div id="bridgePaneR1Pro">
+            <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px; line-height:1.5;">
+              直连现场 <code>pc10:8080</code> 的 <code>r1pro_web_server</code>：自动接管 20-DOF 遥测、4 路原画 JPEG/MJPEG 相机、YOLO/FoundationPose/ArUco 与 12 套 Python <code>code_workflows</code>。当前若不在 pc10 同网段，可先复制 YAML 配置待部署。
+            </div>
+            <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px;">
+              <input type="text" class="form-input" id="diagR1ProUrl" value="http://192.168.10.10:8080" placeholder="http://<pc10-ip>:8080" style="font-family:var(--font-mono); font-size:12px;">
+              <input type="password" class="form-input" id="diagR1ProToken" value="" placeholder="X-Control-Token (写控必填，只读可留空)" style="font-family:var(--font-mono); font-size:12px;">
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
+              <input type="text" class="form-input" id="diagR1ProId" value="r1pro-pc10-live" placeholder="通道 ID" style="width:160px; font-family:var(--font-mono); font-size:12px;">
+              <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; cursor:pointer;">
+                <input type="checkbox" id="diagR1ProReadonly" checked style="accent-color:var(--accent);"> 只读保护 (readonly_only)
+              </label>
+              <button type="button" class="btn btn-sm" id="btnDiagR1ProProbe">只读探测 pc10</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnDiagR1ProRegister">注册接入通道</button>
+              <button type="button" class="btn btn-sm" id="btnDiagCopyLiveYaml">复制部署 YAML</button>
+            </div>
+            <div id="diagR1ProOutput" style="font-size:11px; color:var(--text-muted);">未连接 pc10 时探测会安全提示离线，不会阻塞本地仿真操作。</div>
           </div>
-          <div id="diagRos2ProbeOutput" style="font-size:11px; color:var(--text-muted); margin-top:8px;">点击测试可探测目标 ROS 2 机器人的 WebSocket 延迟与在线 Topic（只读无侵入）。</div>
-          <div id="diagRos2TopicsChips" class="ros2-topic-chips"></div>
+
+          <!-- Mode 2: Edge Bridge :8090 / motrix-edge -->
+          <div id="bridgePaneEdge" style="display:none;">
+            <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px; line-height:1.5;">
+              自动识别 <code>r1pro_edge_bridge</code> (<code>ee2674ad :8090</code>) 或标准 <code>motrix-edge /v1</code>，支持指定联动底盘 ID 实现臂/底盘双向级联急停。
+            </div>
+            <div style="display:grid; grid-template-columns:1fr 140px 140px; gap:8px; margin-bottom:8px;">
+              <input type="text" class="form-input" id="diagEdgeUrl" value="http://192.168.10.10:8090" placeholder="http://<edge-ip>:8090" style="font-family:var(--font-mono); font-size:12px;">
+              <select id="diagEdgeMode" class="select-clean" style="font-size:11px; padding:4px 6px;">
+                <option value="auto" selected>auto 自动识别</option>
+                <option value="r1pro_edge_bridge">r1pro_edge_bridge</option>
+                <option value="motrix_edge">motrix-edge /v1</option>
+              </select>
+              <input type="text" class="form-input" id="diagEdgeCoupledId" value="r1pro-robust-nav" placeholder="联动底盘 ID (可选)" style="font-family:var(--font-mono); font-size:11px;">
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
+              <input type="text" class="form-input" id="diagEdgeId" value="r1pro-edge-arms" placeholder="通道 ID" style="width:160px; font-family:var(--font-mono); font-size:12px;">
+              <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; cursor:pointer;">
+                <input type="checkbox" id="diagEdgeReadonly" checked style="accent-color:var(--accent);"> 只读保护 (readonly_only)
+              </label>
+              <button type="button" class="btn btn-sm" id="btnDiagEdgeProbe">只读探测 Edge</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnDiagEdgeRegister">注册接入通道</button>
+            </div>
+            <div id="diagEdgeOutput" style="font-size:11px; color:var(--text-muted);">点击探测自动校验 /v1/health 与 /v1/discover。</div>
+          </div>
+
+          <!-- Mode 3: ROS 2 WebSocket Bridge (rosbridge :9090) -->
+          <div id="bridgePaneRos2" style="display:none;">
+            <div style="font-size:12px; color:var(--text-muted); line-height:1.5;">
+              推荐在 ROS 2 机器人侧启动标准 <code>rosbridge_server</code> 与 <code>r1pro_robust_nav_bridge.launch.py</code>，Web 端零 rclpy 接入 <code>/joint_states</code>、<code>/odom</code>、<code>/robust_nav/status</code> 与 <code>/robust_nav/control</code>：
+            </div>
+            <div class="ros2-cmd-box">ros2 launch rosbridge_server rosbridge_websocket_launch.xml port:=9090</div>
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <input type="text" class="form-input" id="diagRos2ProbeUrl" value="ws://127.0.0.1:9090" placeholder="ws://<robot-ip>:9090" style="flex:1; min-width:190px; font-family:var(--font-mono); font-size:12px;">
+              <button type="button" class="btn btn-sm" id="btnDiagRos2Probe">测试连通并发现 Topic</button>
+              <button type="button" class="btn btn-sm btn-primary" id="btnDiagRos2Register">注册 ROS 2 通道</button>
+            </div>
+            <div id="diagRos2ProbeOutput" style="font-size:11px; color:var(--text-muted); margin-top:8px;">点击测试可探测目标 ROS 2 机器人的 WebSocket 延迟与在线 Topic（只读无侵入）。</div>
+            <div id="diagRos2TopicsChips" class="ros2-topic-chips"></div>
+          </div>
         </div>
       </div>
 
@@ -299,7 +355,131 @@ export function initDiagnosticsTab(container) {
     pauseBtn.textContent = rawPaused ? "恢复刷新" : "暂停刷新";
   });
 
-  // ROS 2 Bridge Read-Only Connectivity Probe
+  // Bridge Mode Switcher (R1 Pro pc10 / Edge :8090 / ROS 2 :9090)
+  const bridgePanes = {
+    r1pro: container.querySelector("#bridgePaneR1Pro"),
+    edge: container.querySelector("#bridgePaneEdge"),
+    ros2: container.querySelector("#bridgePaneRos2"),
+  };
+  container.querySelectorAll(".bridge-mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.bmode;
+      container.querySelectorAll(".bridge-mode-btn").forEach((b) => {
+        const active = b.dataset.bmode === m;
+        b.style.background = active ? "var(--accent-light)" : "";
+        b.style.color = active ? "var(--accent)" : "";
+      });
+      Object.entries(bridgePanes).forEach(([k, el]) => {
+        if (el) el.style.display = k === m ? "block" : "none";
+      });
+    });
+  });
+
+  // R1 Pro pc10:8080 Probe & Register
+  container.querySelector("#btnDiagR1ProProbe")?.addEventListener("click", async () => {
+    const url = container.querySelector("#diagR1ProUrl").value.trim();
+    const token = container.querySelector("#diagR1ProToken").value.trim();
+    const out = container.querySelector("#diagR1ProOutput");
+    out.textContent = `正在只读探测 ${url} ...`;
+    try {
+      const res = await api.probeR1ProBridge(url, token);
+      if (res.ok) {
+        out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ ${escapeHtml(res.message)}</span>`;
+        notify(res.message, "success");
+      } else {
+        out.innerHTML = `<span style="color:var(--danger); font-weight:600;">✕ ${escapeHtml(res.error || "连接失败")}</span>`;
+        notify(res.error || "R1 Pro 探测失败", "error");
+      }
+    } catch (err) {
+      out.innerHTML = `<span style="color:var(--danger);">${escapeHtml(err.message)}</span>`;
+    }
+  });
+
+  container.querySelector("#btnDiagR1ProRegister")?.addEventListener("click", async () => {
+    const id = container.querySelector("#diagR1ProId").value.trim() || "r1pro-pc10-live";
+    const base_url = container.querySelector("#diagR1ProUrl").value.trim();
+    const control_token = container.querySelector("#diagR1ProToken").value.trim();
+    const readonly_only = Boolean(container.querySelector("#diagR1ProReadonly").checked);
+    const out = container.querySelector("#diagR1ProOutput");
+    try {
+      await api.registerLiveBridge({
+        id,
+        name: `R1 Pro pc10 (${id})`,
+        connector: "r1pro",
+        robot_type: "r1pro",
+        base_url,
+        control_token,
+        readonly_only,
+      });
+      out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ 已注册通道 ${escapeHtml(id)}（${readonly_only ? "只读镜像" : "授权可写"}），可在顶部机型下拉框切换查看。</span>`;
+      notify(`已注册 R1 Pro 通道 ${id}`, "success");
+      window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: null } }));
+    } catch (err) {
+      out.innerHTML = `<span style="color:var(--danger);">✕ ${escapeHtml(err.message)}</span>`;
+      notify(`注册通道失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnDiagCopyLiveYaml")?.addEventListener("click", async () => {
+    const r1Url = container.querySelector("#diagR1ProUrl")?.value.trim() || "http://192.168.10.10:8080";
+    const edgeUrl = container.querySelector("#diagEdgeUrl")?.value.trim() || "http://192.168.10.10:8090";
+    const rosUrl = container.querySelector("#diagRos2ProbeUrl")?.value.trim() || "ws://192.168.10.10:9090";
+    const yamlText = `robots:\n  - id: r1pro-pc10-live\n    name: "Galaxea R1 Pro (pc10:8080)"\n    robot_type: r1pro\n    connector: r1pro\n    base_url: "${r1Url}"\n    readonly_only: true\n  - id: r1pro-edge-arms\n    name: "R1 Pro Edge Dual-Arm (:8090)"\n    robot_type: r1pro\n    connector: edge\n    edge_mode: auto\n    base_url: "${edgeUrl}"\n    coupled_nav_robot_id: r1pro-robust-nav\n    readonly_only: true\n  - id: r1pro-robust-nav\n    name: "R1 Pro Robust-Nav ROS2 (:9090)"\n    robot_type: r1pro\n    connector: ros2_bridge\n    base_url: "${rosUrl}"\n    readonly_only: true\n`;
+    try {
+      await navigator.clipboard.writeText(yamlText);
+      notify("已复制实机部署 YAML，保存后设置 MOTRIX_ROBOT_CONFIG 启动即可", "success");
+    } catch (err) {
+      notify(`复制失败: ${err.message}`, "error");
+    }
+  });
+
+  // Edge Bridge :8090 Probe & Register
+  container.querySelector("#btnDiagEdgeProbe")?.addEventListener("click", async () => {
+    const url = container.querySelector("#diagEdgeUrl").value.trim();
+    const out = container.querySelector("#diagEdgeOutput");
+    out.textContent = `正在只读探测 ${url} ...`;
+    try {
+      const res = await api.probeEdgeBridge(url);
+      if (res.ok) {
+        out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ ${escapeHtml(res.message)}</span>`;
+        notify(res.message, "success");
+      } else {
+        out.innerHTML = `<span style="color:var(--danger); font-weight:600;">✕ ${escapeHtml(res.error || "连接失败")}</span>`;
+        notify(res.error || "Edge 探测失败", "error");
+      }
+    } catch (err) {
+      out.innerHTML = `<span style="color:var(--danger);">${escapeHtml(err.message)}</span>`;
+    }
+  });
+
+  container.querySelector("#btnDiagEdgeRegister")?.addEventListener("click", async () => {
+    const id = container.querySelector("#diagEdgeId").value.trim() || "r1pro-edge-arms";
+    const base_url = container.querySelector("#diagEdgeUrl").value.trim();
+    const edge_mode = container.querySelector("#diagEdgeMode").value;
+    const coupled_nav_robot_id = container.querySelector("#diagEdgeCoupledId").value.trim();
+    const readonly_only = Boolean(container.querySelector("#diagEdgeReadonly").checked);
+    const out = container.querySelector("#diagEdgeOutput");
+    try {
+      await api.registerLiveBridge({
+        id,
+        name: `R1 Pro Edge (${id})`,
+        connector: "edge",
+        robot_type: "r1pro",
+        base_url,
+        edge_mode,
+        coupled_nav_robot_id,
+        readonly_only,
+      });
+      out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ 已注册 Edge 通道 ${escapeHtml(id)}（${readonly_only ? "只读镜像" : "授权可写"}）。</span>`;
+      notify(`已注册 Edge 通道 ${id}`, "success");
+      window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: null } }));
+    } catch (err) {
+      out.innerHTML = `<span style="color:var(--danger);">✕ ${escapeHtml(err.message)}</span>`;
+      notify(`注册 Edge 通道失败: ${err.message}`, "error");
+    }
+  });
+
+  // ROS 2 Bridge Read-Only Connectivity Probe & Register
   container.querySelector("#btnDiagRos2Probe").addEventListener("click", async () => {
     const wsUrl = container.querySelector("#diagRos2ProbeUrl").value.trim();
     const out = container.querySelector("#diagRos2ProbeOutput");
@@ -320,6 +500,27 @@ export function initDiagnosticsTab(container) {
       }
     } catch (err) {
       out.innerHTML = `<span style="color:var(--danger);">${escapeHtml(err.message)}</span>`;
+    }
+  });
+
+  container.querySelector("#btnDiagRos2Register")?.addEventListener("click", async () => {
+    const wsUrl = container.querySelector("#diagRos2ProbeUrl").value.trim();
+    const out = container.querySelector("#diagRos2ProbeOutput");
+    try {
+      await api.registerLiveBridge({
+        id: "r1pro-robust-nav",
+        name: "R1 Pro Robust-Nav (ROS2)",
+        connector: "ros2_bridge",
+        robot_type: "r1pro",
+        base_url: wsUrl,
+        readonly_only: true,
+      });
+      out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ 已注册 ROS 2 导航通道 r1pro-robust-nav（默认只读镜像）。</span>`;
+      notify("已注册 ROS 2 Robust-Nav 通道 r1pro-robust-nav", "success");
+      window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: null } }));
+    } catch (err) {
+      out.innerHTML = `<span style="color:var(--danger);">✕ ${escapeHtml(err.message)}</span>`;
+      notify(`注册 ROS 2 通道失败: ${err.message}`, "error");
     }
   });
 
@@ -488,7 +689,7 @@ export function initDiagnosticsTab(container) {
             const ok = t.status === "ok";
             return `
               <tr>
-                <td style="word-break:break-all; padding:7px 8px;"><code>${escapeHtml(String(t.topic || "").replace(/-mock\b/gi, ""))}</code></td>
+                <td style="word-break:break-all; padding:7px 8px;"><code>${escapeHtml(String(t.topic || t.name || "").replace(/-mock\b/gi, ""))}</code></td>
                 <td style="font-family:var(--font-mono); white-space:nowrap; padding:7px 6px;">${Number(t.hz || 0).toFixed(1)} Hz</td>
                 <td style="padding:7px 6px;"><span class="badge ${ok ? "badge-passed" : "badge-failed"}">${escapeHtml(String(t.status || "unknown").toUpperCase())}</span></td>
               </tr>
@@ -501,16 +702,21 @@ export function initDiagnosticsTab(container) {
       const connBody = container.querySelector("#diagConnectorsTableBody");
       if (connBody) {
         const conns = state.connectors || [];
+        const builtinIds = new Set(["r1pro-mock", "piper-dual-mock", "dex-w1-mock"]);
         connBody.innerHTML = conns.map(c => {
           const currentMark = c.id === desc.id ? `<span class="badge badge-info" style="margin-left:4px;">当前</span>` : "";
-          const rawTransport = typeof c.mapping === "object" && c.mapping ? (c.mapping.transport || JSON.stringify(c.mapping).slice(0, 48)) : "--";
+          const rawTransport = typeof c.mapping === "object" && c.mapping ? (c.mapping.transport || c.mapping.state || c.mapping.health || JSON.stringify(c.mapping).slice(0, 48)) : "--";
           const displayId = String(c.id || "").replace(/-mock$/i, "");
           const displayType = c.type === "mock" ? "motrix-edge" : c.type;
           const displayMode = String(c.mode || "").toLowerCase() === "mock" ? "ONLINE" : String(c.mode || "").toUpperCase();
           const displayTransport = rawTransport === "in-process mock" ? "edge-bus (30Hz)" : rawTransport;
+          const canRemove = !builtinIds.has(c.id) && ["r1pro", "edge", "ros2_bridge"].includes(c.type);
+          const removeBtn = canRemove
+            ? `<button type="button" class="btn btn-sm rm-bridge-btn" data-brid="${escapeHtml(c.id)}" style="margin-left:6px; padding:1px 6px; font-size:10px; color:var(--danger);">移除</button>`
+            : "";
           return `
             <tr>
-              <td><strong>${escapeHtml(displayId)}</strong>${currentMark}<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(c.name)}</div></td>
+              <td><strong>${escapeHtml(displayId)}</strong>${currentMark}${removeBtn}<div style="font-size:11px; color:var(--text-muted);">${escapeHtml(c.name)}</div></td>
               <td><code>${escapeHtml(displayType)}</code></td>
               <td><span class="badge badge-passed">${escapeHtml(displayMode)}</span></td>
               <td><span class="badge ${c.readonly_only ? "badge-pending" : "badge-passed"}">${c.readonly_only ? "Read-Only" : "Lease-Gated"}</span></td>
@@ -518,6 +724,18 @@ export function initDiagnosticsTab(container) {
             </tr>
           `;
         }).join("");
+        connBody.querySelectorAll(".rm-bridge-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const bid = btn.dataset.brid;
+            try {
+              await api.unregisterLiveBridge(bid);
+              notify(`已移除通道 ${bid}`, "info");
+              window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: "r1pro-mock" } }));
+            } catch (err) {
+              notify(`移除通道失败: ${err.message}`, "error");
+            }
+          });
+        });
       }
 
       // Raw JSON Box

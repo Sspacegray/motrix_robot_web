@@ -282,6 +282,7 @@ export function initNavigationTab(container) {
             <button type="button" class="btn btn-sm btn-primary" id="navRunRobustSimBtn" style="flex:1;" title="免 Lease 只读运行 P0+P1 闭环仿真并叠加 MPPI 预测扇形与迎面行人避让轨迹">P0+P1 闭环仿真预演</button>
             <button type="button" class="btn btn-sm" id="navApplyRobustCfgBtn" title="下发实机控制器与路由模式（需 Lease 授权）">应用实机参数</button>
             <button type="button" class="btn btn-sm" id="navSyncRobustAssetsBtn" title="将当前地图的贝塞尔路网与电子围栏 YAML 热下发至真机 robust_nav_engine（需 Lease）">下发路网/围栏</button>
+            <button type="button" class="btn btn-sm" id="navClearCostmapBtn" title="清空全局代价地图残留障碍（需 Lease；支持 R1 Pro / ROS 2 / Mock）">清空代价地图</button>
             <button type="button" class="btn btn-sm" id="navClearRobustSimBtn" hidden>清除预演</button>
           </div>
           <div class="robust-kpi-grid">
@@ -1635,6 +1636,19 @@ export function initNavigationTab(container) {
       }
     } catch (err) {
       notify(`下发路网/围栏被拒: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navClearCostmapBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await api.clearGlobalCostmap();
+      if (res?.ok) {
+        notify(res.message || "全局代价地图已清空", "success");
+      } else {
+        notify(res?.message || "当前连接器不支持清空代价地图", "info");
+      }
+    } catch (err) {
+      notify(`清空代价地图被拒: ${err.message}`, "error");
     }
   });
 

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 import math
+import re
+import httpx
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
@@ -27,6 +29,8 @@ from .connectors import (
     probe_ros2_bridge,
 )
 from .connectors.mock import MockRobotConnector, _piper_descriptor, _r1pro_descriptor, _w1_descriptor
+from .connectors.r1pro import is_allowed_bridge_url
+from .connectors.ros2_bridge import _is_allowed_ros2_host
 from .kinematics import RobotKinematics
 from .motrix_bridge import MotrixReadOnlyBridge
 from .robot_importer import BUILTIN_ROBOT_IDS, RobotPackageManager, build_sample_robot_package_zip
@@ -152,6 +156,10 @@ class AppContext:
                 pass
         self.gates.pop(robot_id, None)
         self.kinematics.pop(robot_id, None)
+        peers = self.coupled_estop_peers.pop(robot_id, set())
+        for p in peers:
+            if p in self.coupled_estop_peers:
+                self.coupled_estop_peers[p].discard(robot_id)
 
     def stop_robot(self, robot_id: str, reason: str, _visited: set[str] | None = None) -> None:
         visited = _visited if _visited is not None else set()
@@ -495,6 +503,34 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             },
         )
 
+    @app.get("/api/robots/{robot_id}/camera/{stream_key}/mjpeg")
+    async def get_camera_mjpeg(robot_id: str, stream_key: str, request: Request):
+        conn, _ = ctx.get_robot(robot_id)
+        if not isinstance(conn, R1ProBridgeConnector):
+            raise HTTPException(status_code=404, detail="当前连接器未提供原生 MJPEG 流，请使用单帧轮询端点。")
+        upstream_url = conn.mjpeg_stream_url(stream_key)
+        if not upstream_url:
+            raise HTTPException(status_code=400, detail="非法相机流标识或上游地址被 SSRF 策略拦截。")
+
+        async def _relay():
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(connect=2.0, read=10.0, write=2.0, pool=2.0)) as client:
+                    async with client.stream("GET", upstream_url) as resp:
+                        if resp.status_code != 200:
+                            return
+                        async for chunk in resp.aiter_bytes(chunk_size=16384):
+                            if await request.is_disconnected():
+                                break
+                            yield chunk
+            except Exception:
+                return
+
+        return StreamingResponse(
+            _relay(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
     @app.post("/api/robots/r1pro/probe")
     async def probe_r1pro_route(body: dict[str, Any]) -> dict[str, Any]:
         return await probe_r1pro_bridge(
@@ -509,6 +545,131 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             base_url=str(body.get("base_url") or ""),
             timeout_s=min(5.0, max(0.5, float(body.get("timeout_s") or 2.5))),
         )
+
+    @app.post("/api/robots/bridges/register")
+    def register_live_bridge(body: dict[str, Any]) -> dict[str, Any]:
+        """Dynamically register an R1Pro / Edge / ROS2 live bridge channel (defaults to readonly_only=True)."""
+        rid = str(body.get("id") or "").strip().lower()
+        if not re.match(r"^[a-z0-9][a-z0-9_-]{1,47}$", rid):
+            raise SafetyError(400, "invalid_robot_id", "通道 ID 需为 2-48 位小写字母、数字、下划线或连字符。")
+        if rid in BUILTIN_ROBOT_IDS:
+            raise SafetyError(400, "builtin_id_reserved", f"不能覆盖内置机型 ID '{rid}'。")
+        ctype = str(body.get("connector") or "r1pro").strip().lower()
+        if ctype not in ("r1pro", "edge", "ros2_bridge"):
+            raise SafetyError(400, "invalid_connector_type", f"仅支持在线注册 r1pro / edge / ros2_bridge，收到 '{ctype}'。")
+        rtype = str(body.get("robot_type") or "r1pro").strip().lower()
+        name = str(body.get("name") or rid).strip()[:64]
+        base_url = str(body.get("base_url") or "").strip()
+        readonly = bool(body.get("readonly_only", True))
+        notes = str(body.get("notes") or "runtime bridge").strip()[:200]
+        coupled = str(body.get("coupled_nav_robot_id") or "").strip()
+
+        if ctype in ("r1pro", "edge"):
+            ok, err = is_allowed_bridge_url(base_url)
+            if not ok:
+                raise SafetyError(400, "bridge_url_blocked", err)
+        else:
+            from urllib.parse import urlparse
+            parsed = urlparse(base_url)
+            if parsed.scheme not in ("ws", "wss") or not parsed.hostname or not _is_allowed_ros2_host(parsed.hostname):
+                raise SafetyError(400, "ros2_url_blocked", f"ROS 2 Bridge 地址必须为本机或局域网 ws:///wss:// 地址，拒绝 '{base_url}'。")
+
+        # Enforce Piper single-CAN-writer invariant before mutating registry
+        active_list = [
+            (c.descriptor.robot_type, c.descriptor.connector_type, c.descriptor.readonly_only)
+            for k, c in ctx.connectors.items()
+            if k != rid
+        ]
+        active_list.append((rtype, ctype, readonly))
+        PiperLeLabConnector.assert_no_dual_can_writer(active_list)
+
+        if rid in ctx.connectors:
+            ctx.unregister_robot(rid)
+
+        base_desc = (
+            _r1pro_descriptor()
+            if rtype == "r1pro"
+            else _w1_descriptor()
+            if rtype == "dexforce_w1"
+            else _piper_descriptor()
+        )
+        if ctype == "r1pro":
+            desc = base_desc.model_copy(
+                update={
+                    "id": rid,
+                    "name": name,
+                    "mode": "real",
+                    "connector_type": "r1pro",
+                    "readonly_only": readonly,
+                    "endpoint": base_url,
+                    "network_note": notes,
+                }
+            )
+            conn: RobotConnector = R1ProBridgeConnector(desc, base_url, control_token=str(body.get("control_token") or ""))
+        elif ctype == "edge":
+            desc = base_desc.model_copy(
+                update={
+                    "id": rid,
+                    "name": name,
+                    "mode": "real",
+                    "connector_type": "edge",
+                    "readonly_only": readonly,
+                    "endpoint": base_url,
+                    "network_note": notes,
+                }
+            )
+            conn = EdgeConnector(desc, base_url, edge_mode=str(body.get("edge_mode") or "auto"))
+        else:
+            from .schemas import Ros2BridgeConfig
+            r2_cfg = Ros2BridgeConfig.model_validate(body.get("ros2_config") or {"ws_url": base_url})
+            desc = base_desc.model_copy(
+                update={
+                    "id": rid,
+                    "name": name,
+                    "mode": "real",
+                    "connector_type": "ros2_bridge",
+                    "readonly_only": readonly,
+                    "endpoint": r2_cfg.ws_url,
+                    "ros2_config": r2_cfg,
+                    "network_note": notes,
+                }
+            )
+            conn = Ros2BridgeConnector(desc, r2_cfg, custom_robots_dir=ctx.importer.packages_dir)
+
+        conn.start_background()
+        gate = RobotSafetyGate(conn.descriptor)
+        gate.on_timeout = lambda reason, _rid=rid: ctx.stop_robot(_rid, f"watchdog:{reason}")
+        ctx.connectors[rid] = conn
+        ctx.gates[rid] = gate
+        try:
+            ctx.kinematics[rid] = RobotKinematics(conn.descriptor, custom_robots_dir=ctx.importer.packages_dir)
+        except Exception:
+            ctx.kinematics.pop(rid, None)
+        if coupled and coupled in ctx.connectors:
+            ctx._link_coupled_estop(rid, coupled)
+
+        return {
+            "ok": True,
+            "robot": conn.descriptor.model_dump(),
+            "coupled_nav_robot_id": coupled if (coupled and coupled in ctx.connectors) else "",
+        }
+
+    @app.delete("/api/robots/bridges/{robot_id}")
+    def unregister_live_bridge(robot_id: str) -> dict[str, Any]:
+        if robot_id in BUILTIN_ROBOT_IDS:
+            raise SafetyError(400, "builtin_id_reserved", f"内置机型 '{robot_id}' 不可移除。")
+        if robot_id not in ctx.connectors:
+            raise HTTPException(status_code=404, detail=f"Unknown bridge robot_id: {robot_id}")
+        ctx.unregister_robot(robot_id)
+        return {"ok": True, "deleted": True, "robot_id": robot_id}
+
+    @app.post("/api/robots/{robot_id}/edge/reset")
+    def reset_edge_safe_stop(robot_id: str) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        if not isinstance(conn, EdgeConnector):
+            raise SafetyError(400, "not_edge_connector", "仅 Edge 连接器支持 safe_stop 复位。")
+        gate.require_control_authority(None)
+        return conn.reset_safe_stop()
 
     @app.get("/api/robots/{robot_id}/code-workflows")
     def list_robot_code_workflows(robot_id: str) -> dict[str, Any]:
@@ -1045,7 +1206,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         conn, gate = ctx.get_robot(robot_id)
         # Reading/picking 3D point or inspecting perception is allowed in read-only;
         # chassis fine approach or starting GPU workers can run under operator permission/lease.
-        stop_actions = {"stop_yolo", "stop_foundation_pose", "aruco_stop_pose"}
+        stop_actions = {"stop_yolo", "stop_foundation_pose", "aruco_stop_pose", "aruco_stop_fine"}
         stopping_fine = action == "aruco_set_fine" and not bool((body or {}).get("enabled"))
         if action not in stop_actions | {"pick_3d"} and not stopping_fine:
             gate.require_control_authority(conn.get_observation())
@@ -1055,7 +1216,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     @app.post("/api/robots/{robot_id}/policy/{action}")
     def policy_action(robot_id: str, action: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         conn, gate = ctx.get_robot(robot_id)
-        if action != "stop_infer":
+        if action not in ("stop_infer", "mcap_eval_stop", "capture_cancel"):
             gate.require_control_authority(conn.get_observation())
         return conn.control_policy(action, body or {})
 

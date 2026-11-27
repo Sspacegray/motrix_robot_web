@@ -354,6 +354,18 @@ export class RobotApi {
     return this.post("/api/robots/edge/probe", { base_url: baseUrl });
   }
 
+  registerLiveBridge(payload) {
+    return this.post("/api/robots/bridges/register", payload);
+  }
+
+  unregisterLiveBridge(robotId) {
+    return this.delete(`/api/robots/bridges/${encodeURIComponent(robotId)}`);
+  }
+
+  resetEdgeSafeStop() {
+    return this.post(`/api/robots/${this.currentRobotId}/edge/reset`, {});
+  }
+
   listCodeWorkflows() {
     return this.get(`/api/robots/${this.currentRobotId}/code-workflows`);
   }

@@ -477,6 +477,15 @@ class R1ProBridgeConnector(RobotConnector):
             ],
         )
 
+    def mjpeg_stream_url(self, stream_key: str) -> str | None:
+        key = str(stream_key or "").strip()
+        if not _STREAM_KEY_RE.match(key):
+            return None
+        ok, _ = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            return None
+        return f"{self.base_url}/stream/{key}"
+
     def fetch_camera_jpeg(self, stream_key: str) -> bytes | None:
         key = str(stream_key or "").strip()
         if not _STREAM_KEY_RE.match(key):
@@ -602,6 +611,26 @@ class R1ProBridgeConnector(RobotConnector):
             "aruco_stop_fine": ("/api/aruco/stop_fine", {}),
             "reset_pipeline": ("/api/recognition/stop", {}),
         }
+        if action in ("pick_3d", "click_3d"):
+            click_payload = {
+                "camera_key": payload.get("stream_key") or payload.get("camera_key") or "head_left_rgb",
+                "u": payload.get("u"),
+                "v": payload.get("v"),
+                "x_norm": payload.get("u_norm"),
+                "y_norm": payload.get("v_norm"),
+                **payload,
+            }
+            res = self._post("/api/vision/click", click_payload)
+            pick = res.get("pick") if isinstance(res.get("pick"), dict) else {}
+            if not pick:
+                xyz = res.get("base_link_xyz_m") or res.get("point_base_link") or res.get("xyz_m")
+                if isinstance(xyz, list) and len(xyz) >= 3:
+                    pick = {
+                        "stream_key": click_payload["camera_key"],
+                        "base_link_xyz_m": [round(_finite(c), 4) for c in xyz[:3]],
+                        "depth_m": round(_finite(res.get("depth_m", xyz[0])), 4),
+                    }
+            return {"ok": True, "pick": pick, "raw": res}
         if action not in route_map:
             raise SafetyError(400, "unsupported_perception_action", f"不支持的感知动作: {action}")
         path, body = route_map[action]

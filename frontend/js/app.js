@@ -59,6 +59,10 @@ class MotphysRobotApp {
 
     // 6. Fetch robot registry and connect SSE
     await this._loadRobots();
+    window.addEventListener("motphys:reload-robots", async (ev) => {
+      const preferred = ev?.detail?.switchToId || null;
+      await this._loadRobots(preferred);
+    });
 
     // 7. Subscribe to real-time telemetry stream
     api.subscribe((state) => this._onTelemetry(state));

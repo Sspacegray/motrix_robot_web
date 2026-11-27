@@ -20,10 +20,11 @@ export function initActionsTab(container) {
       <div class="execution-title-row"><div><h1>Loop Actions · 动作与工作流</h1></div><span class="workspace-readonly">受控执行 · 默认只读</span></div>
     <!-- Sub navigation for Actions Tab -->
     <div class="execution-subtabs">
-      <div style="display:flex; gap:8px;">
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
         <button class="btn btn-sm sub-tab-btn" data-sub="jobs" aria-selected="true" style="background:var(--accent-light); color:var(--accent);">执行任务记录</button>
         <button class="btn btn-sm sub-tab-btn" data-sub="workflows">工作流编排</button>
         <button class="btn btn-sm sub-tab-btn" data-sub="actions">原子动作</button>
+        <button class="btn btn-sm sub-tab-btn" data-sub="code_workflows">现场代码工作流 (12)</button>
         <button class="btn btn-sm sub-tab-btn" data-sub="r1pro">R1 导入 / 导出</button>
       </div>
       <div style="display:flex; gap:8px;">
@@ -106,6 +107,30 @@ export function initActionsTab(container) {
             <!-- Rendered dynamically -->
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <!-- Section 3.5: R1 Pro Python Code Workflows (12 Site Scripts) -->
+    <div id="subViewCodeWorkflows" class="card" style="display:none;">
+      <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="card-title">R1 Pro 现场 Python 代码工作流 (code_workflows)</span>
+          <span class="badge badge-info" id="codeWfSourceBadge">加载中...</span>
+          <span class="badge badge-no_result" id="codeWfStatusBadge">IDLE</span>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          <input type="search" id="codeWfSearch" class="job-search" placeholder="筛选工作流名称 / ID / 资源…" style="min-width:190px;">
+          <button class="btn btn-sm" id="btnCodeWfRefresh">↻ 刷新</button>
+          <button class="btn btn-sm" id="btnCodeWfReload" title="通知 pc10 热重载 code_workflows 目录（需 Lease）">热重载</button>
+          <button class="btn btn-sm btn-danger" id="btnCodeWfStop" title="立即停止当前运行的 Python 代码工作流（免 Lease 安全通道）">停止代码工作流</button>
+        </div>
+      </div>
+      <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+        与 <code>pc10:8080/api/code_workflows</code> 契约完全一致：接入实机后直接调度现场 12 套 Python 闭环脚本；未连接 pc10 时可在 <code>r1pro-mock</code> 上进行全流程 Dry-Run 与参数校验。
+      </div>
+      <pre id="codeWfRuntimeLogs" class="terminal-logs" style="height:86px; margin-bottom:12px; font-size:11px;">等待 code_workflows 运行状态...</pre>
+      <div id="codeWorkflowsGrid" style="display:grid; grid-template-columns:repeat(auto-fill, minmax(360px, 1fr)); gap:12px;">
+        <div style="color:#94a3b8; font-size:12px;">加载中...</div>
       </div>
     </div>
 
@@ -239,6 +264,7 @@ export function initActionsTab(container) {
     jobs: container.querySelector("#subViewJobs"),
     workflows: container.querySelector("#subViewWorkflows"),
     actions: container.querySelector("#subViewActions"),
+    code_workflows: container.querySelector("#subViewCodeWorkflows"),
     r1pro: container.querySelector("#subViewR1Pro"),
   };
 
@@ -257,6 +283,7 @@ export function initActionsTab(container) {
     if (sub === "jobs") _loadJobs();
     if (sub === "workflows") _loadWorkflows();
     if (sub === "actions") _loadActions();
+    if (sub === "code_workflows") _loadCodeWorkflows();
   }
   subBtns.forEach(button => button.addEventListener("click", () => showSubView(button.getAttribute("data-sub"))));
 
@@ -803,6 +830,151 @@ export function initActionsTab(container) {
       tbody.innerHTML = `<tr><td colspan="6" style="color:var(--danger);">加载失败: ${escapeHtml(err.message)}</td></tr>`;
     }
   }
+
+  // ---- R1 Pro Python Code Workflows (12 Site Scripts) ----
+  let cachedCodeWorkflows = [];
+
+  function _renderCodeWorkflowsRuntime(rt) {
+    const statusBadge = container.querySelector("#codeWfStatusBadge");
+    const logsPre = container.querySelector("#codeWfRuntimeLogs");
+    const running = Boolean(rt?.running);
+    const phase = String(rt?.phase || (running ? "running" : "idle"));
+    if (statusBadge) {
+      statusBadge.textContent = running
+        ? `RUNNING: ${rt.workflow_id || ""}`
+        : rt?.workflow_id
+          ? `${phase.toUpperCase()} · ${rt.workflow_id}`
+          : "IDLE";
+      statusBadge.className = `badge ${running ? "badge-running" : phase.startsWith("succeeded") ? "badge-passed" : phase === "stopped" ? "badge-pending" : "badge-no_result"}`;
+    }
+    if (logsPre) {
+      const logs = Array.isArray(rt?.logs) ? rt.logs : [];
+      logsPre.textContent = logs.length
+        ? logs.join("\n")
+        : "就绪。选择下方任一 R1 Pro 代码工作流，可先点「安全 Dry-Run」校验参数与依赖，再授权运行。";
+      logsPre.scrollTop = logsPre.scrollHeight;
+    }
+  }
+
+  function _renderCodeWorkflowsCards() {
+    const grid = container.querySelector("#codeWorkflowsGrid");
+    if (!grid) return;
+    const q = (container.querySelector("#codeWfSearch")?.value || "").trim().toLowerCase();
+    const list = cachedCodeWorkflows.filter((w) => {
+      if (!q) return true;
+      const hay = `${w.id || ""} ${w.name || ""} ${w.description || ""} ${(w.resources || []).join(" ")}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (!list.length) {
+      grid.innerHTML = `<div style="grid-column:1/-1; text-align:center; color:#94a3b8; padding:24px;">当前机型无匹配的 R1 Pro 现场代码工作流（切换至 R1 Pro 实机或 r1pro-mock 查看完整 12 套脚本）。</div>`;
+      return;
+    }
+    grid.innerHTML = list.map((w) => {
+      const defaults = w.default_params || { dry_run: true };
+      const resChips = (w.resources || []).map((r) => `<span class="badge badge-no_result" style="font-size:10px;">${escapeHtml(r)}</span>`).join(" ");
+      const prodChips = (w.produces || []).map((p) => `<span class="param-badge-produces">+${escapeHtml(p)}</span>`).join(" ");
+      return `
+        <div class="card" style="margin-bottom:0; display:flex; flex-direction:column; justify-content:space-between; padding:12px;">
+          <div>
+            <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:4px;">
+              <strong style="font-size:13px; color:var(--text-main);">${escapeHtml(w.name || w.id)}</strong>
+              <code style="font-size:10px; color:var(--text-muted); flex-shrink:0;">${escapeHtml(w.id)}</code>
+            </div>
+            <p style="font-size:12px; color:var(--text-muted); margin:0 0 8px; line-height:1.45;">${escapeHtml(w.description || "无说明")}</p>
+            <div style="display:flex; gap:4px; flex-wrap:wrap; margin-bottom:8px;">${resChips}${prodChips}</div>
+            <textarea class="form-textarea code-wf-params" data-wfid="${escapeHtml(w.id)}" rows="3" style="font-family:var(--font-mono); font-size:11px; padding:6px;">${escapeHtml(JSON.stringify(defaults, null, 2))}</textarea>
+          </div>
+          <div style="display:flex; gap:6px; justify-content:flex-end; margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
+            <button type="button" class="btn btn-sm run-code-wf-dry" data-wfid="${escapeHtml(w.id)}" title="强制以 dry_run=true 运行校验（需 Lease）">安全 Dry-Run</button>
+            <button type="button" class="btn btn-sm btn-primary run-code-wf-live" data-wfid="${escapeHtml(w.id)}" title="按上方参数运行现场代码工作流（需 Lease；真机运动需显式确认）">授权运行</button>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const runCodeWf = async (wfId, forceDryRun) => {
+      const ta = grid.querySelector(`.code-wf-params[data-wfid="${CSS.escape(wfId)}"]`);
+      let params = {};
+      if (ta && ta.value.trim()) {
+        try {
+          params = JSON.parse(ta.value);
+          if (typeof params !== "object" || Array.isArray(params) || !params) throw new Error("参数必须为 JSON 对象");
+        } catch (err) {
+          notify(`参数 JSON 格式错误: ${err.message}`, "error");
+          return;
+        }
+      }
+      if (forceDryRun) {
+        params.dry_run = true;
+      } else if (params.dry_run === false) {
+        const ok = confirm(`确认以真机运动模式运行代码工作流「${wfId}」？请先确保现场无人员干涉且可随时急停。`);
+        if (!ok) return;
+      }
+      try {
+        const res = await api.controlCodeWorkflow("run", { workflow_id: wfId, params, dry_run: Boolean(params.dry_run) });
+        if (res?.runtime) _renderCodeWorkflowsRuntime(res.runtime);
+        notify(`已提交代码工作流 ${wfId} (${params.dry_run ? "Dry-Run" : "Live"})`, "success");
+      } catch (err) {
+        notify(`运行代码工作流被拒: ${err.message}`, "error");
+      }
+    };
+
+    grid.querySelectorAll(".run-code-wf-dry").forEach((btn) =>
+      btn.addEventListener("click", () => runCodeWf(btn.dataset.wfid, true))
+    );
+    grid.querySelectorAll(".run-code-wf-live").forEach((btn) =>
+      btn.addEventListener("click", () => runCodeWf(btn.dataset.wfid, false))
+    );
+  }
+
+  async function _loadCodeWorkflows() {
+    const srcBadge = container.querySelector("#codeWfSourceBadge");
+    try {
+      const res = await api.listCodeWorkflows();
+      cachedCodeWorkflows = Array.isArray(res?.workflows) ? res.workflows : [];
+      if (srcBadge) {
+        if (!res?.supported) {
+          srcBadge.textContent = "当前机型不支持";
+          srcBadge.className = "badge badge-no_result";
+        } else if (res?.source === "mock_r1pro_catalog") {
+          srcBadge.textContent = `本地仿真目录 (${cachedCodeWorkflows.length} 套 · 离线可用)`;
+          srcBadge.className = "badge badge-info";
+        } else {
+          srcBadge.textContent = res.connected
+            ? `pc10 实机在线 (${cachedCodeWorkflows.length} 套)`
+            : "pc10 离线（待连接）";
+          srcBadge.className = `badge ${res.connected ? "badge-passed" : "badge-pending"}`;
+        }
+      }
+      _renderCodeWorkflowsRuntime(res?.runtime || {});
+      _renderCodeWorkflowsCards();
+    } catch (err) {
+      if (srcBadge) srcBadge.textContent = "加载失败";
+      notify(`加载代码工作流失败: ${err.message}`, "error");
+    }
+  }
+
+  container.querySelector("#codeWfSearch")?.addEventListener("input", _renderCodeWorkflowsCards);
+  container.querySelector("#btnCodeWfRefresh")?.addEventListener("click", _loadCodeWorkflows);
+  container.querySelector("#btnCodeWfReload")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlCodeWorkflow("reload", {});
+      if (res?.runtime) _renderCodeWorkflowsRuntime(res.runtime);
+      notify("已触发 code_workflows 目录热重载", "success");
+      await _loadCodeWorkflows();
+    } catch (err) {
+      notify(`热重载失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#btnCodeWfStop")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlCodeWorkflow("stop", {});
+      if (res?.runtime) _renderCodeWorkflowsRuntime(res.runtime);
+      notify("已下发停止 code_workflow 指令（免 Lease）", "info");
+    } catch (err) {
+      notify(`停止代码工作流失败: ${err.message}`, "error");
+    }
+  });
 
   // R1 Pro Import / Export handlers
   container.querySelector("#syncR1SnapshotBtn")?.addEventListener("click", async () => {

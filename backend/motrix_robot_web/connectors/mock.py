@@ -24,6 +24,7 @@ from ..schemas import (
     RobotDescriptor,
 )
 from .base import RobotConnector
+from .r1pro_catalog import R1PRO_CODE_WORKFLOWS_CATALOG
 
 
 def _r1pro_descriptor() -> RobotDescriptor:
@@ -327,6 +328,16 @@ class MockRobotConnector(RobotConnector):
             logs=["[perception] Perception pipeline ready (head_depth=OFF)"],
         )
         self._fp_register_elapsed: float = 0.0
+        self._code_wf_runtime: dict[str, Any] = {
+            "running": False,
+            "workflow_id": "",
+            "workflow_name": "",
+            "dry_run": True,
+            "phase": "idle",
+            "started_at": "",
+            "finished_at": "",
+            "logs": [],
+        }
 
         # Policy state
         if descriptor.robot_type == "piper_dual":
@@ -942,6 +953,13 @@ class MockRobotConnector(RobotConnector):
             "recovery_enabled": self._nav.recovery_enabled,
         }
 
+    def clear_global_costmap(self) -> dict[str, Any]:
+        if not self.descriptor.capabilities.navigation:
+            raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
+        self._nav.tracked_obstacles = []
+        self._log_perc("全局代价地图已清空 (Mock costmap cleared)。")
+        return {"ok": True, "cleared": True, "message": "全局代价地图已清空 (Mock)"}
+
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         if not self.descriptor.capabilities.navigation:
             raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
@@ -969,9 +987,13 @@ class MockRobotConnector(RobotConnector):
             return {"ok": True, "perception": self._perc.model_dump()}
 
         if action == "pick_3d":
-            stream = str(payload.get("stream_key") or self.descriptor.cameras[0].key)
-            u = float(payload.get("u", 240.0))
-            v = float(payload.get("v", 135.0))
+            stream = str(payload.get("stream_key") or payload.get("camera_key") or self.descriptor.cameras[0].key)
+            if "u" in payload and "v" in payload:
+                u = float(payload.get("u", 240.0))
+                v = float(payload.get("v", 135.0))
+            else:
+                u = float(payload.get("u_norm", 0.5)) * 480.0
+                v = float(payload.get("v_norm", 0.5)) * 270.0
             if stream == "head_left_rgb" and self.descriptor.capabilities.head_depth and not self._perc.head_depth_ready:
                 raise SafetyError(409, "head_depth_not_ready", "头部左相机取 3D 点必须先开启头部在线深度处理并等待 READY。")
             depth = round(0.72 + (u - 240.0) * 0.0005, 3)
@@ -1077,6 +1099,14 @@ class MockRobotConnector(RobotConnector):
             self._log_perc("FoundationPose 已停止。")
             return {"ok": True, "perception": self._perc.model_dump()}
 
+        if action == "reregister":
+            if not self._perc.foundation_pose_running:
+                raise SafetyError(409, "fp_not_running", "FoundationPose 未在运行中，请先完成三步门禁启动 6D 解算。")
+            self._perc.foundation_pose_phase = "registering"
+            self._fp_register_elapsed = 0.0
+            self._log_perc("已触发 FoundationPose 重新配准 (Re-registering)...")
+            return {"ok": True, "perception": self._perc.model_dump()}
+
         if action == "aruco_start_pose":
             if not self.descriptor.capabilities.aruco:
                 raise SafetyError(400, "aruco_unsupported", "当前机器人未配置 ArUco 检测。")
@@ -1094,10 +1124,15 @@ class MockRobotConnector(RobotConnector):
             self._log_perc("ArUco 位姿检测及微调已停止。")
             return {"ok": True, "perception": self._perc.model_dump()}
 
-        if action == "aruco_set_fine":
-            if not self._perc.aruco_pose_running:
+        if action in ("aruco_set_fine", "aruco_start_fine", "aruco_stop_fine"):
+            if action == "aruco_stop_fine":
+                en = False
+            elif action == "aruco_start_fine":
+                en = True
+            else:
+                en = bool(payload.get("enabled"))
+            if en and not self._perc.aruco_pose_running:
                 raise SafetyError(409, "aruco_pose_required", "请先启动 ArUco 位姿识别后再开启底盘离散微调。")
-            en = bool(payload.get("enabled"))
             self._perc.aruco_fine_enabled = en
             if en and self._perc.aruco_markers:
                 self._perc.aruco_markers[0]["x_m"] = 0.601
@@ -1219,6 +1254,28 @@ class MockRobotConnector(RobotConnector):
             self._policy.infer_hz = 0.0
             return {"ok": True, "infer_running": False}
 
+        if action == "connect":
+            self._policy.connected = True
+            return {"ok": True, "connected": True, "endpoint": self._policy.endpoint, "data_source": "synthetic_mock"}
+
+        if action == "infer":
+            return {
+                "ok": True,
+                "data_source": "synthetic_mock",
+                "checkpoint": self._policy.active_checkpoint,
+                "chunk_steps": 16,
+                "action_dim": len(self.descriptor.joints),
+                "message": "Mock 单步 VLA 推理预览完成（未下发硬件）",
+            }
+
+        if action == "mcap_dry_run":
+            return self.control_policy("offline_eval", payload)
+
+        if action == "mcap_eval_stop":
+            self._policy.infer_running = False
+            self._policy.infer_hz = 0.0
+            return {"ok": True, "stopped": True}
+
         if action == "tag_episode":
             outcome = str(payload.get("outcome") or "unknown")
             if outcome not in ("passed", "failed", "zero_success", "no_result", "unknown"):
@@ -1235,6 +1292,79 @@ class MockRobotConnector(RobotConnector):
             return {"ok": True, "episode": ep}
 
         raise SafetyError(400, "unknown_policy_action", f"未知策略动作：{action}")
+
+    def list_code_workflows(self) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            return {"supported": False, "connected": False, "source": "unsupported", "workflows": [], "runtime": {"running": False}}
+        return {
+            "supported": True,
+            "connected": True,
+            "source": "mock_r1pro_catalog",
+            "workflows": [dict(w) for w in R1PRO_CODE_WORKFLOWS_CATALOG],
+            "runtime": dict(self._code_wf_runtime),
+        }
+
+    def control_code_workflow(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.descriptor.robot_type != "r1pro":
+            raise SafetyError(400, "code_workflows_unsupported", f"{self.descriptor.name} 不支持 R1 Pro Python code_workflows。")
+        if action not in ("run", "stop", "reload"):
+            raise SafetyError(400, "invalid_code_workflow_action", f"无效 code_workflow 动作：{action}")
+        now_s = utc_iso()
+        if action == "stop":
+            prev = self._code_wf_runtime.get("workflow_id") or ""
+            logs = list(self._code_wf_runtime.get("logs") or [])
+            logs.append(f"[{now_s[11:19]}] STOP requested (lease-free) for '{prev or 'none'}'")
+            self._code_wf_runtime = {
+                "running": False,
+                "workflow_id": prev,
+                "workflow_name": self._code_wf_runtime.get("workflow_name", ""),
+                "dry_run": bool(self._code_wf_runtime.get("dry_run", True)),
+                "phase": "stopped",
+                "started_at": self._code_wf_runtime.get("started_at", ""),
+                "finished_at": now_s,
+                "logs": logs[-24:],
+            }
+            return {"ok": True, "stopped": True, "runtime": dict(self._code_wf_runtime)}
+        if action == "reload":
+            logs = list(self._code_wf_runtime.get("logs") or [])
+            logs.append(f"[{now_s[11:19]}] 已重载 {len(R1PRO_CODE_WORKFLOWS_CATALOG)} 个 R1 Pro 现场代码工作流目录 (Mock)")
+            self._code_wf_runtime["logs"] = logs[-24:]
+            return {"ok": True, "count": len(R1PRO_CODE_WORKFLOWS_CATALOG), "runtime": dict(self._code_wf_runtime)}
+
+        wf_id = str(payload.get("workflow_id") or payload.get("id") or "").strip()
+        wf = next((w for w in R1PRO_CODE_WORKFLOWS_CATALOG if w["id"] == wf_id), None)
+        if wf is None:
+            raise SafetyError(404, "code_workflow_not_found", f"未找到 R1 Pro 代码工作流：{wf_id}")
+        params = dict(wf.get("default_params") or {})
+        if isinstance(payload.get("params"), dict):
+            params.update(payload["params"])
+        if "dry_run" in payload:
+            params["dry_run"] = bool(payload["dry_run"])
+        dry_run = bool(params.get("dry_run", True))
+        if not dry_run and "motion_confirmed" in (wf.get("default_params") or {}) and not bool(params.get("motion_confirmed", False)):
+            raise SafetyError(
+                409,
+                "motion_confirmation_required",
+                f"工作流 '{wf['name']}' 处于真机运动模式 (dry_run=false)，必须显式传入 motion_confirmed=true。",
+            )
+        logs = [
+            f"[{now_s[11:19]}] START {wf['id']} ({'DRY-RUN' if dry_run else 'LIVE-MOCK'})",
+            f"[{now_s[11:19]}] resources={','.join(wf.get('resources') or [])}",
+            f"[{now_s[11:19]}] params={params}",
+            f"[{now_s[11:19]}] 本地仿真预检完成：与 pc10:8080/api/code_workflows/run 契约完全一致（连接实机后自动转发至 pc10）。",
+        ]
+        self._code_wf_runtime = {
+            "running": False,
+            "workflow_id": wf["id"],
+            "workflow_name": wf["name"],
+            "dry_run": dry_run,
+            "phase": "succeeded_dry_run" if dry_run else "succeeded_mock",
+            "started_at": now_s,
+            "finished_at": now_s,
+            "params": params,
+            "logs": logs,
+        }
+        return {"ok": True, "workflow_id": wf["id"], "dry_run": dry_run, "runtime": dict(self._code_wf_runtime)}
 
     def safe_stop(self, reason: str) -> None:
         # Hold current pose, zero chassis vel, halt inference/navigation/depth
@@ -1253,6 +1383,9 @@ class MockRobotConnector(RobotConnector):
             self._policy.wizard_steps[key] = key == "self_check"
         self._policy.last_offline_eval = None
         self._perc.aruco_fine_enabled = False
+        if self._code_wf_runtime.get("running"):
+            self._code_wf_runtime["running"] = False
+            self._code_wf_runtime["phase"] = "stopped"
         self._log_perc(f"SAFE STOP triggered: {reason}")
 
     def inject_fault(self, fault_type: str) -> dict[str, Any]:

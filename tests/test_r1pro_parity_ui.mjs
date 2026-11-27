@@ -1,0 +1,44 @@
+// Step 2 R1 Pro Web Parity UI contract checks (pure static inspection, zero network/hardware).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+test("Actions tab wires 12 R1 Pro code_workflows panel with dry-run, live confirm & lease-free stop", async () => {
+  const actions = await readFile(new URL("../frontend/js/tabs/actions.js", import.meta.url), "utf8");
+  assert.match(actions, /data-sub="code_workflows"/);
+  assert.match(actions, /id="subViewCodeWorkflows"/);
+  assert.match(actions, /api\.listCodeWorkflows\(\)/);
+  assert.match(actions, /api\.controlCodeWorkflow\("run"/);
+  assert.match(actions, /api\.controlCodeWorkflow\("stop"/);
+  assert.match(actions, /api\.controlCodeWorkflow\("reload"/);
+  assert.match(actions, /run-code-wf-dry/);
+  assert.match(actions, /run-code-wf-live/);
+});
+
+test("Diagnostics tab provides unified pc10 / Edge / ROS2 probe & default-readonly registration wizard", async () => {
+  const diag = await readFile(new URL("../frontend/js/tabs/diagnostics.js", import.meta.url), "utf8");
+  assert.match(diag, /id="diagR1ProUrl"/);
+  assert.match(diag, /id="diagR1ProReadonly" checked/);
+  assert.match(diag, /id="btnDiagR1ProProbe"/);
+  assert.match(diag, /id="btnDiagR1ProRegister"/);
+  assert.match(diag, /id="btnDiagCopyLiveYaml"/);
+  assert.match(diag, /id="btnDiagEdgeProbe"/);
+  assert.match(diag, /id="btnDiagEdgeRegister"/);
+  assert.match(diag, /id="btnDiagRos2Probe"/);
+  assert.match(diag, /t\.topic \|\| t\.name/);
+});
+
+test("Perception, Navigation and Policy tabs wire MJPEG, reregister, ArUco fine, clear costmap & VLA/Edge controls", async () => {
+  const perc = await readFile(new URL("../frontend/js/tabs/perception.js", import.meta.url), "utf8");
+  const nav = await readFile(new URL("../frontend/js/tabs/navigation.js", import.meta.url), "utf8");
+  const pol = await readFile(new URL("../frontend/js/tabs/policy.js", import.meta.url), "utf8");
+  assert.match(perc, /id="btnToggleMjpegStream"/);
+  assert.match(perc, /\/mjpeg\?_t=/);
+  assert.match(perc, /id="btnReregister6D"/);
+  assert.match(perc, /id="btnArucoStartFine"/);
+  assert.match(perc, /id="btnArucoStopFine"/);
+  assert.match(nav, /id="navClearCostmapBtn"/);
+  assert.match(nav, /api\.clearGlobalCostmap\(\)/);
+  assert.match(pol, /id="btnVlaConnect"/);
+  assert.match(pol, /id="btnEdgeResetSafeStop"/);
+});

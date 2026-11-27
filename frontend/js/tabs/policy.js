@@ -20,7 +20,12 @@ export function initPolicyTab(container) {
           <span class="badge badge-info" id="policyLayoutBadge">Action Layout: 未知 · 等待预检</span>
           <span class="badge badge-passed" id="policyRecordBadge">评测闭环就绪</span>
         </div>
-        <div style="display:flex; gap:8px;">
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button class="btn btn-sm" id="btnVlaConnect" title="连接/检测 R1 Pro VLA 策略服务（需 Lease）">连接 VLA</button>
+          <button class="btn btn-sm" id="btnVlaSingleInfer" title="触发单步推理预览而不执行硬件运动">单步 Infer</button>
+          <button class="btn btn-sm" id="btnEdgeCapStart" style="display:none;" title="开始 Edge MCAP 采集录制（需 Lease）">开始 MCAP 采集</button>
+          <button class="btn btn-sm" id="btnEdgeCapEnd" style="display:none;" title="正常结束并保存 MCAP 采集">结束采集</button>
+          <button class="btn btn-sm" id="btnEdgeResetSafeStop" style="display:none; color:var(--warning);" title="排查现场安全后解除 r1pro_edge_bridge safe_stop 锁存（需 Lease）">解除 Edge 锁存</button>
           <button class="btn btn-sm btn-danger" id="policyStopInferBtn" disabled>停止推理</button>
         </div>
       </div>
@@ -589,6 +594,33 @@ export function initPolicyTab(container) {
     }
   });
 
+  container.querySelector("#btnVlaConnect")?.addEventListener("click", () =>
+    mutatePolicy("connect", {}, "VLA 策略服务连接检查完成")
+  );
+  container.querySelector("#btnVlaSingleInfer")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPolicy("infer", { task_intent: container.querySelector("#policyIntentInput")?.value || "" });
+      notify(res?.message || "单步 VLA 推理预览已返回", "success");
+    } catch (err) {
+      notify(`单步推理失败: ${err.message}`, "error");
+    }
+  });
+  container.querySelector("#btnEdgeCapStart")?.addEventListener("click", () =>
+    mutatePolicy("capture_start", {}, "已启动 Edge MCAP 采集")
+  );
+  container.querySelector("#btnEdgeCapEnd")?.addEventListener("click", () =>
+    mutatePolicy("capture_end", {}, "已结束并保存 Edge MCAP 采集")
+  );
+  container.querySelector("#btnEdgeResetSafeStop")?.addEventListener("click", async () => {
+    try {
+      await api.resetEdgeSafeStop();
+      renderPolicy(await api.getState());
+      notify("已向 Edge 发送 /v1/reset，safe_stop 锁存已解除", "success");
+    } catch (err) {
+      notify(`解除 Edge 锁存失败: ${err.message}`, "error");
+    }
+  });
+
   // Tag Episode
   container.querySelector("#btnTagMockEpisode").addEventListener("click", () => {
     const outcome = container.querySelector('input[name="outcomeTag"]:checked').value;
@@ -698,6 +730,16 @@ export function initPolicyTab(container) {
         reloadLoopRecords();
       }
       renderPolicy(state);
+
+      const isEdge = desc.connector_type === "edge";
+      for (const id of ["#btnEdgeCapStart", "#btnEdgeCapEnd", "#btnEdgeResetSafeStop"]) {
+        const el = container.querySelector(id);
+        if (el) el.style.display = isEdge ? "inline-flex" : "none";
+      }
+      for (const id of ["#btnVlaConnect", "#btnVlaSingleInfer"]) {
+        const el = container.querySelector(id);
+        if (el) el.style.display = isEdge ? "none" : "inline-flex";
+      }
 
       const robotDimEl = container.querySelector("#robotActionDim");
       if (robotDimEl && desc.joints) {

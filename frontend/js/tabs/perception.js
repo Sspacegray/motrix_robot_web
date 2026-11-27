@@ -19,6 +19,9 @@ export function initPerceptionTab(container) {
   let sixDPhase = "idle";
   let arucoRunning = false;
   let arucoFineEnabled = false;
+  let useLiveMjpeg = false;
+  let currentConnectorType = "mock";
+  let currentConnected = false;
 
   container.innerHTML = `
     <!-- Top Status Bar & Quick Actions -->
@@ -47,7 +50,8 @@ export function initPerceptionTab(container) {
               <span class="card-title">多相机实时视流 (Configurable Stream Grid)</span>
               <span style="font-size:12px; color:var(--text-muted);">点击任意画面反算 base_link 3D 坐标</span>
             </div>
-            <div style="display:flex; gap:6px;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button class="btn btn-sm" id="btnToggleMjpegStream" title="接入实机 pc10:8080 时可切换为原画零延迟 MJPEG 连续视频流；离线/Mock 自动使用单帧轮询">视频流: 单帧轮询</button>
               <button class="btn btn-sm" data-cam-layout="grid" id="btnCamViewAll" style="background:var(--accent-light); color:var(--accent);">多画面平铺</button>
               <button class="btn btn-sm" data-cam-layout="single" id="btnCamViewHead">主视角单屏</button>
             </div>
@@ -145,6 +149,7 @@ export function initPerceptionTab(container) {
             </div>
             <div style="display:flex; gap:8px;">
               <button class="btn btn-sm btn-primary" id="btnStart6D" style="flex:1;">启动 6D 姿态解算</button>
+              <button class="btn btn-sm" id="btnReregister6D" title="物体轻微移动后触发 FoundationPose 重新配准">重注册</button>
               <button class="btn btn-sm" id="btnStop6D" style="flex:1;">停止 6D 解算</button>
             </div>
             <div id="sixDResultBox" style="margin-top:8px; font-size:11px; font-family:var(--font-mono); background:#ffffff; padding:8px; border-radius:4px; border:1px solid var(--border); display:none;"></div>
@@ -167,18 +172,24 @@ export function initPerceptionTab(container) {
           <div style="background:var(--bg-subtle); padding:8px 12px; border-radius:var(--radius-sm); font-size:11px; font-family:var(--font-mono); margin-bottom:10px; color:var(--text-muted);" id="arucoPoseDisplay">
             尚未启动 ArUco 位姿检测。
           </div>
-          <div style="display:flex; justify-content:space-between; align-items:center;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
             <span style="font-size:12px; font-weight:500;">闭环离散对齐微调</span>
-            <button class="btn btn-sm btn-primary" id="btnArucoFineAdjust">开启 5mm 居中微调</button>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm btn-primary" id="btnArucoFineAdjust">开启 5mm 居中微调</button>
+              <button class="btn btn-sm" id="btnArucoStartFine" title="触发单轮底盘精细对准">单轮对齐</button>
+              <button class="btn btn-sm" id="btnArucoStopFine" title="立即停止底盘精细对齐（免 Lease）">停微调</button>
+            </div>
           </div>
         </div>
       </div>
     </div>
   `;
 
-  function refreshVisibleFrames() {
+  function refreshVisibleFrames(forceMjpeg = false) {
     if (!container.classList.contains("active") || document.hidden) return;
     if (!currentCameras.length) return;
+    const mjpegActive = useLiveMjpeg && currentConnectorType === "r1pro" && currentConnected;
+    if (mjpegActive && !forceMjpeg) return;
     imgTick++;
     const robotId = api.currentRobotId;
     container.querySelectorAll(".camera-slot").forEach((slotEl) => {
@@ -188,10 +199,25 @@ export function initPerceptionTab(container) {
       if (!streamKey) return;
       const img = slotEl.querySelector(".cam-slot-img");
       if (img) {
-        img.src = `/api/robots/${encodeURIComponent(robotId)}/camera/${encodeURIComponent(streamKey)}?_t=${imgTick}`;
+        img.src = mjpegActive
+          ? `/api/robots/${encodeURIComponent(robotId)}/camera/${encodeURIComponent(streamKey)}/mjpeg?_t=${imgTick}`
+          : `/api/robots/${encodeURIComponent(robotId)}/camera/${encodeURIComponent(streamKey)}?_t=${imgTick}`;
       }
     });
   }
+
+  const mjpegBtn = container.querySelector("#btnToggleMjpegStream");
+  mjpegBtn?.addEventListener("click", () => {
+    if (currentConnectorType !== "r1pro") {
+      notify("当前为 Mock / 非 R1Pro 实机通道，保持单帧轮询模式；切换至 pc10 R1Pro 实机后可一键开启 MJPEG 原画流。", "info");
+      return;
+    }
+    useLiveMjpeg = !useLiveMjpeg;
+    mjpegBtn.textContent = useLiveMjpeg ? "视频流: MJPEG 原画" : "视频流: 单帧轮询";
+    mjpegBtn.style.background = useLiveMjpeg ? "var(--accent-light)" : "";
+    mjpegBtn.style.color = useLiveMjpeg ? "var(--accent)" : "";
+    refreshVisibleFrames(true);
+  });
 
   function configureCameraSlots(cameras) {
     currentCameras = cameras || [];
@@ -244,8 +270,13 @@ export function initPerceptionTab(container) {
       if (!streamKey) return;
       const rect = wrap.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
-      const u = Math.max(0, Math.min(480, Math.round(((e.clientX - rect.left) / rect.width) * 480)));
-      const v = Math.max(0, Math.min(270, Math.round(((e.clientY - rect.top) / rect.height) * 270)));
+      const img = wrap.querySelector(".cam-slot-img");
+      const natW = img && img.naturalWidth > 16 ? img.naturalWidth : 480;
+      const natH = img && img.naturalHeight > 16 ? img.naturalHeight : 270;
+      const uNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const vNorm = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const u = Math.max(0, Math.min(natW, Math.round(uNorm * natW)));
+      const v = Math.max(0, Math.min(natH, Math.round(vNorm * natH)));
 
       const crosshair = wrap.querySelector(".cam-slot-crosshair");
       if (crosshair) {
@@ -255,7 +286,13 @@ export function initPerceptionTab(container) {
       }
 
       try {
-        const res = await api.controlPerception("pick_3d", { u, v, stream_key: streamKey });
+        const res = await api.controlPerception("pick_3d", {
+          u,
+          v,
+          u_norm: Number(uNorm.toFixed(4)),
+          v_norm: Number(vNorm.toFixed(4)),
+          stream_key: streamKey,
+        });
         const pick = res.pick || {};
         if (pick.base_link_xyz_m) {
           const [x, y, z] = pick.base_link_xyz_m;
@@ -381,6 +418,17 @@ export function initPerceptionTab(container) {
     }
   });
 
+  container.querySelector("#btnReregister6D")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPerception("reregister", {});
+      if (res?.perception) syncPerceptionState(res.perception);
+      refreshVisibleFrames();
+      notify("已触发 FoundationPose 重新配准", "info");
+    } catch (err) {
+      notify(`重注册失败: ${err.message}`, "error");
+    }
+  });
+
   container.querySelector("#btnStop6D").addEventListener("click", async () => {
     try {
       const res = await api.controlPerception("stop_foundation_pose");
@@ -439,6 +487,28 @@ export function initPerceptionTab(container) {
       notify(next ? "已开启 ArUco 底盘离散居中微调 (±5mm)" : "已关闭 ArUco 离散微调", "success");
     } catch (err) {
       notify(`微调对齐失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnArucoStartFine")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPerception("aruco_start_fine", {});
+      if (res?.perception) syncPerceptionState(res.perception);
+      refreshVisibleFrames();
+      notify("已触发 ArUco 底盘单轮离散对准", "success");
+    } catch (err) {
+      notify(`单轮对准失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnArucoStopFine")?.addEventListener("click", async () => {
+    try {
+      const res = await api.controlPerception("aruco_stop_fine", {});
+      if (res?.perception) syncPerceptionState(res.perception);
+      refreshVisibleFrames();
+      notify("已停止 ArUco 底盘微调", "info");
+    } catch (err) {
+      notify(`停止微调失败: ${err.message}`, "error");
     }
   });
 
@@ -595,9 +665,17 @@ export function initPerceptionTab(container) {
       const obs = state.observation || {};
       const caps = desc.capabilities || {};
       const cams = desc.cameras || [];
+      currentConnectorType = desc.connector_type || "mock";
+      currentConnected = Boolean(obs.connected);
 
       if (currentRobotId !== desc.id) {
         currentRobotId = desc.id;
+        useLiveMjpeg = false;
+        if (mjpegBtn) {
+          mjpegBtn.textContent = "视频流: 单帧轮询";
+          mjpegBtn.style.background = "";
+          mjpegBtn.style.color = "";
+        }
         clicked3DPoint = null;
         container.querySelectorAll(".cam-slot-crosshair").forEach(el => { el.style.display = "none"; });
         configureCameraSlots(cams);
@@ -621,8 +699,10 @@ export function initPerceptionTab(container) {
         btnStartYolo: caps.yolo_foundation_pose,
         btnLatchSegment: caps.yolo_foundation_pose,
         btnStart6D: caps.yolo_foundation_pose,
+        btnReregister6D: caps.yolo_foundation_pose,
         btnStartAruco: caps.aruco,
         btnArucoFineAdjust: caps.aruco,
+        btnArucoStartFine: caps.aruco,
       };
       for (const [id, enabled] of Object.entries(capabilityButtons)) {
         const button = container.querySelector("#" + id);
