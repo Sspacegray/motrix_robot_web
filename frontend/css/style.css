@@ -1620,6 +1620,12 @@ dialog.robot-import-dialog:modal {width:min(940px, calc(100vw - 32px)); max-widt
 }
 .nav-edit-bar {
   max-width: calc(100% - 24px);
+  padding: 3px 5px;
+  gap: 2px;
+}
+.nav-edit-bar .nav-map-tool-btn {
+  font-size: 10.5px;
+  padding: 3px 6px;
 }
 @media (hover: hover) {
   .nav-map-tool-btn:hover {

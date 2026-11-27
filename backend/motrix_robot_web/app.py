@@ -813,13 +813,13 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             preset = {
                 "map_frame": "map",
                 "nodes": [
-                    {"id": 1, "name": "dock_south", "x": -1.5, "y": -10.0, "z": 0.0, "floor_id": 1, "node_type": "charge"},
-                    {"id": 2, "name": "corridor_mid", "x": 4.2, "y": -9.8, "z": 0.0, "floor_id": 1, "node_type": "transit"},
-                    {"id": 3, "name": "hall_east", "x": 10.5, "y": -10.1, "z": 0.0, "floor_id": 1, "node_type": "waypoint"},
+                    {"id": 1, "name": "dock_south", "x": 0.0, "y": -10.6, "z": 0.0, "floor_id": 1, "node_type": "charge"},
+                    {"id": 2, "name": "atrium_mid", "x": 5.0, "y": -11.2, "z": 0.0, "floor_id": 1, "node_type": "transit"},
+                    {"id": 3, "name": "hall_east", "x": 11.0, "y": -10.2, "z": 0.0, "floor_id": 1, "node_type": "waypoint"},
                 ],
                 "edges": [
-                    {"from": 1, "to": 2, "curve_type": "bezier", "cp1": [0.4, -9.5, 0.0], "cp2": [2.4, -10.4, 0.0], "corridor_width_m": 2.2, "max_speed_mps": 0.65},
-                    {"from": 2, "to": 3, "curve_type": "bezier", "cp1": [6.3, -9.2, 0.0], "cp2": [8.4, -10.6, 0.0], "corridor_width_m": 2.4, "max_speed_mps": 0.65},
+                    {"from": 1, "to": 2, "curve_type": "bezier", "cp1": [1.8, -10.8, 0.0], "cp2": [3.5, -11.4, 0.0], "corridor_width_m": 2.4, "max_speed_mps": 0.65},
+                    {"from": 2, "to": 3, "curve_type": "bezier", "cp1": [6.2, -9.1, 0.0], "cp2": [8.6, -10.6, 0.0], "corridor_width_m": 2.4, "max_speed_mps": 0.65},
                 ],
             }
         saved = ctx.store.save_road_network(mid, preset)

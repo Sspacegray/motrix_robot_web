@@ -916,44 +916,54 @@ def simulate_robust_nav_preview(
     cte_sq_sum = 0.0
     idx = 0
 
-    for step in range(260):
+    for step in range(480):
         # Advance reference cursor
-        while idx + 1 < len(ref_pts) and math.hypot(ref_pts[idx][0] - rx, ref_pts[idx][1] - ry) < 0.45:
+        while idx + 1 < len(ref_pts) and math.hypot(ref_pts[idx][0] - rx, ref_pts[idx][1] - ry) < 0.35:
             idx += 1
         tx, ty = ref_pts[min(len(ref_pts) - 1, idx + 2)]
         dx, dy = tx - rx, ty - ry
         d_rem = math.hypot(ref_pts[-1][0] - rx, ref_pts[-1][1] - ry)
-        if d_rem < 0.14:
+        if d_rem < 0.18:
             break
 
         v_cap, in_slow = speed_limit_at(rx, ry, zones, default_mps=0.68)
         nrm = max(1e-4, math.hypot(dx, dy))
-        vx = (dx / nrm) * min(v_cap, max(0.18, d_rem * 1.2))
-        vy = (dy / nrm) * min(v_cap, max(0.18, d_rem * 1.2))
+        vx = (dx / nrm) * min(v_cap, max(0.20, d_rem * 1.25))
+        vy = (dy / nrm) * min(v_cap, max(0.20, d_rem * 1.25))
 
         # Keepout & wall repulsive gradient (ESDF CBF)
         clr = field.clearance_at(rx, ry) if field.valid else 1.5
-        if clr < 0.62 and field.valid:
+        if clr < 0.58 and field.valid:
             gx, gy = field.uphill_grad(rx, ry)
-            push = (0.62 - clr) * 1.35
+            push = (0.58 - clr) * 1.45
             vx += gx * push
             vy += gy * push
 
-        # Moving pedestrian update + Predictive CV-CBF with Social Right-Pass!
+        # Moving pedestrian update + Predictive CV-CBF with clearance-aware Social Right-Pass!
         if with_oncoming_pedestrian:
             ped_x += ped_vx * dt
             ped_y += ped_vy * dt
-            lookahead = 0.72 if predictive_cbf else 0.0
+            lookahead = 1.15 if predictive_cbf else 0.0
             px_eval = ped_x + ped_vx * lookahead
             py_eval = ped_y + ped_vy * lookahead
-            d_eval = math.hypot(rx - px_eval, ry - py_eval)
-            safe_r = 1.35 if predictive_cbf else 0.85
+            d_eval = min(
+                math.hypot(rx - ped_x, ry - ped_y),
+                math.hypot(rx - px_eval, ry - py_eval),
+            )
+            safe_r = 1.75 if predictive_cbf else 0.85
             if d_eval < safe_r:
-                # Right-hand social passing vector perpendicular to heading (dx, dy)
-                right_x, right_y = dy / nrm, -dx / nrm
-                rep = (safe_r - d_eval) * (1.25 if predictive_cbf else 0.65)
-                vx += right_x * rep + ((rx - px_eval) / max(0.1, d_eval)) * rep * 0.4
-                vy += right_y * rep + ((ry - py_eval) / max(0.1, d_eval)) * rep * 0.4
+                # Evaluate both right-hand (social default) and left-hand clearance before sidestepping
+                rx_dir, ry_dir = dy / nrm, -dx / nrm
+                lx_dir, ly_dir = -dy / nrm, dx / nrm
+                r_clr = field.clearance_at(rx + rx_dir * 0.85, ry + ry_dir * 0.85) if field.valid else 1.5
+                l_clr = field.clearance_at(rx + lx_dir * 0.85, ry + ly_dir * 0.85) if field.valid else 1.5
+                if r_clr >= 0.48 or r_clr >= l_clr:
+                    side_x, side_y = rx_dir, ry_dir
+                else:
+                    side_x, side_y = lx_dir, ly_dir
+                rep = (safe_r - d_eval) * (1.35 if predictive_cbf else 0.65)
+                vx += side_x * rep + ((rx - ped_x) / max(0.12, math.hypot(rx - ped_x, ry - ped_y))) * rep * 0.45
+                vy += side_y * rep + ((ry - ped_y) / max(0.12, math.hypot(rx - ped_x, ry - ped_y))) * rep * 0.45
             d_true = math.hypot(rx - ped_x, ry - ped_y)
             min_ped_clr = min(min_ped_clr, d_true)
             if step == 14:
@@ -985,7 +995,10 @@ def simulate_robust_nav_preview(
             min_stat_clr = min(min_stat_clr, field.clearance_at(rx, ry))
         if is_keepout_point(rx, ry, zones):
             keepout_intrusions += 1
-        cte = math.hypot(rx - ref_pts[idx][0], ry - ref_pts[idx][1])
+        # True local nearest cross-track error against reference polyline window
+        lo = max(0, idx - 4)
+        hi = min(len(ref_pts), idx + 5)
+        cte = min(math.hypot(rx - ref_pts[k][0], ry - ref_pts[k][1]) for k in range(lo, hi))
         cte_sq_sum += cte * cte
 
         if step == 14:
