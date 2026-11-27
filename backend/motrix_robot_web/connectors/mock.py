@@ -1591,6 +1591,15 @@ class MockRobotConnector(RobotConnector):
     def fetch_live_navigation_map(self) -> dict[str, Any]:
         if not self.descriptor.capabilities.navigation:
             raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
+        self._live_map_meta = {
+            "resolution": 0.05,
+            "origin": [-14.8, -29.1, 0.0],
+            "width": 709,
+            "height": 755,
+            "occupied_thresh": 0.65,
+            "free_thresh": 0.25,
+            "negate": 0,
+        }
         return {
             "ok": True,
             "supported": True,
@@ -1598,7 +1607,7 @@ class MockRobotConnector(RobotConnector):
                 "id": "pc10_live_map",
                 "name": "pc10 实时 ROS 2 /map (Mock 模拟 · 0.05m/pix)",
                 "kind": "live_ros2_map",
-                "yaml": {"resolution": 0.05, "origin": [-14.8, -29.1, 0.0], "width": 709, "height": 755, "occupied_thresh": 0.65, "free_thresh": 0.25, "negate": 0},
+                "yaml": dict(self._live_map_meta),
                 "version": 1,
                 "has_global_costmap": True,
                 "has_local_costmap": True,
@@ -1611,6 +1620,62 @@ class MockRobotConnector(RobotConnector):
             return None
         p = Path(__file__).resolve().parents[3] / "frontend" / "assets" / "maps" / "fast_slam_20260914" / "bag_20260914_map.png"
         return p.read_bytes() if p.is_file() else None
+
+    def get_live_navigation_map_meta(self) -> dict[str, Any]:
+        if not hasattr(self, "_live_map_meta") or not self._live_map_meta:
+            return {
+                "resolution": 0.05,
+                "origin": [-14.8, -29.1, 0.0],
+                "width": 709,
+                "height": 755,
+                "occupied_thresh": 0.65,
+                "free_thresh": 0.25,
+                "negate": 0,
+            }
+        return dict(self._live_map_meta)
+
+    def deploy_navigation_map(
+        self,
+        map_id: str,
+        map_yaml_path: str,
+        remote_map_yaml_path: str = "",
+        road_network_yaml: str = "",
+        zones_yaml: str = "",
+        sync_road_network: bool = True,
+        trigger_relocalize_spin: bool = False,
+    ) -> dict[str, Any]:
+        if not self.descriptor.capabilities.navigation:
+            raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
+        self._nav.goal_map = None
+        self._nav.path_points = []
+        steps: list[dict[str, Any]] = [
+            {
+                "step": "nav2_load_map",
+                "ok": True,
+                "detail": f"Mock Nav2 /map_server/load_map 已切换至 '{map_id}' ({remote_map_yaml_path or map_yaml_path})",
+            },
+            {"step": "clear_costmap", "ok": True, "detail": "已清空全局/局部代价地图"},
+        ]
+        if sync_road_network:
+            steps.append(
+                {
+                    "step": "sync_robust_assets",
+                    "ok": True,
+                    "detail": f"已同步路网 ({len(road_network_yaml)}B) 与电子围栏 ({len(zones_yaml)}B)",
+                }
+            )
+        if trigger_relocalize_spin:
+            self._nav.localization_spin_active = True
+            steps.append({"step": "localization_spin", "ok": True, "detail": "已启动原地旋转自定位 (Spin)"})
+        return {
+            "ok": True,
+            "supported": True,
+            "transport": "mock_nav2",
+            "map_id": map_id,
+            "map_url": remote_map_yaml_path or map_yaml_path,
+            "steps": steps,
+            "message": f"Mock 仿真机已热切至地图 '{map_id}'",
+        }
 
     def list_recognition_assets(self) -> dict[str, Any]:
         if not self.descriptor.capabilities.yolo_foundation_pose:

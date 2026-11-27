@@ -106,3 +106,25 @@ test("Head 3D pointcloud, VLA dataset/MCAP browser & pc10 native actions/sequenc
   assert.match(acts, /id="pushNativeActionBtn"/);
   assert.match(acts, /id="pushNativeSeqBtn"/);
 });
+
+test("Map Asset Manager, .pcd/grid importer, per-robot scene binding & Step 2 deploy are wired", async () => {
+  const apiJs = await readFile(new URL("../frontend/js/api.js", import.meta.url), "utf8");
+  const nav = await readFile(new URL("../frontend/js/tabs/navigation.js", import.meta.url), "utf8");
+
+  assert.match(apiJs, /importNavMap\(/);
+  assert.match(apiJs, /setRobotActiveMap\(/);
+  assert.match(apiJs, /saveLiveNavMap\(/);
+  assert.match(apiJs, /deployNavMapToRobot\(/);
+  assert.match(apiJs, /exportNavMapBundleUrl\(/);
+
+  assert.match(nav, /id="navOpenMapManagerBtn"/);
+  assert.match(nav, /id="navSaveLiveMapBtn"/);
+  assert.match(nav, /id="navDeployMapBtn"/);
+  assert.match(nav, /id="navMapManagerDialog"/);
+  assert.match(nav, /id="mapImportFileInput"/);
+  assert.match(nav, /id="btnImportMapSubmit"/);
+  assert.match(nav, /id="mapRegistryList"/);
+  assert.match(nav, /id="deployConfirmStationaryChk"/);
+  assert.match(nav, /id="btnExecuteDeployMap"/);
+  assert.match(nav, /api\.setRobotActiveMap\(/);
+});

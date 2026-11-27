@@ -350,6 +350,67 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/fetch-live-map`, {});
   }
 
+  listNavMaps() {
+    return this.get(`/api/navigation/maps?robot_id=${encodeURIComponent(this.currentRobotId)}`);
+  }
+
+  async importNavMap(file, opts = {}) {
+    const q = new URLSearchParams();
+    q.set("filename", opts.filename || file?.name || "upload.pcd");
+    if (opts.name) q.set("name", opts.name);
+    if (opts.map_id) q.set("map_id", opts.map_id);
+    if (opts.resolution != null) q.set("resolution", String(opts.resolution));
+    if (opts.origin_x != null) q.set("origin_x", String(opts.origin_x));
+    if (opts.origin_y != null) q.set("origin_y", String(opts.origin_y));
+    if (opts.z_min != null) q.set("z_min", String(opts.z_min));
+    if (opts.z_max != null) q.set("z_max", String(opts.z_max));
+    if (opts.robot_id) q.set("robot_id", opts.robot_id);
+    if (opts.robot_tags) q.set("robot_tags", opts.robot_tags);
+    const res = await fetch(`/api/navigation/maps/import?${q.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || res.statusText);
+    }
+    return res.json();
+  }
+
+  async updateNavMap(mapId, payload = {}) {
+    const res = await fetch(`/api/navigation/maps/${encodeURIComponent(mapId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || res.statusText);
+    }
+    return res.json();
+  }
+
+  deleteNavMap(mapId) {
+    return this.delete(`/api/navigation/maps/${encodeURIComponent(mapId)}`);
+  }
+
+  setRobotActiveMap(mapId) {
+    return this.put(`/api/robots/${this.currentRobotId}/navigation/active-map`, { map_id: mapId });
+  }
+
+  saveLiveNavMap(payload = {}) {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/save-live-map`, payload);
+  }
+
+  deployNavMapToRobot(payload = {}) {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/deploy-map`, payload);
+  }
+
+  exportNavMapBundleUrl(mapId) {
+    return `/api/navigation/maps/${encodeURIComponent(mapId)}/export-bundle?robot_id=${encodeURIComponent(this.currentRobotId)}`;
+  }
+
   listPerceptionAssets() {
     return this.get(`/api/robots/${this.currentRobotId}/perception/assets`);
   }

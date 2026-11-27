@@ -61,6 +61,7 @@ from .schemas import (
     TrajectoryPlanRequest,
     WorkflowDefinition,
 )
+from .map_registry import BUILTIN_MAP_IDS, MapRegistry
 from .storage import LocalStore
 from .workflow_engine import WorkflowRunner, action_produces, action_requires
 
@@ -73,6 +74,7 @@ class AppContext:
     def __init__(self, data_dir: Path | None = None, config_path: Path | None = None) -> None:
         self.store = LocalStore(data_dir or DEFAULT_DATA_DIR)
         self.importer = RobotPackageManager(self.store.data_dir / "custom_robots")
+        self.maps = MapRegistry(FRONTEND_DIR, self.store.data_dir)
         self.motrix_bridge = MotrixReadOnlyBridge()
         self.esdf_cache: dict[str, MapClearanceField] = {}
         self.coupled_estop_peers: dict[str, set[str]] = {}
@@ -898,7 +900,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     # ---- Navigation & Chassis ----
     @app.get("/api/robots/{robot_id}/navigation/map")
     def get_nav_map(robot_id: str) -> dict[str, Any]:
-        """Read-only real recorded SLAM map / occupancy metadata. Never acquires a lease or starts motion."""
+        """Read-only unified map catalog (built-in + custom uploaded maps + per-robot scene binding)."""
         conn, _gate = ctx.get_robot(robot_id)
         desc = conn.descriptor
         if not desc.capabilities.navigation:
@@ -909,130 +911,263 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 "maps": [],
             }
         if desc.is_custom:
-            if not desc.extra_maps:
+            robot_specific_custom = [
+                ctx.maps._serialize_custom_entry(m)
+                for m in ctx.maps.custom_maps.values()
+                if desc.id in (m.get("robot_tags") or []) or desc.robot_type in (m.get("robot_tags") or [])
+            ]
+            if not desc.extra_maps and not robot_specific_custom:
                 return {
                     "supported": False,
-                    "reason": f"{desc.name} 导入包未包含 2D/3D 导航地图文件（map.png + map.yaml），不替代其他机型地图。",
+                    "reason": f"{desc.name} 导入包未包含 2D/3D 导航地图文件（map.png + map.yaml），不替代其他机型地图；可在地图管理中为其导入专属地图。",
                     "pointcloud": {"available": False, "live": False, "source": None},
                     "maps": [],
                 }
-            first_map = desc.extra_maps[0]
+            maps = [*robot_specific_custom, *[dict(em, is_custom=False) for em in (desc.extra_maps or [])]]
+            saved_mid = str(ctx.maps.get_robot_binding(desc.id).get("active_map_id") or "")
+            valid_ids = {m["id"] for m in maps}
+            default_id = saved_mid if saved_mid in valid_ids else maps[0]["id"]
+            chosen = next((m for m in maps if m["id"] == default_id), maps[0])
             return {
                 "supported": True,
-                "default_map_id": first_map["id"],
-                "kind": first_map["kind"],
-                "image_url": first_map["image_url"],
-                "yaml": first_map["yaml"],
-                "pointcloud": first_map["pointcloud"],
-                "maps": desc.extra_maps,
+                "default_map_id": chosen["id"],
+                "kind": chosen["kind"],
+                "image_url": chosen["image_url"],
+                "yaml": chosen["yaml"],
+                "pointcloud": chosen["pointcloud"],
+                "maps": maps,
             }
-        fast_slam_map = {
-            "id": "fast_slam_20260914",
-            "name": "R1 Pro Fast-SLAM Plus 高精地图 (bag_20260914 · 0.05m/pix + 98.1万点 3D 点云)",
-            "kind": "recorded_slam_map",
-            "image_url": "/assets/maps/fast_slam_20260914/bag_20260914_map.png",
-            "yaml_url": "/assets/maps/fast_slam_20260914/bag_20260914_map.yaml",
-            "yaml": {"resolution": 0.05, "origin": [-14.8, -29.1, 0.0], "width": 709, "height": 755},
-            "pointcloud": {
-                "available": True,
-                "live": False,
-                "source": "recorded_lidar_pcd",
-                "pcd_url": "/assets/maps/fast_slam_20260914/virtual_machine_map.pcd",
-                "point_count": 981005,
-                "frame": "map",
-                "label": "真实 R1 Pro Fast-SLAM Plus 高密建图点云 (virtual_machine_map.pcd · 981,005 点 · 离线静态地图，非实时扫描)",
-            },
-        }
-        mx_map = {
-            "id": "mx_map",
-            "name": "R1 Pro pc10 Web 现场 2D 地图 (mx_map · 0.05m/pix)",
-            "kind": "occupancy_grid",
-            "image_url": "/assets/mx_map.png",
-            "yaml_url": "/assets/mx_map.yaml",
-            "yaml": {"resolution": 0.05, "origin": [-9.19, -7.85, 0.0], "width": 321, "height": 349},
-            "pointcloud": {
-                "available": True,
-                "live": False,
-                "source": "mock_from_occupancy",
-                "pcd_url": None,
-                "frame": "map",
-                "label": "Mock 示例点云，由本地 2D 占用栅格生成，不是真实激光雷达或现场采集。",
-            },
-        }
-        robust_slam_map = {
-            "id": "r1pro_20260918",
-            "name": "R1 Pro Robust-SLAM 压缩对照图 (r1pro_20260918 · 0.15m/pix + 21.5万点)",
-            "kind": "recorded_slam_map",
-            "image_url": "/assets/maps/r1pro_20260918/r1pro_map.png",
-            "yaml_url": "/assets/maps/r1pro_20260918/r1pro_map.yaml",
-            "yaml": {"resolution": 0.15, "origin": [-28.05, -21.75, 0.0], "width": 274, "height": 317},
-            "pointcloud": {
-                "available": True,
-                "live": False,
-                "source": "recorded_lidar_pcd",
-                "pcd_url": "/assets/maps/r1pro_20260918/r1pro_map.pcd",
-                "point_count": 215046,
-                "area_m2": 1404.0,
-                "frame": "map",
-                "label": "真实 R1 Pro Robust-SLAM 压缩建图点云 (r1pro_20260918 · 215,046 点 · 离线静态地图，非实时扫描)",
-            },
-        }
-        parking_maps: list[dict[str, Any]] = []
-        parking_dir = FRONTEND_DIR / "assets" / "maps" / "parking_hd"
-        for fid, fname, w, h, ox, oy in (
-            (1, "1F 入口大厅", 2576, 3355, -18.5, -141.05),
-            (2, "2F 主车库层", 1597, 1567, 22.8, -57.95),
-            (3, "3F 螺旋坡道层", 1451, 1580, 29.85, -58.35),
-        ):
-            png_f = parking_dir / f"floor_{fid}_hd.png"
-            if png_f.exists():
-                parking_maps.append(
-                    {
-                        "id": f"parking_hd_{fid}f",
-                        "name": f"7层地库 Cartographer 级高清分层图 ({fname} · 0.05m/pix)",
-                        "kind": "hd_floor_map",
-                        "floor_id": fid,
-                        "image_url": f"/assets/maps/parking_hd/floor_{fid}_hd.png",
-                        "yaml_url": f"/assets/maps/parking_hd/floor_{fid}_hd.yaml",
-                        "yaml": {"resolution": 0.05, "origin": [ox, oy, 0.0], "width": w, "height": h},
-                        "pointcloud": {
-                            "available": True,
-                            "live": False,
-                            "source": "mock_from_occupancy",
-                            "pcd_url": None,
-                            "frame": "map",
-                            "label": f"Cartographer 级 0.05m 高清分层底图 ({fname}) · 支持一键载入 3D 骨架路网",
-                        },
-                    }
-                )
+
+        maps, default_id = ctx.maps.list_maps_for_robot(
+            robot_id=desc.id,
+            robot_type=desc.robot_type,
+            is_custom_robot=False,
+        )
+        chosen = next((m for m in maps if m["id"] == default_id), maps[0])
         return {
             "supported": True,
-            "default_map_id": "fast_slam_20260914",
-            "kind": fast_slam_map["kind"],
-            "image_url": fast_slam_map["image_url"],
-            "yaml": fast_slam_map["yaml"],
-            "pointcloud": fast_slam_map["pointcloud"],
-            "maps": [fast_slam_map, mx_map, robust_slam_map, *parking_maps],
+            "default_map_id": chosen["id"],
+            "kind": chosen["kind"],
+            "image_url": chosen["image_url"],
+            "yaml": chosen["yaml"],
+            "pointcloud": chosen["pointcloud"],
+            "maps": maps,
         }
 
     def _get_map_esdf(map_id: str, zones: list[dict[str, Any]] | None = None) -> MapClearanceField:
         mid = str(map_id or "fast_slam_20260914").strip()
-        catalog: dict[str, tuple[Path, float, float, float]] = {
-            "fast_slam_20260914": (FRONTEND_DIR / "assets/maps/fast_slam_20260914/bag_20260914_map.png", 0.05, -14.8, -29.1),
-            "mx_map": (FRONTEND_DIR / "assets/mx_map.png", 0.05, -9.19, -7.85),
-            "r1pro_20260918": (FRONTEND_DIR / "assets/maps/r1pro_20260918/r1pro_map.png", 0.15, -28.05, -21.75),
-            "parking_hd_1f": (FRONTEND_DIR / "assets/maps/parking_hd/floor_1_hd.png", 0.05, -18.5, -141.05),
-            "parking_hd_2f": (FRONTEND_DIR / "assets/maps/parking_hd/floor_2_hd.png", 0.05, 22.8, -57.95),
-            "parking_hd_3f": (FRONTEND_DIR / "assets/maps/parking_hd/floor_3_hd.png", 0.05, 29.85, -58.35),
-        }
-        png_p, res, ox, oy = catalog.get(mid, catalog["fast_slam_20260914"])
+        png_p, ym, _ = ctx.maps.resolve_map_disk_assets(mid)
+        res = float(ym.get("resolution", 0.05))
+        origin = ym.get("origin") or [0.0, 0.0, 0.0]
+        ox, oy = float(origin[0]), float(origin[1])
         z_sig = json.dumps(zones or [], sort_keys=True)
-        cache_key = f"{mid}:{hash(z_sig)}"
+        cache_key = f"{mid}:{png_p.stat().st_mtime_ns if png_p.exists() else 0}:{hash(z_sig)}"
         if cache_key not in ctx.esdf_cache:
             if len(ctx.esdf_cache) > 16:
                 ctx.esdf_cache.clear()
             ctx.esdf_cache[cache_key] = MapClearanceField(png_p, res, ox, oy, zones=zones)
         return ctx.esdf_cache[cache_key]
+
+    # ---- Unified Map Asset Registry, `.pcd`/2D Importer & Per-Robot Scene Binding ----
+    MAX_MAP_UPLOAD_BYTES = 128 * 1024 * 1024  # 128 MB cap for large 3D .pcd / .zip map bundles
+
+    @app.get("/api/navigation/maps")
+    def list_navigation_maps(robot_id: str | None = None) -> dict[str, Any]:
+        if robot_id and robot_id in ctx.connectors:
+            desc = ctx.connectors[robot_id].descriptor
+            maps, default_id = ctx.maps.list_maps_for_robot(
+                robot_id=desc.id,
+                robot_type=desc.robot_type,
+                is_custom_robot=desc.is_custom,
+                extra_maps=desc.extra_maps,
+            )
+            return {"ok": True, "robot_id": robot_id, "default_map_id": default_id, "maps": maps}
+        all_custom = [ctx.maps._serialize_custom_entry(m) for m in ctx.maps.custom_maps.values()]
+        all_custom.sort(key=lambda x: x.get("created_at") or "", reverse=True)
+        return {"ok": True, "default_map_id": "fast_slam_20260914", "maps": [*all_custom, *ctx.maps.builtin_maps()]}
+
+    @app.get("/api/navigation/maps/{map_id}/files/{filename}")
+    def get_custom_map_file(map_id: str, filename: str) -> FileResponse:
+        file_path = ctx.maps.get_custom_file_path(map_id, filename)
+        if file_path is None:
+            raise HTTPException(status_code=404, detail=f"未找到地图文件: {map_id}/{filename}")
+        media = (
+            "image/png"
+            if filename.endswith(".png")
+            else "text/yaml; charset=utf-8"
+            if filename.endswith(".yaml")
+            else "application/octet-stream"
+        )
+        return FileResponse(file_path, media_type=media, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/navigation/maps/import")
+    async def import_navigation_map(
+        request: Request,
+        filename: str = Query("upload.pcd"),
+        name: str = Query(""),
+        map_id: str = Query(""),
+        resolution: float = Query(0.05),
+        origin_x: float = Query(0.0),
+        origin_y: float = Query(0.0),
+        z_min: float = Query(0.18),
+        z_max: float = Query(1.90),
+        robot_id: str = Query(""),
+        robot_tags: str = Query(""),
+    ) -> dict[str, Any]:
+        """Upload raw `.pcd`, `.png`, `.pgm`, or `.zip` map bundle; `.pcd` is auto-sliced into 2D Nav2 grid."""
+        cl = request.headers.get("content-length")
+        if cl and cl.isdigit() and int(cl) > MAX_MAP_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"地图文件超过上限 ({MAX_MAP_UPLOAD_BYTES // (1024 * 1024)} MB)")
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_MAP_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail=f"地图文件超过上限 ({MAX_MAP_UPLOAD_BYTES // (1024 * 1024)} MB)")
+            chunks.append(chunk)
+        raw = b"".join(chunks)
+        tags = [t.strip() for t in robot_tags.split(",") if t.strip()]
+        try:
+            res = ctx.maps.import_upload(
+                raw_bytes=raw,
+                filename=filename,
+                name=name,
+                map_id=map_id,
+                resolution=resolution,
+                origin_x=origin_x,
+                origin_y=origin_y,
+                z_min=z_min,
+                z_max=z_max,
+                robot_tags=tags,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ctx.esdf_cache.clear()
+        if robot_id and robot_id in ctx.connectors:
+            ctx.maps.set_robot_active_map(robot_id, res["map"]["id"])
+            res["bound_robot_id"] = robot_id
+        return res
+
+    @app.patch("/api/navigation/maps/{map_id}")
+    def update_navigation_map(map_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            tags = body.get("robot_tags") if isinstance(body.get("robot_tags"), list) else None
+            return ctx.maps.update_custom_map(map_id, name=body.get("name"), robot_tags=tags)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.delete("/api/navigation/maps/{map_id}")
+    def delete_navigation_map(map_id: str) -> dict[str, Any]:
+        if map_id in BUILTIN_MAP_IDS:
+            raise HTTPException(status_code=400, detail=f"内置地图 '{map_id}' 受保护，不可删除")
+        if not ctx.maps.delete_custom_map(map_id):
+            raise HTTPException(status_code=404, detail=f"未找到自定义地图: {map_id}")
+        ctx.esdf_cache.clear()
+        return {"ok": True, "deleted": True, "map_id": map_id}
+
+    @app.get("/api/navigation/maps/{map_id}/export-bundle")
+    def export_navigation_map_bundle(map_id: str, robot_id: str | None = None) -> Response:
+        """Download complete Nav2 + Robust-Nav `.zip` pack with baked virtual walls, road network & zones."""
+        edits = ctx.store.get_map_edits(map_id)
+        rn = ctx.store.get_road_network(map_id)
+        zones = ctx.store.get_zones(map_id)
+        wps = [w.model_dump() for w in ctx.store.list_waypoints(robot_id=robot_id, map_id=map_id)]
+        zip_bytes = ctx.maps.export_map_bundle_zip(map_id, edits, rn, zones, wps)
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", map_id)
+        return Response(
+            content=zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{safe_id}_nav2_bundle.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.put("/api/robots/{robot_id}/navigation/active-map")
+    def set_robot_active_map(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Persist per-robot active map scene binding (zero Lease, workspace preference)."""
+        conn, _ = ctx.get_robot(robot_id)
+        if not conn.descriptor.capabilities.navigation:
+            raise HTTPException(status_code=400, detail=f"{conn.descriptor.name} 无移动底盘导航能力")
+        map_id = str(body.get("map_id") or "").strip()
+        if not map_id:
+            raise HTTPException(status_code=400, detail="缺少 map_id")
+        binding = ctx.maps.set_robot_active_map(robot_id, map_id)
+        return {"ok": True, "binding": binding}
+
+    @app.post("/api/robots/{robot_id}/navigation/save-live-map")
+    def save_live_nav_map(robot_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persist the latest live ROS 2 /map pulled from this robot permanently into MapRegistry."""
+        conn, _ = ctx.get_robot(robot_id)
+        png = conn.get_live_navigation_map_png()
+        meta = conn.get_live_navigation_map_meta()
+        if not png:
+            fetched = conn.fetch_live_navigation_map()
+            png = conn.get_live_navigation_map_png()
+            meta = conn.get_live_navigation_map_meta() or (fetched.get("map", {}).get("yaml") or {})
+        if not png:
+            raise HTTPException(status_code=404, detail="尚未获取到实时 /map 图像，请先点击「拉取实机 /map」。")
+        payload = body or {}
+        tags = payload.get("robot_tags") if isinstance(payload.get("robot_tags"), list) else []
+        res = ctx.maps.save_live_map_snapshot(
+            png_bytes=png,
+            yaml_meta=meta,
+            name=str(payload.get("name") or ""),
+            map_id=str(payload.get("map_id") or ""),
+            robot_tags=tags,
+        )
+        ctx.maps.set_robot_active_map(robot_id, res["map"]["id"])
+        ctx.esdf_cache.clear()
+        return {**res, "bound_robot_id": robot_id}
+
+    @app.post("/api/robots/{robot_id}/navigation/deploy-map")
+    def deploy_nav_map_to_robot(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Step 2: Lease-gated & stationary-verified hot-swap of baked 2D map + road network/zones to live Nav2 / Robust-Nav."""
+        conn, gate = ctx.get_robot(robot_id)
+        obs = conn.get_observation()
+        gate.require_control_authority(obs)
+        if not conn.descriptor.capabilities.navigation:
+            raise SafetyError(400, "navigation_unsupported", f"{conn.descriptor.name} 无移动底盘导航能力。")
+        if not bool(body.get("confirm_stationary", False)):
+            raise SafetyError(
+                409,
+                "confirm_stationary_required",
+                "下发并热切导航地图前，必须显式确认机器人处于静止安全状态 (confirm_stationary=true)。",
+            )
+        vel = obs.navigation.chassis_vel or {}
+        speed_lin = math.hypot(float(vel.get("vx", 0.0) or 0.0), float(vel.get("vy", 0.0) or 0.0))
+        speed_ang = abs(float(vel.get("omega", 0.0) or 0.0))
+        if speed_lin > 0.05 or speed_ang > 0.08:
+            raise SafetyError(
+                409,
+                "robot_in_motion",
+                f"检测到机器人仍在移动 (v={speed_lin:.2f}m/s, ω={speed_ang:.2f}rad/s)，请先停车后再切换地图。",
+            )
+
+        map_id = str(body.get("map_id") or ctx.maps.get_robot_binding(robot_id).get("active_map_id") or "fast_slam_20260914").strip()
+        edits = ctx.store.get_map_edits(map_id)
+        rn = ctx.store.get_road_network(map_id)
+        zones = ctx.store.get_zones(map_id)
+        mat = ctx.maps.materialize_deploy_files(map_id, edits, rn, zones)
+        res = conn.deploy_navigation_map(
+            map_id=map_id,
+            map_yaml_path=mat["map_yaml_path"],
+            remote_map_yaml_path=str(body.get("remote_map_yaml_path") or "").strip(),
+            road_network_yaml=mat["road_network_yaml"],
+            zones_yaml=mat["zones_yaml"],
+            sync_road_network=bool(body.get("sync_road_network", True)),
+            trigger_relocalize_spin=bool(body.get("trigger_relocalize_spin", False)),
+        )
+        ctx.maps.set_robot_active_map(robot_id, map_id)
+        return {
+            **res,
+            "deploy_dir": mat["deploy_dir"],
+            "map_yaml_path": mat["map_yaml_path"],
+            "has_pcd": bool(mat["pcd_path"]),
+            "export_bundle_url": f"/api/navigation/maps/{map_id}/export-bundle?robot_id={robot_id}",
+        }
 
     # ---- Robust-Nav P0+P1 Road Network, Zones, ESDF Audit, Corridor Auto-Center & Sim Preview ----
     @app.get("/api/navigation/road-network")

@@ -783,6 +783,65 @@ class Ros2BridgeConnector(RobotConnector):
         )
         return {"ok": True, "service": "/robust_nav/control"}
 
+    def deploy_navigation_map(
+        self,
+        map_id: str,
+        map_yaml_path: str,
+        remote_map_yaml_path: str = "",
+        road_network_yaml: str = "",
+        zones_yaml: str = "",
+        sync_road_network: bool = True,
+        trigger_relocalize_spin: bool = False,
+    ) -> dict[str, Any]:
+        """Hot-swap Nav2 map via `/map_server/load_map` and sync Robust-Nav road network/zones over rosbridge."""
+        self._require_writable("deploy_navigation_map")
+        target_yaml = str(remote_map_yaml_path or map_yaml_path).strip()
+        steps: list[dict[str, Any]] = []
+
+        self._enqueue_service_call(
+            "/map_server/load_map",
+            "nav2_msgs/srv/LoadMap",
+            {"map_url": target_yaml},
+        )
+        steps.append(
+            {
+                "step": "nav2_load_map",
+                "ok": True,
+                "detail": f"已通过 rosbridge 调用 /map_server/load_map (map_url={target_yaml})",
+            }
+        )
+
+        if sync_road_network and (road_network_yaml or zones_yaml):
+            self.push_robust_nav_assets(
+                road_network_yaml=road_network_yaml or None,
+                zones_yaml=zones_yaml or None,
+            )
+            steps.append(
+                {
+                    "step": "sync_robust_assets",
+                    "ok": True,
+                    "detail": "已通过 /robust_nav/control 热下发最新贝塞尔路网与电子围栏 YAML",
+                }
+            )
+
+        self.clear_global_costmap()
+        steps.append({"step": "clear_costmap", "ok": True, "detail": "已通过 /robust_nav/control 清空代价地图"})
+
+        if trigger_relocalize_spin:
+            self.start_localization_spin(True)
+            steps.append({"step": "localization_spin", "ok": True, "detail": "已触发原地旋转自定位 (Spin)"})
+
+        return {
+            "ok": True,
+            "supported": True,
+            "transport": "ros2_bridge",
+            "ros_connected": self._connected,
+            "map_id": map_id,
+            "map_url": target_yaml,
+            "steps": steps,
+            "message": f"已向 ROS 2 Nav2 / Robust-Nav 下发地图 '{map_id}' 切换指令",
+        }
+
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         self._require_writable("start_localization_spin")
         self._nav.localization_spin_active = active

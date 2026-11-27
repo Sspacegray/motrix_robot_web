@@ -25,7 +25,7 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
-import { notify } from "../notify.js";
+import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
   let mapImage = null;
@@ -82,6 +82,9 @@ export function initNavigationTab(container) {
                   <option value="r1pro_20260918">R1 Pro Robust-SLAM 压缩对照图 (r1pro_20260918 · 0.15m/pix)</option>
                 </select>
                 <button type="button" class="btn btn-sm" id="navFetchLiveMapBtn" title="免 Lease 只读从 pc10 拉取当前正在运行的 ROS 2 /map 动态栅格并切换显示">拉取实机 /map</button>
+                <button type="button" class="btn btn-sm" id="navSaveLiveMapBtn" hidden title="将刚拉取的实机 /map 永久固化保存到 Web 地图库并绑定当前机器人">固化实机 /map</button>
+                <button type="button" class="btn btn-sm btn-primary" id="navOpenMapManagerBtn" title="导入 .pcd 点云（自动切 2D 栅格）或 .png/.pgm/.zip 地图，管理多机场景绑定与实机下发">管理 / 导入地图</button>
+                <button type="button" class="btn btn-sm" id="navDeployMapBtn" title="将当前地图（含虚拟墙/擦除与路网）安全热切下发至实机 Nav2 / Robust-Nav（需 Lease 且静止确认）">下发到实机</button>
                 <span class="badge badge-info" id="navResolutionBadge">分辨率: 0.05m/pix</span>
               </div>
               <div class="map-view-tabs" role="tablist" aria-label="地图视图">
@@ -383,6 +386,112 @@ export function initNavigationTab(container) {
         </div>
       </div>
     </div>
+
+    <!-- Native Dialog: Unified Map Asset Library, PCD/Grid Importer & Real-Robot Hot-Swap Deploy -->
+    <dialog id="navMapManagerDialog" closedby="any" aria-labelledby="mapMgrDialogTitle" style="max-width:760px; width:92vw;">
+      <div class="dialog-content" style="max-height:85vh; overflow-y:auto;">
+        <div class="dialog-header">
+          <h1 class="dialog-title" id="mapMgrDialogTitle">地图资产库、多机场景切换与实机热切部署</h1>
+          <button type="button" class="drawer-close-btn" id="closeMapMgrDialogBtn" aria-label="关闭地图管理对话框">✕</button>
+        </div>
+
+        <!-- Section 1: Zero-code Map Importer -->
+        <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-md); padding:12px; margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+            <strong style="font-size:13px;">① 导入新地图（支持 .pcd 自动切片 2D 栅格 / .zip 完整包 / .png / .pgm）</strong>
+            <span class="badge badge-info">持久化至 data/maps/</span>
+          </div>
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:8px;">
+            <div>
+              <label class="form-label" for="mapImportFileInput" style="font-size:11px;">选择地图文件 (.pcd / .zip / .png / .pgm)</label>
+              <input type="file" id="mapImportFileInput" class="form-input" accept=".pcd,.zip,.png,.pgm" style="padding:4px 6px; font-size:11px;">
+            </div>
+            <div>
+              <label class="form-label" for="mapImportName" style="font-size:11px;">场景名称（可选，默认取文件名）</label>
+              <input type="text" id="mapImportName" class="form-input" placeholder="例如：3号仓库 2F 走廊高精图" style="padding:5px 8px; font-size:12px;">
+            </div>
+          </div>
+          <div style="display:grid; grid-template-columns: 1fr 84px 84px 84px 84px 84px; gap:6px; align-items:end; margin-bottom:8px;">
+            <div>
+              <label class="form-label" for="mapImportRobotScope" style="font-size:10px;">适用机器人范围</label>
+              <select id="mapImportRobotScope" class="form-select" style="padding:4px 6px; font-size:11px;">
+                <option value="all">全部移动底盘机型通用</option>
+                <option value="current">仅绑定当前选中机型</option>
+              </select>
+            </div>
+            <div>
+              <label class="form-label" for="mapImportRes" style="font-size:10px;">分辨率(m)</label>
+              <input type="number" id="mapImportRes" class="form-input" value="0.05" min="0.02" max="0.5" step="0.01" style="padding:4px 6px; font-size:11px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="mapImportZMin" style="font-size:10px;">切片 Z下(m)</label>
+              <input type="number" id="mapImportZMin" class="form-input" value="0.18" min="-0.5" max="1.5" step="0.05" title="相对自动检测地面的障碍切片下界" style="padding:4px 6px; font-size:11px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="mapImportZMax" style="font-size:10px;">切片 Z上(m)</label>
+              <input type="number" id="mapImportZMax" class="form-input" value="1.90" min="0.4" max="5.0" step="0.1" title="相对自动检测地面的顶棚裁切上界" style="padding:4px 6px; font-size:11px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="mapImportOriginX" style="font-size:10px;">原点 X(m)</label>
+              <input type="number" id="mapImportOriginX" class="form-input" value="0" step="0.5" title="仅纯 .png/.pgm 无 .yaml 时使用" style="padding:4px 6px; font-size:11px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="mapImportOriginY" style="font-size:10px;">原点 Y(m)</label>
+              <input type="number" id="mapImportOriginY" class="form-input" value="0" step="0.5" title="仅纯 .png/.pgm 无 .yaml 时使用" style="padding:4px 6px; font-size:11px; font-family:var(--font-mono);">
+            </div>
+          </div>
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span id="mapImportStatusNote" style="font-size:11px; color:var(--text-muted);">上传 .pcd 时自动去地面并切片生成配套 2D 栅格 + ESDF 避障场；切换机器人自动记忆各自默认地图。</span>
+            <button type="button" class="btn btn-sm btn-primary" id="btnImportMapSubmit">导入并绑定当前机器人</button>
+          </div>
+        </div>
+
+        <!-- Section 2: Map Asset Registry List -->
+        <div style="margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <strong style="font-size:13px;">② 地图资产库与场景切换（航点 / 虚拟墙 / 路网 / 电子围栏按地图自动隔离）</strong>
+            <span id="mapRegistryCountHint" style="font-size:11px; color:var(--text-muted);">0 张地图</span>
+          </div>
+          <div id="mapRegistryList" style="display:flex; flex-direction:column; gap:6px; max-height:220px; overflow-y:auto;">
+            <div style="font-size:12px; color:#94a3b8;">加载中...</div>
+          </div>
+        </div>
+
+        <!-- Section 3: Step 2 Real-Robot Hot-Swap Deployment -->
+        <div style="background:var(--bg-subtle); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:var(--radius-md); padding:12px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+            <strong style="font-size:13px;">③ 一键下发当前地图与路网至实机 (Nav2 /map_server/load_map + Robust-Nav)</strong>
+            <span class="badge badge-pending" id="deployMapTargetSummary">待选择</span>
+          </div>
+          <div style="font-size:11px; color:var(--text-muted); margin-bottom:8px;">
+            自动将当前地图的虚拟墙与擦除修补烘焙成干净 Nav2 栅格，并校验机器人静止 + Lease 授权后下发；同时支持一键下载完整离线部署 .zip 包。
+          </div>
+          <div style="margin-bottom:8px;">
+            <label class="form-label" for="deployRemoteYamlPath" style="font-size:11px;">可选：实机端 map.yaml 绝对路径（ROS 2 /map_server/load_map 远程热切时填写，留空则使用本机烘焙路径）</label>
+            <input type="text" id="deployRemoteYamlPath" class="form-input" placeholder="/home/nvidia/maps/warehouse_2f/map.yaml（留空默认本机路径）" style="padding:4px 8px; font-size:11px; font-family:var(--font-mono);">
+          </div>
+          <div style="display:flex; gap:12px; flex-wrap:wrap; font-size:11px; margin-bottom:10px;">
+            <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer; color:#b45309; font-weight:600;">
+              <input type="checkbox" id="deployConfirmStationaryChk" style="accent-color:var(--danger);">
+              <span>确认机器人当前静止且现场安全 (confirm_stationary)</span>
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+              <input type="checkbox" id="deploySyncRoadNetChk" checked style="accent-color:var(--accent);">
+              <span>同步热下发贝塞尔路网与电子围栏</span>
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+              <input type="checkbox" id="deployTriggerSpinChk" style="accent-color:var(--accent);">
+              <span>换图后自动启动原地旋转自定位 (Spin)</span>
+            </label>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnExecuteDeployMap">确认下发地图到当前机器人</button>
+            <button type="button" class="btn btn-sm" id="btnDownloadActiveMapBundle">导出当前地图完整 Nav2 包 (.zip)</button>
+          </div>
+          <pre id="deployMapResultPre" class="terminal-logs" style="height:88px; font-size:11px;">选择地图并勾选静止确认后，点击上方按钮执行热切下发或导出完整部署包...</pre>
+        </div>
+      </div>
+    </dialog>
   `;
 
   const stageEl = container.querySelector("#navMapStage");
@@ -1241,14 +1350,21 @@ export function initNavigationTab(container) {
   }
   container.querySelectorAll("[data-map-view]").forEach(btn => btn.addEventListener("click", () => setMapView(btn.dataset.mapView)));
 
-  // Map dataset switcher
+  // Map dataset switcher (persists per-robot scene binding automatically)
   const mapSelect = container.querySelector("#navMapSelect");
+  const saveLiveMapBtn = container.querySelector("#navSaveLiveMapBtn");
   mapSelect.addEventListener("change", () => {
     const found = mapCatalog.find(m => m.id === mapSelect.value);
-    if (found) applySelectedMap(found);
+    if (found) {
+      applySelectedMap(found);
+      if (saveLiveMapBtn) saveLiveMapBtn.hidden = found.id !== "pc10_live_map";
+      if (found.id !== "pc10_live_map") {
+        api.setRobotActiveMap(found.id).catch(() => {});
+      }
+    }
   });
 
-  // Live ROS 2 /map dynamic grid pull from pc10 (`GET /api/navigation/map`)
+  // Live ROS 2 /map dynamic grid pull from pc10 (GET /api/navigation/map)
   container.querySelector("#navFetchLiveMapBtn")?.addEventListener("click", async () => {
     const btn = container.querySelector("#navFetchLiveMapBtn");
     try {
@@ -1266,11 +1382,220 @@ export function initNavigationTab(container) {
         .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
         .join("");
       mapSelect.value = liveMap.id;
+      if (saveLiveMapBtn) saveLiveMapBtn.hidden = false;
       setMapView("occupancy2d");
       applySelectedMap(liveMap);
-      notify(`已拉取实时 /map 栅格 (${liveMap.yaml?.width || "--"}×${liveMap.yaml?.height || "--"} · ${liveMap.yaml?.resolution || 0.05}m/pix)`, "success");
+      notify(`已拉取实时 /map 栅格 (${liveMap.yaml?.width || "--"}×${liveMap.yaml?.height || "--"} · ${liveMap.yaml?.resolution || 0.05}m/pix)；可点击「固化实机 /map」永久保存到地图库`, "success");
     } catch (err) {
       notify(`拉取实机 /map 失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  // Persist pulled live /map permanently into MapRegistry & bind to current robot
+  saveLiveMapBtn?.addEventListener("click", async () => {
+    const customName = prompt("为固化保存的实机地图命名（留空使用时间戳默认名）：", "");
+    if (customName === null) return;
+    try {
+      saveLiveMapBtn.disabled = true;
+      const res = await api.saveLiveNavMap({ name: customName.trim() });
+      if (!res?.ok || !res?.map) throw new Error(res?.message || "固化失败");
+      saveLiveMapBtn.hidden = true;
+      await refreshMapCatalog(api.currentRobotId, res.map.id);
+      notify(`已将实机 /map 永久固化保存为「${res.map.name}」并绑定至当前机器人`, "success");
+    } catch (err) {
+      notify(`固化实机 /map 失败: ${err.message}`, "error");
+    } finally {
+      saveLiveMapBtn.disabled = false;
+    }
+  });
+
+  // ---- Unified Map Manager Dialog (Import .pcd/.png/.pgm/.zip, Per-Robot Binding, Step 2 Deploy) ----
+  const mapMgrDialog = container.querySelector("#navMapManagerDialog");
+  if (mapMgrDialog) enableDialogLightDismiss(mapMgrDialog);
+  container.querySelector("#closeMapMgrDialogBtn")?.addEventListener("click", () => mapMgrDialog?.close("cancel"));
+
+  function renderMapManagerList() {
+    const listEl = container.querySelector("#mapRegistryList");
+    const countEl = container.querySelector("#mapRegistryCountHint");
+    const targetBadge = container.querySelector("#deployMapTargetSummary");
+    if (targetBadge) {
+      targetBadge.textContent = `${api.currentRobotId} · ${activeMap?.id || "--"}`;
+      targetBadge.className = "badge badge-info";
+    }
+    if (countEl) countEl.textContent = `${mapCatalog.length} 张地图`;
+    if (!listEl) return;
+    if (!mapCatalog.length) {
+      listEl.innerHTML = `<div style="font-size:12px; color:#94a3b8;">暂无可用地图，请在上方导入 .pcd 或 .png/.pgm/.zip 文件。</div>`;
+      return;
+    }
+    listEl.innerHTML = mapCatalog.map((m) => {
+      const isCur = m.id === activeMap?.id;
+      const hasPcd = m.pointcloud?.source === "recorded_lidar_pcd";
+      const ym = m.yaml || {};
+      const dims = ym.width && ym.height ? `${ym.width}×${ym.height}` : "--";
+      const tagsTxt = Array.isArray(m.robot_tags) && m.robot_tags.length ? ` · 限定:${m.robot_tags.join(",")}` : "";
+      return `
+        <div style="background:var(--bg-surface); border:1px solid ${isCur ? "var(--accent)" : "var(--border)"}; border-radius:var(--radius-sm); padding:8px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div style="min-width:0; flex:1;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <strong style="font-size:12px;">${escapeHtml(m.name || m.id)}</strong>
+              ${isCur ? `<span class="badge badge-passed" style="font-size:10px;">当前使用</span>` : ""}
+              <span class="badge ${m.is_custom ? "badge-info" : "badge-no_result"}" style="font-size:10px;">${m.is_custom ? "自定义" : "内置"}</span>
+              <span class="badge badge-no_result" style="font-size:10px;">${hasPcd ? "2D + 3D 点云" : "2D 栅格"}</span>
+            </div>
+            <div style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono); margin-top:2px;">
+              id=${escapeHtml(m.id)} · ${dims} · ${ym.resolution || 0.05}m/pix${escapeHtml(tagsTxt)}
+            </div>
+          </div>
+          <div style="display:flex; gap:4px; flex-shrink:0;">
+            <button type="button" class="btn btn-sm btn-primary map-mgr-use" data-mid="${escapeHtml(m.id)}" ${isCur ? "disabled" : ""} style="font-size:10px; padding:2px 7px;">切换并绑定</button>
+            <a class="btn btn-sm" href="${escapeHtml(api.exportNavMapBundleUrl(m.id))}" download style="font-size:10px; padding:2px 7px; text-decoration:none;">导出包</a>
+            ${m.is_custom ? `
+              <button type="button" class="btn btn-sm map-mgr-rename" data-mid="${escapeHtml(m.id)}" style="font-size:10px; padding:2px 6px;">改名</button>
+              <button type="button" class="btn btn-sm map-mgr-del" data-mid="${escapeHtml(m.id)}" style="font-size:10px; padding:2px 6px; color:var(--danger);">删</button>
+            ` : ""}
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    listEl.querySelectorAll(".map-mgr-use").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const mid = btn.dataset.mid;
+        const found = mapCatalog.find((x) => x.id === mid);
+        if (!found) return;
+        mapSelect.value = found.id;
+        applySelectedMap(found);
+        if (found.id !== "pc10_live_map") {
+          await api.setRobotActiveMap(found.id).catch(() => {});
+        }
+        renderMapManagerList();
+        notify(`已切换并绑定「${found.name}」至 ${api.currentRobotId}（航点/虚拟墙/路网/围栏已自动联动）`, "success");
+      })
+    );
+
+    listEl.querySelectorAll(".map-mgr-rename").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const mid = btn.dataset.mid;
+        const cur = mapCatalog.find((x) => x.id === mid);
+        const next = prompt(`重命名自定义地图 '${mid}'：`, cur?.name || mid);
+        if (!next || !next.trim()) return;
+        try {
+          await api.updateNavMap(mid, { name: next.trim() });
+          await refreshMapCatalog(api.currentRobotId, activeMap?.id);
+          renderMapManagerList();
+          notify(`已更新地图名称为「${next.trim()}」`, "success");
+        } catch (err) {
+          notify(`改名失败: ${err.message}`, "error");
+        }
+      })
+    );
+
+    listEl.querySelectorAll(".map-mgr-del").forEach((btn) =>
+      btn.addEventListener("click", async () => {
+        const mid = btn.dataset.mid;
+        if (!confirm(`确认永久删除自定义地图 '${mid}'？`)) return;
+        try {
+          await api.deleteNavMap(mid);
+          await refreshMapCatalog(api.currentRobotId);
+          renderMapManagerList();
+          notify(`已删除自定义地图 '${mid}'`, "info");
+        } catch (err) {
+          notify(`删除地图失败: ${err.message}`, "error");
+        }
+      })
+    );
+  }
+
+  function openMapManager(focusDeploy = false) {
+    if (!mapMgrDialog) return;
+    renderMapManagerList();
+    mapMgrDialog.showModal();
+    if (focusDeploy) {
+      container.querySelector("#deployConfirmStationaryChk")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  container.querySelector("#navOpenMapManagerBtn")?.addEventListener("click", () => openMapManager(false));
+  container.querySelector("#navDeployMapBtn")?.addEventListener("click", () => openMapManager(true));
+
+  container.querySelector("#btnImportMapSubmit")?.addEventListener("click", async () => {
+    const fileInput = container.querySelector("#mapImportFileInput");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      notify("请先选择一个 .pcd、.zip、.png 或 .pgm 地图文件", "info");
+      return;
+    }
+    const btn = container.querySelector("#btnImportMapSubmit");
+    const noteEl = container.querySelector("#mapImportStatusNote");
+    const scope = container.querySelector("#mapImportRobotScope")?.value || "all";
+    try {
+      if (btn) btn.disabled = true;
+      if (noteEl) noteEl.textContent = `正在上传并解析 ${file.name}（若为大体积 3D .pcd 将自动去地面切片生成 2D 栅格）...`;
+      const res = await api.importNavMap(file, {
+        filename: file.name,
+        name: container.querySelector("#mapImportName")?.value.trim() || "",
+        resolution: parseFloat(container.querySelector("#mapImportRes")?.value || "0.05") || 0.05,
+        z_min: parseFloat(container.querySelector("#mapImportZMin")?.value || "0.18") || 0.18,
+        z_max: parseFloat(container.querySelector("#mapImportZMax")?.value || "1.90") || 1.90,
+        origin_x: parseFloat(container.querySelector("#mapImportOriginX")?.value || "0") || 0,
+        origin_y: parseFloat(container.querySelector("#mapImportOriginY")?.value || "0") || 0,
+        robot_id: api.currentRobotId,
+        robot_tags: scope === "current" ? api.currentRobotId : "",
+      });
+      const newMap = res.map;
+      if (fileInput) fileInput.value = "";
+      const nameInput = container.querySelector("#mapImportName");
+      if (nameInput) nameInput.value = "";
+      await refreshMapCatalog(api.currentRobotId, newMap.id);
+      renderMapManagerList();
+      const sliceMsg = res.slice_info?.z_ground_m != null
+        ? `（已自动识别地面 Z=${res.slice_info.z_ground_m}m 并切片生成 ${newMap.yaml?.width}×${newMap.yaml?.height} 栅格）`
+        : "";
+      if (noteEl) noteEl.textContent = `导入成功：${newMap.name}${sliceMsg}`;
+      notify(`已导入地图「${newMap.name}」并自动绑定切换${sliceMsg}`, "success");
+    } catch (err) {
+      if (noteEl) noteEl.textContent = `导入失败: ${err.message}`;
+      notify(`导入地图失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  container.querySelector("#btnDownloadActiveMapBundle")?.addEventListener("click", () => {
+    if (!activeMap?.id) return;
+    window.open(api.exportNavMapBundleUrl(activeMap.id), "_blank");
+  });
+
+  container.querySelector("#btnExecuteDeployMap")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    const confirmStationary = Boolean(container.querySelector("#deployConfirmStationaryChk")?.checked);
+    const syncRoadNet = Boolean(container.querySelector("#deploySyncRoadNetChk")?.checked);
+    const triggerSpin = Boolean(container.querySelector("#deployTriggerSpinChk")?.checked);
+    const remoteYaml = container.querySelector("#deployRemoteYamlPath")?.value.trim() || "";
+    const outPre = container.querySelector("#deployMapResultPre");
+    if (!confirmStationary) {
+      notify("热切导航地图前，请先勾选「确认机器人当前静止且现场安全」！", "error");
+      return;
+    }
+    const btn = container.querySelector("#btnExecuteDeployMap");
+    try {
+      if (btn) btn.disabled = true;
+      if (outPre) outPre.textContent = `正在烘焙 ${activeMap.id} 地图（融合虚拟墙与擦除）并下发至 ${api.currentRobotId}...`;
+      const res = await api.deployNavMapToRobot({
+        map_id: activeMap.id,
+        confirm_stationary: confirmStationary,
+        sync_road_network: syncRoadNet,
+        trigger_relocalize_spin: triggerSpin,
+        remote_map_yaml_path: remoteYaml,
+      });
+      if (outPre) outPre.textContent = JSON.stringify(res, null, 2);
+      notify(res?.message || `已下发地图 ${activeMap.id}`, res?.ok ? "success" : "info");
+    } catch (err) {
+      if (outPre) outPre.textContent = `下发被拒: ${err.message}`;
+      notify(`地图热切下发被拒: ${err.message}`, "error");
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -3702,15 +4027,19 @@ export function initNavigationTab(container) {
   };
   window.addEventListener("keydown", onKeyDown);
 
-  async function refreshMapCatalog(robotId) {
+  async function refreshMapCatalog(robotId, preferredMapId = null) {
     mapCatalogLoadedFor = robotId;
     try {
       const meta = await api.getNavMap();
       if (!meta.supported || !meta.maps?.length) return;
       mapCatalog = meta.maps;
       mapSelect.innerHTML = mapCatalog.map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join("");
-      const def = mapCatalog.find(m => m.id === meta.default_map_id) || mapCatalog[0];
+      const def =
+        (preferredMapId && mapCatalog.find(m => m.id === preferredMapId)) ||
+        mapCatalog.find(m => m.id === meta.default_map_id) ||
+        mapCatalog[0];
       mapSelect.value = def.id;
+      if (saveLiveMapBtn) saveLiveMapBtn.hidden = def.id !== "pc10_live_map";
       applySelectedMap(def);
     } catch (err) {
       console.warn("Load nav map metadata failed:", err);

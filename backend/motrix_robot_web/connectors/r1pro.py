@@ -1046,6 +1046,72 @@ class R1ProBridgeConnector(RobotConnector):
     def get_live_navigation_map_png(self) -> bytes | None:
         return self._live_map_png
 
+    def get_live_navigation_map_meta(self) -> dict[str, Any]:
+        return dict(self._live_map_meta)
+
+    def deploy_navigation_map(
+        self,
+        map_id: str,
+        map_yaml_path: str,
+        remote_map_yaml_path: str = "",
+        road_network_yaml: str = "",
+        zones_yaml: str = "",
+        sync_road_network: bool = True,
+        trigger_relocalize_spin: bool = False,
+    ) -> dict[str, Any]:
+        """Deploy map bundle & trigger costmap clear / optional pc10 map reload + relocalize spin."""
+        self._require_writable("deploy_navigation_map")
+        steps: list[dict[str, Any]] = []
+        target_yaml = str(remote_map_yaml_path or map_yaml_path).strip()
+
+        # 1. Attempt upstream /api/navigation/load_map if remote path given (honest fallback if webv2 lacks route)
+        if remote_map_yaml_path.strip():
+            try:
+                res = self._post("/api/navigation/load_map", {"map_url": target_yaml, "map_id": map_id}, timeout_s=10.0)
+                steps.append({"step": "pc10_load_map", "ok": True, "detail": str(res.get("message") or f"pc10 已热加载 {target_yaml}")})
+            except SafetyError as exc:
+                steps.append(
+                    {
+                        "step": "pc10_load_map",
+                        "ok": False,
+                        "detail": f"pc10 暂未开放 HTTP /api/navigation/load_map ({exc.message})；已生成融合虚拟墙的 Nav2 地图包于 {map_yaml_path}，可点「导出 Nav2 包」或通过 ROS 2 Bridge 热切。",
+                    }
+                )
+        else:
+            steps.append(
+                {
+                    "step": "bundle_materialized",
+                    "ok": True,
+                    "detail": f"已烘焙含虚拟墙/擦除修正与路网的 Nav2 部署包：{map_yaml_path}（若需经 Nav2 远程热切，请填写实机侧 YAML 路径或经 ROS 2 Bridge 下发）",
+                }
+            )
+
+        # 2. Clear global costmap on pc10
+        try:
+            self.clear_global_costmap()
+            steps.append({"step": "clear_costmap", "ok": True, "detail": "已清空 pc10 Nav2 全局代价地图"})
+        except SafetyError as exc:
+            steps.append({"step": "clear_costmap", "ok": False, "detail": exc.message})
+
+        # 3. Optional localization spin
+        if trigger_relocalize_spin:
+            try:
+                self.start_localization_spin(True)
+                steps.append({"step": "localization_spin", "ok": True, "detail": "已触发实机原地旋转自定位 (Spin)"})
+            except SafetyError as exc:
+                steps.append({"step": "localization_spin", "ok": False, "detail": exc.message})
+
+        any_ok = any(s.get("ok") for s in steps)
+        return {
+            "ok": any_ok,
+            "supported": True,
+            "transport": "r1pro_bridge",
+            "map_id": map_id,
+            "map_url": target_yaml,
+            "steps": steps,
+            "message": f"已完成 '{map_id}' 地图包烘焙与实机代价层刷新" if any_ok else "实机地图下发未能执行任何步骤",
+        }
+
     def list_recognition_assets(self) -> dict[str, Any]:
         """Fetch enabled FoundationPose 3D `.obj` assets from pc10 `GET /api/assets/list`."""
         ok, err = is_allowed_bridge_url(self.base_url)

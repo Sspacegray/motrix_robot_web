@@ -96,6 +96,28 @@ class RobotConnector(ABC):
         """Return latest cached PNG bytes of live upstream /map grid."""
         return None
 
+    def get_live_navigation_map_meta(self) -> dict[str, Any]:
+        """Return latest cached YAML metadata of live upstream /map grid."""
+        return {}
+
+    def deploy_navigation_map(
+        self,
+        map_id: str,
+        map_yaml_path: str,
+        remote_map_yaml_path: str = "",
+        road_network_yaml: str = "",
+        zones_yaml: str = "",
+        sync_road_network: bool = True,
+        trigger_relocalize_spin: bool = False,
+    ) -> dict[str, Any]:
+        """Hot-deploy a 2D/3D map + optional road network/zones to the robot's Nav2 / Robust-Nav stack."""
+        return {
+            "ok": False,
+            "supported": False,
+            "map_id": map_id,
+            "message": "当前连接器不支持在线热切导航地图（可点击「导出 Nav2 包」离线部署）。",
+        }
+
     def list_recognition_assets(self) -> dict[str, Any]:
         """Return available FoundationPose 3D mesh assets (`GET /api/assets/list`)."""
         return {"ok": True, "supported": False, "assets": []}
