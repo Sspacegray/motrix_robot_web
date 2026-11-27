@@ -273,8 +273,13 @@ export function initPerceptionTab(container) {
       const img = wrap.querySelector(".cam-slot-img");
       const natW = img && img.naturalWidth > 16 ? img.naturalWidth : 480;
       const natH = img && img.naturalHeight > 16 ? img.naturalHeight : 270;
-      const uNorm = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const vNorm = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const scale = Math.min(rect.width / natW, rect.height / natH);
+      const renderedW = natW * scale;
+      const renderedH = natH * scale;
+      const offsetX = (rect.width - renderedW) * 0.5;
+      const offsetY = (rect.height - renderedH) * 0.5;
+      const uNorm = Math.max(0, Math.min(1, (e.clientX - rect.left - offsetX) / Math.max(1, renderedW)));
+      const vNorm = Math.max(0, Math.min(1, (e.clientY - rect.top - offsetY) / Math.max(1, renderedH)));
       const u = Math.max(0, Math.min(natW, Math.round(uNorm * natW)));
       const v = Math.max(0, Math.min(natH, Math.round(vNorm * natH)));
 
@@ -289,6 +294,8 @@ export function initPerceptionTab(container) {
         const res = await api.controlPerception("pick_3d", {
           u,
           v,
+          image_width: natW,
+          image_height: natH,
           u_norm: Number(uNorm.toFixed(4)),
           v_norm: Number(vNorm.toFixed(4)),
           stream_key: streamKey,
@@ -299,6 +306,8 @@ export function initPerceptionTab(container) {
           clicked3DPoint = { x, y, z, stream_key: streamKey, depth_m: pick.depth_m };
           pointText.innerHTML = `${escapeHtml(streamKey)} (u=${u}, v=${v}, depth=${Number(pick.depth_m || 0).toFixed(3)}m) &rarr; <span style="color:#0f172a; font-weight:700;">[X: ${x.toFixed(3)}m, Y: ${y.toFixed(3)}m, Z: ${z.toFixed(3)}m]</span>`;
           refreshVisibleFrames();
+        } else {
+          pointText.textContent = `已向 pc10 发送 3D 取点请求 (${streamKey}, u=${u}, v=${v})，等待视觉工作进程回传坐标...`;
         }
       } catch (err) {
         notify(`3D 拾取被门禁拦截: ${err.message}`, "error");

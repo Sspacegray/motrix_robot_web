@@ -24,8 +24,11 @@ import httpx
 from ..safety import SafetyError, utc_iso
 from ..schemas import (
     BatteryState,
+    CameraSpec,
+    CheckpointInfo,
     EEPose,
     InterlockItem,
+    MotorDiag,
     NavigationState,
     ObservationSnapshot,
     PerceptionState,
@@ -43,6 +46,17 @@ _CANONICAL_TO_R1_TARGET: dict[str, tuple[str, int, str]] = {
     "left_gripper": ("left_gripper", 0, "left_gripper[1]"),
     "right_gripper": ("right_gripper", 0, "right_gripper[1]"),
 }
+
+
+def _to_r1_camera_key(stream_or_camera_key: str) -> str:
+    """Convert stream key (`head_left_rgb`, `wrist_right_rgb`, `head_depth`) to pc10 vision `camera_key` (`head_left`, `wrist_right`)."""
+    k = str(stream_or_camera_key or "head_left").strip()
+    if k in ("head_depth", "head_left_raw_rgb", "head_left_rgb", "head_left"):
+        return "head_left"
+    for suffix in ("_raw_rgb", "_rgb", "_depth"):
+        if k.endswith(suffix):
+            return k[: -len(suffix)]
+    return k or "head_left"
 
 
 def is_allowed_bridge_url(url: str) -> tuple[bool, str]:
@@ -139,12 +153,21 @@ class R1ProBridgeConnector(RobotConnector):
         self.poll_hz = max(0.5, min(20.0, float(poll_hz)))
         url_ok, url_err = is_allowed_bridge_url(self.base_url)
         effective_readonly = bool(descriptor.readonly_only) or not url_ok
+        cam_list = list(descriptor.cameras)
+        cam_keys = {c.key for c in cam_list}
+        for extra_cam in (
+            CameraSpec(key="head_depth", label="Head Left Depth (pc10)", resolution="640x480", has_depth=True, fps_target=15.0),
+            CameraSpec(key="aruco", label="ArUco Annotated (pc10)", resolution="640x480", has_depth=False, fps_target=15.0),
+        ):
+            if extra_cam.key not in cam_keys:
+                cam_list.append(extra_cam)
         self.descriptor = descriptor.model_copy(
             update={
                 "connector_type": "r1pro",
                 "endpoint": self.base_url,
                 "integration_status": "live",
                 "readonly_only": effective_readonly,
+                "cameras": cam_list,
             }
         )
 
@@ -317,88 +340,240 @@ class R1ProBridgeConnector(RobotConnector):
                 source="r1pro_hdas_bms",
             )
 
-        # 4. Navigation
+        # 4. Navigation (real pc10 `navigation_state_snapshot()` uses ui_state, pose.{x_m,y_m,yaw_deg}, last_goal, localization_spin.active)
         nav = data.get("navigation") or {}
         if isinstance(nav, dict):
-            mode = str(nav.get("mode") or nav.get("control_mode") or "MANUAL").upper()
+            mode = str(nav.get("ui_state") or nav.get("mode") or nav.get("control_mode") or "MANUAL").upper()
             if mode not in ("MANUAL", "SWITCHING", "NAVIGATION", "FAULT"):
                 mode = "MANUAL"
-            pose = nav.get("pose_map") or nav.get("robot_pose") or self._nav.pose_map
+            pose = nav.get("pose") or nav.get("pose_map") or nav.get("robot_pose")
             if isinstance(pose, dict):
-                pose_map = {
-                    "x": round(_finite(pose.get("x", 0.0)), 4),
-                    "y": round(_finite(pose.get("y", 0.0)), 4),
-                    "yaw": round(_finite(pose.get("yaw", 0.0)), 4),
-                }
+                px = _finite(pose.get("x_m", pose.get("x", self._nav.pose_map.get("x", 0.0))))
+                py = _finite(pose.get("y_m", pose.get("y", self._nav.pose_map.get("y", 0.0))))
+                if "yaw_deg" in pose and pose.get("yaw_deg") is not None:
+                    pyaw = math.radians(_finite(pose.get("yaw_deg", 0.0)))
+                else:
+                    pyaw = _finite(pose.get("yaw", self._nav.pose_map.get("yaw", 0.0)))
+                pose_map = {"x": round(px, 4), "y": round(py, 4), "yaw": round(pyaw, 4)}
             else:
                 pose_map = self._nav.pose_map
+            raw_goal = nav.get("last_goal") or nav.get("goal_map")
+            goal_map: dict[str, float] | None = None
+            if isinstance(raw_goal, dict) and (raw_goal.get("x_m") is not None or raw_goal.get("x") is not None):
+                gx = _finite(raw_goal.get("x_m", raw_goal.get("x", 0.0)))
+                gy = _finite(raw_goal.get("y_m", raw_goal.get("y", 0.0)))
+                gyaw = (
+                    math.radians(_finite(raw_goal.get("yaw_deg", 0.0)))
+                    if raw_goal.get("yaw_deg") is not None
+                    else _finite(raw_goal.get("yaw", 0.0))
+                )
+                if nav.get("active_goal", True):
+                    goal_map = {"x": round(gx, 4), "y": round(gy, 4), "yaw": round(gyaw, 4)}
             cvel = nav.get("chassis_vel") or nav.get("velocity") or {}
             chassis_vel = {
                 "vx": round(_finite(cvel.get("vx", 0.0)), 3) if isinstance(cvel, dict) else 0.0,
                 "vy": round(_finite(cvel.get("vy", 0.0)), 3) if isinstance(cvel, dict) else 0.0,
                 "omega": round(_finite(cvel.get("omega", 0.0)), 3) if isinstance(cvel, dict) else 0.0,
             }
+            spin_obj = nav.get("localization_spin") if isinstance(nav.get("localization_spin"), dict) else {}
+            spin_active = bool(spin_obj.get("active", nav.get("localization_spin_active", False)))
+            gplan = nav.get("global_plan") if isinstance(nav.get("global_plan"), dict) else {}
+            raw_pts = gplan.get("points") or nav.get("path_points") or []
+            path_points: list[list[float]] = []
+            if isinstance(raw_pts, list):
+                for pt in raw_pts[:256]:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        path_points.append([round(_finite(pt[0]), 3), round(_finite(pt[1]), 3)])
+                    elif isinstance(pt, dict) and (pt.get("x") is not None or pt.get("x_m") is not None):
+                        path_points.append([round(_finite(pt.get("x_m", pt.get("x", 0.0))), 3), round(_finite(pt.get("y_m", pt.get("y", 0.0))), 3)])
             self._nav = self._nav.model_copy(
                 update={
                     "mode": mode,
-                    "navigation_ready": bool(nav.get("ready", nav.get("navigation_ready", True))),
+                    "navigation_ready": bool(nav.get("navigation_ready", nav.get("ready", True))),
                     "pose_map": pose_map,
-                    "goal_map": nav.get("goal_map") if isinstance(nav.get("goal_map"), dict) else None,
+                    "goal_map": goal_map,
                     "chassis_vel": chassis_vel,
-                    "localization_spin_active": bool(nav.get("localization_spin_active", False)),
+                    "path_points": path_points,
+                    "path_source": "pc10_nav2" if path_points else "",
+                    "localization_spin_active": spin_active,
                 }
             )
 
-        # 5. Perception (Head Depth, YOLO, Latched Mask, FoundationPose, ArUco)
+        # 5. Perception (real pc10: vision_worker.running, vision.config, foundation.object_pose, aruco.box_pose_running/pose)
         vis = data.get("vision") or {}
+        vis_cfg = vis.get("config") if isinstance(vis.get("config"), dict) else {}
+        vis_worker = data.get("vision_worker") if isinstance(data.get("vision_worker"), dict) else {}
         hd = data.get("head_depth") or {}
         fp = data.get("foundation") or {}
         rec = data.get("recognition_workflow") or {}
         aruco = data.get("aruco") or {}
         latched = data.get("latched_yolo")
-        fp_phase = str(rec.get("phase") or fp.get("phase") or ("tracking" if fp.get("running") else "idle")).lower()
+
+        fp_phase_raw = str(rec.get("phase") or fp.get("mode") or fp.get("phase") or ("tracking" if fp.get("running") else "idle")).lower()
+        phase_alias = {
+            "starting_yolo": "waiting",
+            "waiting_yolo": "waiting",
+            "latching": "waiting",
+            "starting_foundation": "registering",
+            "running": "tracking",
+        }
+        fp_phase = phase_alias.get(fp_phase_raw, fp_phase_raw)
         if fp_phase not in ("idle", "waiting", "registering", "pose_ready", "tracking"):
             fp_phase = "tracking" if fp.get("running") else "idle"
+
+        fp_pose_raw = fp.get("object_pose") or fp.get("pose")
+        fp_pose_norm: dict[str, Any] | None = None
+        if isinstance(fp_pose_raw, dict) and (fp_pose_raw.get("position") or fp_pose_raw.get("xyz_m")):
+            pos = fp_pose_raw.get("xyz_m") or fp_pose_raw.get("position") or [0.0, 0.0, 0.0]
+            rpy = fp_pose_raw.get("rpy_deg") or [0.0, 0.0, 0.0]
+            fp_pose_norm = {
+                "frame": str(fp_pose_raw.get("frame") or fp_pose_raw.get("frame_id") or "base_link"),
+                "xyz_m": [round(_finite(pos[i]), 4) for i in range(min(3, len(pos)))],
+                "rpy_deg": [round(_finite(rpy[i]), 2) for i in range(min(3, len(rpy)))],
+                "object": str(rec.get("target_prompt") or vis_cfg.get("prompt") or ""),
+            }
+
         aruco_markers: list[dict[str, Any]] = []
-        if isinstance(aruco.get("markers"), list):
+        if isinstance(aruco.get("markers"), list) and aruco["markers"]:
             aruco_markers = [m for m in aruco["markers"] if isinstance(m, dict)]
-        elif aruco.get("marker_id") is not None:
-            aruco_markers = [{"id": aruco["marker_id"], "detected": bool(aruco.get("detected", True))}]
+        else:
+            apose = aruco.get("pose")
+            if isinstance(apose, dict) and isinstance(apose.get("position"), list) and len(apose["position"]) >= 3:
+                ap = apose["position"]
+                arpy = apose.get("rpy_deg") if isinstance(apose.get("rpy_deg"), list) and len(apose["rpy_deg"]) >= 3 else [0.0, 0.0, 0.0]
+                aruco_markers = [
+                    {
+                        "id": int(apose.get("marker_id", aruco.get("marker_id", 1)) or 1),
+                        "frame": str(apose.get("frame_id") or "base_link"),
+                        "x_m": round(_finite(ap[0]), 4),
+                        "y_m": round(_finite(ap[1]), 4),
+                        "z_m": round(_finite(ap[2]), 4),
+                        "yaw_deg": round(_finite(arpy[2]), 2),
+                    }
+                ]
+            elif aruco.get("marker_id") is not None:
+                aruco_markers = [{"id": aruco["marker_id"], "frame": "base_link", "x_m": 0.0, "y_m": 0.0, "z_m": 0.0, "yaw_deg": 0.0}]
+
+        norm_dets: list[dict[str, Any]] = []
+        for det in (vis.get("detections") or [])[:16]:
+            if isinstance(det, dict):
+                norm_dets.append(
+                    {
+                        **det,
+                        "class_name": str(det.get("class_name") or det.get("label") or det.get("class") or "object"),
+                        "confidence": round(_finite(det.get("confidence", det.get("score", 0.0))), 3),
+                        "area_px": int(det.get("area_px", det.get("mask_area_px", 0)) or 0),
+                        "generation": int(det.get("generation", vis.get("generation", 0)) or 0),
+                    }
+                )
+
+        click_raw = vis.get("click_result") if isinstance(vis.get("click_result"), dict) else {}
+        last_pick = self._parse_click_result(click_raw)
+
+        prompt_val = vis_cfg.get("prompt_classes", vis_cfg.get("prompt", vis.get("prompt", "bottle")))
+        if isinstance(prompt_val, list):
+            prompt_str = ", ".join(str(x) for x in prompt_val if x) or "bottle"
+        else:
+            prompt_str = str(prompt_val or "bottle")
+
+        cam_key_raw = str(vis_cfg.get("camera_key") or vis.get("camera_key") or "head_left")
+        yolo_cam_stream = cam_key_raw if cam_key_raw.endswith("_rgb") else f"{cam_key_raw}_rgb"
+        perc_logs = list(vis.get("logs") or [])
+        if not perc_logs and vis.get("status"):
+            perc_logs = [f"[pc10] vision={vis.get('status')} · foundation={fp.get('status', 'idle')} · aruco={aruco.get('status', 'idle')}"]
+
         self._perc = PerceptionState(
             head_depth_enabled=bool(hd.get("enabled", False)),
             head_depth_ready=bool(hd.get("ready", False)),
             head_depth_fps=round(_finite(hd.get("fps", 0.0)), 1),
-            yolo_running=bool(vis.get("running", vis.get("yolo_running", False))),
-            yolo_camera=str(vis.get("camera_key") or "head_left_rgb"),
-            yolo_prompt=str(vis.get("prompt") or "bottle"),
-            yolo_conf=round(_finite(vis.get("confidence_threshold", 0.4), 0.4), 2),
-            yolo_generation=int(vis.get("generation", 0) or 0),
-            yolo_detections=list(vis.get("detections") or []),
+            yolo_running=bool(vis_worker.get("running", vis.get("running", vis.get("yolo_running", False)))),
+            yolo_camera=yolo_cam_stream,
+            yolo_prompt=prompt_str,
+            yolo_conf=round(_finite(vis_cfg.get("confidence_threshold", vis.get("confidence_threshold", 0.4)), 0.4), 2),
+            yolo_generation=int(vis_cfg.get("config_id", vis.get("generation", 0)) or 0),
+            yolo_detections=norm_dets,
             latched_mask=latched if isinstance(latched, dict) and latched else None,
             foundation_pose_running=bool(fp.get("running", False)),
             foundation_pose_phase=fp_phase,  # type: ignore[arg-type]
-            foundation_pose_result=fp.get("pose") if isinstance(fp.get("pose"), dict) else None,
-            aruco_pose_running=bool(aruco.get("pose_running", aruco.get("running", False))),
-            aruco_fine_enabled=bool(aruco.get("fine_enabled", False)),
+            foundation_pose_result=fp_pose_norm,
+            aruco_pose_running=bool(aruco.get("box_pose_running", aruco.get("pose_running", aruco.get("running", False)))),
+            aruco_fine_enabled=bool(aruco.get("fine_enabled", aruco.get("fine_running", False))),
             aruco_markers=aruco_markers,
-            logs=list(vis.get("logs") or [])[-20:],
+            last_3d_pick=last_pick,
+            logs=perc_logs[-20:],
         )
 
-        # 6. VLA Policy + Code Workflows
+        # 6. VLA Policy + Code Workflows (real pc10 RuntimeStatus uses action_name & log)
         vla = data.get("vla") or {}
         if isinstance(vla, dict):
+            vla_host = str(vla.get("policy_host") or "10.30.20.1")
+            vla_port = int(vla.get("policy_port") or 18081)
+            remote_tasks = vla.get("remote_tasks") if isinstance(vla.get("remote_tasks"), dict) else {}
+            ckpts = [
+                CheckpointInfo(
+                    id=str(tid),
+                    name=str(tid),
+                    family="openpi_r1pro_v2",
+                    action_dim=len(self.descriptor.joints),
+                    rtc_supported=False,
+                    path=str(tid),
+                    compatible=True,
+                )
+                for tid in remote_tasks.keys()
+            ]
+            selected = str(vla.get("selected_task") or vla.get("task_name") or vla.get("checkpoint") or "")
             self._policy = PolicyState(
-                connected=bool(vla.get("connected", False)),
-                endpoint=str(vla.get("endpoint") or self.base_url),
-                active_checkpoint=str(vla.get("task_name") or vla.get("checkpoint") or ""),
+                connected=bool(vla.get("connected", vla.get("helper_running", False))),
+                endpoint=str(vla.get("endpoint") or f"ws://{vla_host}:{vla_port}"),
+                active_checkpoint=selected,
+                available_checkpoints=ckpts,
+                execution_schema=str(vla.get("execution_schema") or "upper_body_20"),
+                rtc_enabled=False,
                 infer_running=bool(vla.get("executing", vla.get("running", False))),
-                task_intent=str(vla.get("task_name") or vla.get("status") or ""),
+                task_intent=str(selected or vla.get("status") or ""),
             )
         if isinstance(data.get("code_workflows"), list):
             self._code_workflows = [w for w in data["code_workflows"] if isinstance(w, dict)]
         if isinstance(data.get("code_workflow_runtime"), dict):
-            self._code_wf_runtime = dict(data["code_workflow_runtime"])
+            rt = dict(data["code_workflow_runtime"])
+            # Normalize real pc10 RuntimeStatus (action_name -> workflow_id, log -> logs)
+            wf_id = str(rt.get("workflow_id") or rt.get("action_name") or "")
+            wf_logs = rt.get("logs") if isinstance(rt.get("logs"), list) else (rt.get("log") if isinstance(rt.get("log"), list) else [])
+            phase = str(rt.get("phase") or ("running" if rt.get("running") else ("stopped" if rt.get("stopped") else ("succeeded" if wf_id else "idle"))))
+            self._code_wf_runtime = {
+                **rt,
+                "workflow_id": wf_id,
+                "workflow_name": str(rt.get("workflow_name") or rt.get("name") or wf_id),
+                "phase": phase,
+                "logs": wf_logs[-30:],
+            }
         self._has_live_sample = True
+
+    @staticmethod
+    def _parse_click_result(raw: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(raw, dict) or not raw:
+            return None
+        xyz = (
+            raw.get("base_link_xyz_m")
+            or raw.get("base_link_position")
+            or raw.get("position_base_link")
+            or raw.get("point_base_link")
+            or raw.get("xyz_m")
+        )
+        if isinstance(xyz, dict) and all(k in xyz for k in ("x", "y", "z")):
+            xyz = [xyz["x"], xyz["y"], xyz["z"]]
+        if not (isinstance(xyz, list) and len(xyz) >= 3):
+            return None
+        px = raw.get("point_px") if isinstance(raw.get("point_px"), list) and len(raw["point_px"]) >= 2 else [raw.get("u", 0), raw.get("v", 0)]
+        return {
+            "stream_key": str(raw.get("display_mode") or raw.get("stream_key") or raw.get("camera_key") or "head_left_rgb"),
+            "u": round(_finite(px[0]), 1),
+            "v": round(_finite(px[1]), 1),
+            "depth_m": round(_finite(raw.get("depth_m", raw.get("z_m", xyz[0]))), 4),
+            "base_link_xyz_m": [round(_finite(xyz[0]), 4), round(_finite(xyz[1]), 4), round(_finite(xyz[2]), 4)],
+            "request_id": raw.get("request_id"),
+            "timestamp": utc_iso(),
+        }
 
     # ---- HTTP Helpers ----
 
@@ -410,7 +585,7 @@ class R1ProBridgeConnector(RobotConnector):
                 f"R1Pro Bridge '{self.descriptor.id}' 当前处于只读保护模式 (readonly_only=True)，禁止执行 {op_name}。",
             )
 
-    def _post(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _post(self, path: str, payload: dict[str, Any] | None = None, timeout_s: float = 5.0) -> dict[str, Any]:
         ok, err = is_allowed_bridge_url(self.base_url)
         if not ok:
             raise SafetyError(400, "r1pro_bridge_url_blocked", err)
@@ -418,7 +593,12 @@ class R1ProBridgeConnector(RobotConnector):
         if self.control_token:
             headers["X-Control-Token"] = self.control_token
         try:
-            resp = self._http.post(f"{self.base_url}{path}", json=payload or {}, headers=headers)
+            resp = self._http.post(
+                f"{self.base_url}{path}",
+                json=payload or {},
+                headers=headers,
+                timeout=max(1.5, float(timeout_s)),
+            )
         except Exception as exc:
             raise SafetyError(502, "r1pro_bridge_unreachable", f"无法请求 {self.base_url}{path}: {exc}") from exc
         if resp.status_code == 401:
@@ -453,6 +633,18 @@ class R1ProBridgeConnector(RobotConnector):
                     detail=f"r1pro_web_server 未连接或反馈超时 ({self._last_error or f'age={age:.1f}s'})",
                 )
             )
+        motors = [
+            MotorDiag(
+                joint=j.name,
+                enabled=fresh,
+                temperature_c=0.0,
+                effort_nm=0.0,
+                error_code=0,
+                statusword="HDAS" if fresh else "OFFLINE",
+                severity="ok" if fresh else "warn",
+            )
+            for j in self.descriptor.joints
+        ] if fresh else []
         return ObservationSnapshot(
             robot_id=self.descriptor.id,
             timestamp=time.time(),
@@ -466,6 +658,7 @@ class R1ProBridgeConnector(RobotConnector):
             joint_velocities={k: 0.0 for k in self._positions} if fresh else {},
             joint_efforts={k: 0.0 for k in self._positions} if fresh else {},
             ee_poses=dict(self._ee_poses) if fresh else {},
+            motors=motors,
             battery=self._battery,
             navigation=self._nav,
             perception=self._perc,
@@ -517,6 +710,7 @@ class R1ProBridgeConnector(RobotConnector):
         )
 
     def send_joint_targets(self, targets: dict[str, float], duration_s: float = 1.2) -> dict[str, Any]:
+        """Forward canonical radian joint targets to pc10 `r1pro_web_server` (which expects `deg` for torso/arms & `open_0_100` for grippers)."""
         self._require_writable("send_joint_targets")
         r1_targets: list[dict[str, Any]] = []
         for jname, val in targets.items():
@@ -529,12 +723,33 @@ class R1ProBridgeConnector(RobotConnector):
             grp, idx, r1_name = mapping
             self._targets[jname] = fval
             if grp.endswith("_gripper"):
-                r1_targets.append({"group": grp, "index": idx, "name": r1_name, "unit": "open_0_100", "value": round(max(0.0, min(1.0, fval)) * 100.0, 2)})
+                r1_targets.append(
+                    {
+                        "group": grp,
+                        "index": idx,
+                        "name": r1_name,
+                        "unit": "open_0_100",
+                        "value": round(max(0.0, min(1.0, fval)) * 100.0, 2),
+                    }
+                )
             else:
-                r1_targets.append({"group": grp, "index": idx, "name": r1_name, "unit": "rad", "value": round(fval, 5)})
+                # CRITICAL: real pc10 `display_to_ros()` applies math.radians() to torso/left_arm/right_arm!
+                r1_targets.append(
+                    {
+                        "group": grp,
+                        "index": idx,
+                        "name": r1_name,
+                        "unit": "deg",
+                        "value": round(math.degrees(fval), 3),
+                    }
+                )
         if not r1_targets:
             raise SafetyError(400, "empty_targets", "未包含任何有效的 R1 Pro 关节目标")
-        return self._post("/api/control/joint_targets", {"targets": r1_targets, "timeout_s": max(0.5, float(duration_s))})
+        return self._post(
+            "/api/control/joint_targets",
+            {"targets": r1_targets, "timeout_s": max(0.5, float(duration_s)), "wait_for_feedback": False},
+            timeout_s=5.0,
+        )
 
     def send_ee_step(
         self, arm: str, dx: float, dy: float, dz: float, droll_deg: float, dpitch_deg: float, dyaw_deg: float
@@ -542,7 +757,13 @@ class R1ProBridgeConnector(RobotConnector):
         self._require_writable("send_ee_step")
         return self._post(
             "/api/control/ee_step",
-            {"arm": arm, "delta_xyz_m": [dx, dy, dz], "delta_rpy_deg": [droll_deg, dpitch_deg, dyaw_deg]},
+            {
+                "arm": arm,
+                "delta_xyz_m": [dx, dy, dz],
+                "delta_rpy_deg": [droll_deg, dpitch_deg, dyaw_deg],
+                "wait_for_feedback": False,
+            },
+            timeout_s=6.0,
         )
 
     def send_chassis_velocity(self, vx: float, vy: float, omega: float, duration_s: float = 0.4) -> dict[str, Any]:
@@ -550,108 +771,168 @@ class R1ProBridgeConnector(RobotConnector):
         return self._post(
             "/api/control/chassis",
             {"vx": float(vx), "vy": float(vy), "omega": float(omega), "duration_s": float(duration_s)},
+            timeout_s=3.0,
         )
 
     def set_navigation_mode(self, mode: str) -> dict[str, Any]:
         self._require_writable("set_navigation_mode")
-        res = self._post("/api/navigation/mode", {"mode": str(mode).upper()})
-        self._nav.mode = str(mode).upper()  # type: ignore[assignment]
+        m_lower = str(mode).strip().lower()
+        res = self._post("/api/navigation/mode", {"mode": m_lower}, timeout_s=10.0)
+        self._nav.mode = m_lower.upper()  # type: ignore[assignment]
         return res
 
     def send_navigation_goal(
         self, x: float, y: float, yaw: float, path_points: list[list[float]] | None = None
     ) -> dict[str, Any]:
         self._require_writable("send_navigation_goal")
-        payload: dict[str, Any] = {"x": float(x), "y": float(y), "yaw": float(yaw), "yaw_deg": round(math.degrees(yaw), 2)}
+        # Real pc10 `publish_navigation_goal()` strictly requires `x_m`, `y_m`, `yaw_deg`!
+        payload: dict[str, Any] = {
+            "x_m": float(x),
+            "y_m": float(y),
+            "yaw_deg": round(math.degrees(yaw), 2),
+            "x": float(x),
+            "y": float(y),
+            "yaw": float(yaw),
+        }
         if path_points:
             payload["path_points"] = path_points
-        res = self._post("/api/navigation/goal", payload)
+        res = self._post("/api/navigation/goal", payload, timeout_s=8.0)
         self._nav.goal_map = {"x": float(x), "y": float(y), "yaw": float(yaw)}
         return res
 
     def cancel_navigation(self) -> dict[str, Any]:
         self._require_writable("cancel_navigation")
         self._nav.goal_map = None
-        return self._post("/api/navigation/cancel", {})
+        return self._post("/api/navigation/cancel", {}, timeout_s=5.0)
 
     def clear_global_costmap(self) -> dict[str, Any]:
         self._require_writable("clear_global_costmap")
-        return self._post("/api/navigation/clear-global-costmap", {})
+        return self._post("/api/navigation/clear-global-costmap", {}, timeout_s=6.0)
 
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         self._require_writable("start_localization_spin")
         path = "/api/navigation/localization-spin/start" if active else "/api/navigation/localization-spin/cancel"
-        return self._post(path, {})
+        return self._post(path, {}, timeout_s=6.0)
 
     def control_perception(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Read-only pixel pick is allowed even in readonly mode; GPU/actuating actions require writable
         if action not in ("pick_3d", "click_3d", "list_assets"):
             self._require_writable(f"control_perception:{action}")
-        route_map: dict[str, tuple[str, dict[str, Any]]] = {
-            "set_head_depth": ("/api/vision/set_head_depth", {"enabled": bool(payload.get("enabled", True))}),
+
+        cam_raw = payload.get("camera_key") or payload.get("camera") or payload.get("stream_key") or self._perc.yolo_camera
+        r1_cam = _to_r1_camera_key(str(cam_raw))
+        prompt_val = str(payload.get("target_prompt") or payload.get("prompt") or payload.get("classes") or self._perc.yolo_prompt or "bottle").strip()
+
+        if action in ("pick_3d", "click_3d"):
+            stream_key = str(payload.get("stream_key") or payload.get("display_mode") or f"{r1_cam}_rgb")
+            img_w = int(payload.get("image_width") or 640)
+            img_h = int(payload.get("image_height") or 480)
+            u = _finite(payload.get("u", _finite(payload.get("u_norm", 0.5)) * img_w))
+            v = _finite(payload.get("v", _finite(payload.get("v_norm", 0.5)) * img_h))
+            click_payload: dict[str, Any] = {
+                "camera_key": r1_cam,
+                "display_mode": stream_key,
+                "point_px": [round(u, 2), round(v, 2)],
+                "image_width": img_w,
+                "image_height": img_h,
+                "u": round(u, 2),
+                "v": round(v, 2),
+                "request_id": int(time.time() * 1000),
+            }
+            res = self._post("/api/vision/click", click_payload, timeout_s=6.0)
+            pick = res.get("pick") if isinstance(res.get("pick"), dict) else self._parse_click_result(res)
+            # Real pc10 `/api/vision/click` publishes asynchronously; poll `/api/state` briefly for `vision.click_result`
+            if not pick:
+                for _ in range(3):
+                    time.sleep(0.15)
+                    if self.refresh_sync() and self._perc.last_3d_pick:
+                        pick = dict(self._perc.last_3d_pick)
+                        break
+            return {"ok": True, "pick": pick or {}, "perception": self._perc.model_dump(), "raw": res}
+
+        route_map: dict[str, tuple[str, dict[str, Any], float]] = {
+            "set_head_depth": ("/api/vision/set_head_depth", {"enabled": bool(payload.get("enabled", True))}, 10.0),
             "start_yolo": (
                 "/api/vision/start_yolo",
                 {
-                    "camera_key": payload.get("camera", payload.get("camera_key", "head_left_rgb")),
-                    "prompt": payload.get("prompt", "bottle"),
-                    "confidence_threshold": float(payload.get("confidence", payload.get("confidence_threshold", 0.4))),
+                    "camera_key": r1_cam,
+                    "prompt": prompt_val,
+                    "confidence_threshold": float(payload.get("conf", payload.get("confidence", payload.get("confidence_threshold", 0.4)))),
+                    "clean_restart": bool(payload.get("clean_restart", True)),
                 },
+                18.0,
             ),
-            "stop_yolo": ("/api/vision/stop_yolo", {}),
-            "latch_yolo": ("/api/recognition/start_full", {"latch_only": True, **payload}),
-            "start_foundation_pose": ("/api/recognition/start_full", payload),
-            "stop_foundation_pose": ("/api/recognition/stop", {}),
-            "reregister": ("/api/recognition/reregister", payload),
-            "pick_3d": ("/api/vision/click", payload),
-            "click_3d": ("/api/vision/click", payload),
-            "aruco_start_pose": ("/api/aruco/start_pose", payload),
-            "aruco_stop_pose": ("/api/aruco/stop_pose", {}),
-            "aruco_set_fine": ("/api/aruco/enable_fine", {"enabled": bool(payload.get("enabled", True))}),
-            "aruco_start_fine": ("/api/aruco/start_fine", payload),
-            "aruco_stop_fine": ("/api/aruco/stop_fine", {}),
-            "reset_pipeline": ("/api/recognition/stop", {}),
+            "stop_yolo": ("/api/vision/stop_yolo", {}, 6.0),
+            "latch_yolo": (
+                "/api/vision/latch_yolo",
+                {
+                    "min_confidence": payload.get("min_confidence", payload.get("confidence_threshold")),
+                    **({"asset_id": payload["asset_id"]} if payload.get("asset_id") else {}),
+                },
+                6.0,
+            ),
+            "start_foundation_pose": (
+                "/api/recognition/start_full",
+                {
+                    "camera_key": r1_cam,
+                    "target_prompt": prompt_val,
+                    "asset_id": str(payload.get("asset_id") or ""),
+                    "detection_timeout_s": 30,
+                    "registration_timeout_s": 90,
+                },
+                25.0,
+            ),
+            "stop_foundation_pose": ("/api/recognition/stop", {}, 8.0),
+            "reregister": (
+                "/api/recognition/reregister",
+                {
+                    "camera_key": r1_cam,
+                    "target_prompt": prompt_val,
+                    "asset_id": str(payload.get("asset_id") or ""),
+                },
+                25.0,
+            ),
+            "aruco_start_pose": ("/api/aruco/start_pose", payload, 10.0),
+            "aruco_stop_pose": ("/api/aruco/stop_pose", {}, 6.0),
+            "aruco_set_fine": ("/api/aruco/enable_fine", {"enabled": bool(payload.get("enabled", True))}, 6.0),
+            "aruco_start_fine": ("/api/aruco/start_fine", payload, 8.0),
+            "aruco_stop_fine": ("/api/aruco/stop_fine", {}, 6.0),
+            "reset_pipeline": ("/api/recognition/stop", {}, 8.0),
         }
-        if action in ("pick_3d", "click_3d"):
-            click_payload = {
-                "camera_key": payload.get("stream_key") or payload.get("camera_key") or "head_left_rgb",
-                "u": payload.get("u"),
-                "v": payload.get("v"),
-                "x_norm": payload.get("u_norm"),
-                "y_norm": payload.get("v_norm"),
-                **payload,
-            }
-            res = self._post("/api/vision/click", click_payload)
-            pick = res.get("pick") if isinstance(res.get("pick"), dict) else {}
-            if not pick:
-                xyz = res.get("base_link_xyz_m") or res.get("point_base_link") or res.get("xyz_m")
-                if isinstance(xyz, list) and len(xyz) >= 3:
-                    pick = {
-                        "stream_key": click_payload["camera_key"],
-                        "base_link_xyz_m": [round(_finite(c), 4) for c in xyz[:3]],
-                        "depth_m": round(_finite(res.get("depth_m", xyz[0])), 4),
-                    }
-            return {"ok": True, "pick": pick, "raw": res}
         if action not in route_map:
             raise SafetyError(400, "unsupported_perception_action", f"不支持的感知动作: {action}")
-        path, body = route_map[action]
-        return self._post(path, body)
+        path, body, tout = route_map[action]
+        res = self._post(path, body, timeout_s=tout)
+        self.refresh_sync()
+        return {"ok": True, "perception": self._perc.model_dump(), **res}
 
     def control_policy(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self._require_writable(f"control_policy:{action}")
-        route_map = {
-            "connect": "/api/vla/connect",
-            "switch_checkpoint": "/api/vla/load_task",
-            "load_task": "/api/vla/load_task",
-            "infer": "/api/vla/infer",
-            "start_infer": "/api/vla/execute",
-            "stop_infer": "/api/control/stop",
-            "offline_eval": "/api/vla/mcap_eval_start",
-            "mcap_eval_stop": "/api/vla/mcap_eval_stop",
-            "mcap_dry_run": "/api/vla/mcap_dry_run",
+        if action not in ("stop_infer", "mcap_eval_stop"):
+            self._require_writable(f"control_policy:{action}")
+        vla_raw = self._raw_state.get("vla") if isinstance(self._raw_state.get("vla"), dict) else {}
+        if action == "connect":
+            body = {
+                "host": str(payload.get("host") or vla_raw.get("policy_host") or "10.30.20.1"),
+                "port": int(payload.get("port") or vla_raw.get("policy_port") or 18081),
+                "timeout_s": int(payload.get("timeout_s") or 30),
+            }
+            return self._post("/api/vla/connect", body, timeout_s=35.0)
+        if action in ("switch_checkpoint", "load_task"):
+            task_id = str(payload.get("task_name") or payload.get("checkpoint_id") or payload.get("task") or "")
+            body = {**payload, "task_name": task_id, "task": task_id, "force_reload": bool(payload.get("force_reload", True))}
+            return self._post("/api/vla/load_task", body, timeout_s=60.0)
+        route_map: dict[str, tuple[str, float]] = {
+            "infer": ("/api/vla/infer", 20.0),
+            "start_infer": ("/api/vla/execute", 15.0),
+            "stop_infer": ("/api/control/stop", 5.0),
+            "offline_eval": ("/api/vla/mcap_eval_start", 20.0),
+            "mcap_eval_stop": ("/api/vla/mcap_eval_stop", 6.0),
+            "mcap_dry_run": ("/api/vla/mcap_dry_run", 20.0),
         }
         if action not in route_map:
             raise SafetyError(400, "unsupported_policy_action", f"不支持的策略动作: {action}")
-        return self._post(route_map[action], payload)
+        path, tout = route_map[action]
+        return self._post(path, payload, timeout_s=tout)
 
     def list_code_workflows(self) -> dict[str, Any]:
         return {
@@ -666,7 +947,9 @@ class R1ProBridgeConnector(RobotConnector):
             raise SafetyError(400, "invalid_code_workflow_action", f"无效 code_workflow 动作: {action}")
         if action != "stop":
             self._require_writable(f"code_workflow:{action}")
-        return self._post(f"/api/code_workflows/{action}", payload)
+        res = self._post(f"/api/code_workflows/{action}", payload, timeout_s=12.0)
+        self.refresh_sync()
+        return {"ok": True, "runtime": dict(self._code_wf_runtime), **res}
 
     def safe_stop(self, reason: str) -> None:
         """Lease-free immediate stop: halts BOTH upper-body control & mobile chassis."""

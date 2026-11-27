@@ -68,15 +68,34 @@ def test_r1pro_bridge_live_state_jpeg_camera_control_code_workflows_and_estop(tm
                         "current_ee_poses": {
                             "right": {"position": [0.42, -0.31, 0.91], "rpy_deg": [0.0, -30.0, 15.0]}
                         },
-                        "battery": {"percentage": 87.5, "voltage_v": 51.8, "current_a": -4.2},
-                        "navigation": {"mode": "MANUAL", "ready": True, "pose_map": {"x": 1.25, "y": -0.75, "yaw": 0.5}},
+                        "battery": {"percentage": 87.5, "voltage": 51.8, "current": -4.2},
+                        "navigation": {
+                            "ui_state": "MANUAL",
+                            "mode": "manual",
+                            "navigation_ready": True,
+                            "pose": {"x_m": 1.25, "y_m": -0.75, "yaw_deg": 28.65},
+                            "localization_spin": {"active": False},
+                        },
                         "head_depth": {"enabled": True, "ready": True},
-                        "vision": {"running": True, "prompt": "bottle", "confidence_threshold": 0.5, "detections": [{"label": "bottle", "score": 0.91}]},
-                        "foundation": {"running": False, "phase": "idle"},
-                        "aruco": {"pose_running": True, "detected": True, "marker_id": 1},
-                        "vla": {"connected": True, "task_name": "pour_liquid"},
+                        "vision_worker": {"running": True},
+                        "vision": {
+                            "status": "running",
+                            "config": {"camera_key": "head_left", "prompt": "bottle", "confidence_threshold": 0.5, "config_id": 2},
+                            "detections": [{"label": "bottle", "score": 0.91}],
+                        },
+                        "foundation": {
+                            "running": True,
+                            "mode": "tracking",
+                            "object_pose": {"frame_id": "base_link", "position": [0.62, -0.11, 0.84], "rpy_deg": [0.0, 0.0, -90.0]},
+                        },
+                        "aruco": {
+                            "box_pose_running": True,
+                            "fine_enabled": False,
+                            "pose": {"frame_id": "base_link", "marker_id": 1, "position": [0.58, 0.02, 0.72], "rpy_deg": [0.0, 0.0, -89.5]},
+                        },
+                        "vla": {"connected": True, "selected_task": "pour_liquid", "policy_host": "10.30.20.1", "policy_port": 18081},
                         "code_workflows": [{"id": "liquid_crystal_pour", "name": "倒液晶闭环"}],
-                        "code_workflow_runtime": {"running": False},
+                        "code_workflow_runtime": {"running": False, "action_name": "liquid_crystal_pour", "log": ["step 1 ok"]},
                     }
                 )
             if self.path == "/snapshot/head_left_rgb":
@@ -127,7 +146,7 @@ robots:
             assert "head_left_rgb" in pdata["camera_streams"]
             assert "liquid_crystal_pour" in pdata["code_workflows"]
 
-            # 2. Refresh state and verify 20-DOF mapping, normalized grippers, battery, nav, perception, VLA
+            # 2. Refresh state and verify real pc10 state format (20-DOF, nav pose.{x_m,y_m,yaw_deg}, foundation.object_pose, aruco.box_pose_running, RuntimeStatus log)
             conn_rw = client.app.state.ctx.connectors["r1pro-rw"]
             assert isinstance(conn_rw, R1ProBridgeConnector)
             assert conn_rw.refresh_sync() is True
@@ -139,9 +158,16 @@ robots:
             assert obs["joint_positions"]["right_gripper"] == 0.2
             assert obs["battery"]["percentage"] == 87.5
             assert obs["navigation"]["pose_map"]["x"] == 1.25
+            assert abs(obs["navigation"]["pose_map"]["yaw"] - 0.5) < 0.01
             assert obs["perception"]["yolo_running"] is True
+            assert obs["perception"]["foundation_pose_result"]["xyz_m"] == [0.62, -0.11, 0.84]
+            assert obs["perception"]["aruco_pose_running"] is True
             assert obs["perception"]["aruco_markers"][0]["id"] == 1
+            assert obs["perception"]["aruco_markers"][0]["x_m"] == 0.58
             assert obs["policy"]["active_checkpoint"] == "pour_liquid"
+            cwfs = client.get("/api/robots/r1pro-rw/code-workflows").json()
+            assert cwfs["runtime"]["workflow_id"] == "liquid_crystal_pour"
+            assert cwfs["runtime"]["logs"] == ["step 1 ok"]
 
             # 3. Camera endpoint returns real JPEG bytes (not SVG!) when live upstream frame exists
             cam_resp = client.get("/api/robots/r1pro-rw/camera/head_left_rgb")
@@ -155,21 +181,42 @@ robots:
             assert client.post("/api/robots/r1pro-ro/lease/acquire", json={"operator_name": "op", "confirm_safety": True}).status_code == 403
             assert client.post("/api/robots/r1pro-ro/joints/targets", json={"targets": {"torso_1": 0.2}}).status_code == 403
 
-            # 5. Writable instance enforces Lease -> forwards X-Control-Token to joint_targets, vision, code_workflows
+            # 5. Writable instance enforces Lease -> sends exact real pc10 wire schemas!
             assert client.post("/api/robots/r1pro-rw/code-workflows/run", json={"workflow_id": "liquid_crystal_pour"}).status_code == 403
             assert client.post("/api/robots/r1pro-rw/lease/acquire", json={"operator_name": "op", "confirm_safety": True}).status_code == 200
-            assert client.post("/api/robots/r1pro-rw/joints/targets", json={"targets": {"torso_1": 0.2, "left_gripper": 0.5}}).status_code == 200
+            assert client.post("/api/robots/r1pro-rw/joints/targets", json={"targets": {"torso_1": 0.5, "left_gripper": 0.5}}).status_code == 200
+            assert client.post("/api/robots/r1pro-rw/navigation/goal", json={"x": 2.0, "y": -1.5, "yaw": 1.5708}).status_code == 200
+            assert client.post("/api/robots/r1pro-rw/perception/start_yolo", json={"camera": "head_left_rgb", "prompt": "bottle"}).status_code == 200
+            assert client.post("/api/robots/r1pro-rw/perception/latch_yolo", json={}).status_code == 200
+            assert client.post("/api/robots/r1pro-rw/perception/start_foundation_pose", json={"camera": "head_left_rgb", "classes": "bottle"}).status_code == 200
             assert client.post("/api/robots/r1pro-rw/code-workflows/run", json={"workflow_id": "liquid_crystal_pour"}).status_code == 200
             assert client.post("/api/robots/r1pro-rw/navigation/clear-costmap").status_code == 200
 
             paths = [p for p, _tok, _b in recorded_posts]
             assert "/api/control/joint_targets" in paths
+            assert "/api/navigation/goal" in paths
+            assert "/api/vision/start_yolo" in paths
+            assert "/api/vision/latch_yolo" in paths
+            assert "/api/recognition/start_full" in paths
             assert "/api/code_workflows/run" in paths
             assert "/api/navigation/clear-global-costmap" in paths
-            # Verify gripper was converted back to 0..100 for r1pro_web_server
+
+            # CRITICAL CHECK 1: torso/arms MUST be sent in DEGREES (pc10 display_to_ros calls math.radians!)
             jt_body = next(b for p, _t, b in recorded_posts if p == "/api/control/joint_targets")
+            torso_item = next(item for item in jt_body["targets"] if item["group"] == "torso")
+            assert torso_item["unit"] == "deg" and abs(torso_item["value"] - 28.648) < 0.05
             grip = next(item for item in jt_body["targets"] if item["group"] == "left_gripper")
             assert grip["unit"] == "open_0_100" and grip["value"] == 50.0
+
+            # CRITICAL CHECK 2: navigation/goal MUST send x_m, y_m, yaw_deg
+            goal_body = next(b for p, _t, b in recorded_posts if p == "/api/navigation/goal")
+            assert goal_body["x_m"] == 2.0 and goal_body["y_m"] == -1.5 and abs(goal_body["yaw_deg"] - 90.0) < 0.1
+
+            # CRITICAL CHECK 3: vision/recognition MUST use pc10 camera_key (`head_left`, NOT `head_left_rgb`) & target_prompt
+            yolo_body = next(b for p, _t, b in recorded_posts if p == "/api/vision/start_yolo")
+            assert yolo_body["camera_key"] == "head_left"
+            rec_body = next(b for p, _t, b in recorded_posts if p == "/api/recognition/start_full")
+            assert rec_body["camera_key"] == "head_left" and rec_body["target_prompt"] == "bottle"
 
             # 6. Lease-free E-Stop stops BOTH upper-body control AND mobile chassis
             recorded_posts.clear()
