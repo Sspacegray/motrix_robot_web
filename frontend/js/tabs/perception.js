@@ -864,16 +864,20 @@ export function initPerceptionTab(container) {
         return;
       }
       const pcd = res.pointcloud;
+      const ptsCount = pcd.count || (pcd.points || []).length;
       renderHeadPointcloud(pcd);
       if (headPcdBadge) {
-        headPcdBadge.textContent = `${pcd.count || (pcd.points || []).length} pts · ${pcd.frame_id || "base_link"}`;
-        headPcdBadge.className = "badge badge-passed";
+        headPcdBadge.textContent = ptsCount > 0
+          ? `${ptsCount} pts · ${pcd.frame_id || "base_link"}`
+          : `${pcd.status || "waiting"} · 0 pts`;
+        headPcdBadge.className = ptsCount > 0 ? "badge badge-passed" : "badge badge-pending";
       }
       if (headPcdMeta) {
         const srcTag = pcd.data_source === "synthetic_mock" ? "synthetic_mock (离线模拟)" : "r1pro_bridge (pc10 实机)";
-        headPcdMeta.textContent = `frame=${pcd.frame_id || "base_link"} | topic=${pcd.topic || "--"} | count=${pcd.count || 0} | age=${Number(pcd.age_s || 0).toFixed(2)}s | source=${srcTag}`;
+        const waitHint = ptsCount === 0 && pcd.status === "waiting" ? " · 提示：需先点击顶部「启动头部深度相机」后才有头部点云" : "";
+        headPcdMeta.textContent = `frame=${pcd.frame_id || "base_link"} | topic=${pcd.topic || "--"} | count=${ptsCount} | age=${Number(pcd.age_s || 0).toFixed(2)}s | source=${srcTag}${waitHint}`;
       }
-      notify(`已拉取头部 3D 点云 (${pcd.count || (pcd.points || []).length} 点)`, "success");
+      notify(ptsCount > 0 ? `已拉取头部 3D 点云 (${ptsCount} 点)` : `头部点云当前状态: ${pcd.status || "waiting"}（请先启动头部深度相机）`, ptsCount > 0 ? "success" : "info");
     } catch (err) {
       notify(`拉取头部点云失败: ${err.message}`, "error");
     }

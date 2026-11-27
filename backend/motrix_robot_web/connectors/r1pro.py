@@ -157,7 +157,10 @@ class R1ProBridgeConnector(RobotConnector):
         cam_list = list(descriptor.cameras)
         cam_keys = {c.key for c in cam_list}
         for extra_cam in (
+            CameraSpec(key="head_left_raw_rgb", label="Head Left Raw RGB (pc10)", resolution="1280x720", has_depth=False, fps_target=15.0),
             CameraSpec(key="head_depth", label="Head Left Depth (pc10)", resolution="640x480", has_depth=True, fps_target=15.0),
+            CameraSpec(key="wrist_left_depth", label="Wrist Left Depth (pc10)", resolution="640x480", has_depth=True, fps_target=15.0),
+            CameraSpec(key="wrist_right_depth", label="Wrist Right Depth (pc10)", resolution="640x480", has_depth=True, fps_target=15.0),
             CameraSpec(key="aruco", label="ArUco Annotated (pc10)", resolution="640x480", has_depth=False, fps_target=15.0),
         ):
             if extra_cam.key not in cam_keys:
@@ -673,8 +676,18 @@ class R1ProBridgeConnector(RobotConnector):
             ],
         )
 
-    def mjpeg_stream_url(self, stream_key: str) -> str | None:
+    def _resolve_live_stream_key(self, stream_key: str) -> str:
         key = str(stream_key or "").strip()
+        # Real pc10 webv2 serves `head_left_raw_rgb` by default and only exposes rectified
+        # `head_left_rgb` after head_depth is enabled. Transparently fall back to raw RGB!
+        if key == "head_left_rgb":
+            images = self._raw_state.get("images")
+            if isinstance(images, dict) and "head_left_rgb" not in images and "head_left_raw_rgb" in images:
+                return "head_left_raw_rgb"
+        return key
+
+    def mjpeg_stream_url(self, stream_key: str) -> str | None:
+        key = self._resolve_live_stream_key(stream_key)
         if not _STREAM_KEY_RE.match(key):
             return None
         ok, _ = is_allowed_bridge_url(self.base_url)
@@ -683,20 +696,24 @@ class R1ProBridgeConnector(RobotConnector):
         return f"{self.base_url}/stream/{key}"
 
     def fetch_camera_jpeg(self, stream_key: str) -> bytes | None:
-        key = str(stream_key or "").strip()
+        key = self._resolve_live_stream_key(stream_key)
         if not _STREAM_KEY_RE.match(key):
             return None
         ok, _ = is_allowed_bridge_url(self.base_url)
         if not ok:
             return None
-        try:
-            resp = self._http.get(f"{self.base_url}/snapshot/{key}", timeout=1.5)
-            if resp.status_code == 200 and resp.content:
-                ctype = resp.headers.get("content-type", "")
-                if "jpeg" in ctype or resp.content[:2] == b"\xff\xd8":
-                    return resp.content
-        except Exception:
-            return None
+        candidates = [key]
+        if key == "head_left_rgb":
+            candidates.append("head_left_raw_rgb")
+        for cand in candidates:
+            try:
+                resp = self._http.get(f"{self.base_url}/snapshot/{cand}", timeout=1.5)
+                if resp.status_code == 200 and resp.content:
+                    ctype = resp.headers.get("content-type", "")
+                    if "jpeg" in ctype or resp.content[:2] == b"\xff\xd8":
+                        return resp.content
+            except Exception:
+                continue
         return None
 
     def get_camera_svg(self, stream_key: str) -> str:
@@ -1135,8 +1152,9 @@ class R1ProBridgeConnector(RobotConnector):
             "pointcloud": {
                 "frame_id": str(pcd.get("frame_id") or "base_link"),
                 "topic": str(pcd.get("topic") or "/hdas/camera_head/depth/points"),
+                "status": str(pcd.get("status") or ("ready" if pts else "waiting")),
                 "points": pts,
-                "count": int(pcd.get("count") or len(pts)),
+                "count": int(pcd.get("point_count") or pcd.get("count") or len(pts)),
                 "age_s": _finite(pcd.get("age_s", 0.0)),
                 "data_source": "r1pro_bridge",
             },

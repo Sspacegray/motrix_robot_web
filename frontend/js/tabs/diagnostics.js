@@ -156,7 +156,7 @@ export function initDiagnosticsTab(container) {
               直连现场 <code>pc10:8080</code> 的 <code>r1pro_web_server</code>：自动接管 20-DOF 遥测、4 路原画 JPEG/MJPEG 相机、YOLO/FoundationPose/ArUco 与 12 套 Python <code>code_workflows</code>。当前若不在 pc10 同网段，可先复制 YAML 配置待部署。
             </div>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:8px;">
-              <input type="text" class="form-input" id="diagR1ProUrl" value="http://192.168.10.10:8080" placeholder="http://<pc10-ip>:8080" style="font-family:var(--font-mono); font-size:12px;">
+              <input type="text" class="form-input" id="diagR1ProUrl" value="http://192.168.3.23:8081" placeholder="http://<pc10-ip>:8081" style="font-family:var(--font-mono); font-size:12px;">
               <input type="password" class="form-input" id="diagR1ProToken" value="" placeholder="X-Control-Token (写控必填，只读可留空)" style="font-family:var(--font-mono); font-size:12px;">
             </div>
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
