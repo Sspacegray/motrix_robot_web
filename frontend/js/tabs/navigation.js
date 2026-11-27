@@ -15,6 +15,15 @@ import {
   buildCloudTraversabilityGrid,
   planCloudWaypointsAStar,
 } from "../cloud-planner-3d.js";
+import {
+  evalCubicBezier2D,
+  makeSmoothControlPoints,
+  findNearestRoadNode,
+  findNearestRoadEdge,
+  computeRoadNetworkStats,
+  formatRecoveryBadge,
+  applyFocusgroupFallback,
+} from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
 import { notify } from "../notify.js";
 
@@ -124,27 +133,50 @@ export function initNavigationTab(container) {
           <div id="navMapStage" class="nav-map-stage">
             <canvas id="navMapCanvas" width="760" height="540" style="width:100%; height:100%; display:block; cursor:crosshair;"></canvas>
             <canvas id="navCloudCanvas" class="nav-cloud-canvas" width="760" height="540" hidden></canvas>
-            <div id="nav2dToolbar" class="nav-2d-toolbar" role="toolbar" aria-label="2D 地图视图控制">
-              <button type="button" class="nav-map-tool-btn" id="navZoomInBtn" title="放大地图 (+)">＋</button>
-              <button type="button" class="nav-map-tool-btn" id="navZoomOutBtn" title="缩小地图 (-)">－</button>
-              <button type="button" class="nav-map-tool-btn" id="navFitMapBtn" title="1:1 等比自适应完整建图区域">适应</button>
-              <span class="nav-tool-sep" aria-hidden="true"></span>
-              <button type="button" class="nav-map-tool-btn active" id="navCostmapBtn" aria-pressed="true" title="显示/隐藏 Nav2 障碍物膨胀代价层">代价层</button>
-              <button type="button" class="nav-map-tool-btn active" id="navLidarBtn" aria-pressed="true" title="显示/隐藏 360° 实时激光扫描与前视相机视锥">雷达</button>
-              <button type="button" class="nav-map-tool-btn" id="navMeasureBtn" aria-pressed="false" title="两点物理测距工具 (按 Esc 退出)">测距</button>
-              <button type="button" class="nav-map-tool-btn" id="navMapGridBtn" aria-pressed="false" title="显示/隐藏世界坐标米制网格">网格</button>
-              <button type="button" class="nav-map-tool-btn" id="navMapThemeBtn" aria-pressed="false" title="切换深色战术图 / 浅色室内图">亮底</button>
-              <span class="nav-tool-sep" aria-hidden="true"></span>
-              <button type="button" class="nav-map-tool-btn" id="navEditMapBtn" aria-pressed="false" title="打开栅格地图编辑（画虚拟墙 / 去除杂点 / 导出 Nav2 地图）">编辑地图</button>
+            <div id="nav2dToolbar" class="nav-2d-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="2D 地图视图控制" aria-controls="navMapCanvas">
+              <div class="nav-tool-group" role="group" aria-label="缩放视图">
+                <button type="button" class="nav-map-tool-btn" id="navZoomInBtn" aria-label="放大地图" title="放大地图 (+)">＋</button>
+                <button type="button" class="nav-map-tool-btn" id="navZoomOutBtn" aria-label="缩小地图" title="缩小地图 (-)">－</button>
+                <button type="button" class="nav-map-tool-btn" id="navFitMapBtn" title="1:1 等比自适应完整建图区域">适应</button>
+              </div>
+              <span class="nav-tool-sep" role="separator" aria-orientation="vertical"></span>
+              <div class="nav-tool-group" role="group" aria-label="地图图层">
+                <button type="button" class="nav-map-tool-btn active" id="navCostmapBtn" aria-pressed="true" title="显示/隐藏 Nav2 障碍物膨胀代价层">代价层</button>
+                <button type="button" class="nav-map-tool-btn active" id="navLidarBtn" aria-pressed="true" title="显示/隐藏 360° 实时激光扫描与前视相机视锥">雷达</button>
+                <button type="button" class="nav-map-tool-btn" id="navMeasureBtn" aria-pressed="false" title="两点物理测距工具 (按 Esc 退出)">测距</button>
+                <button type="button" class="nav-map-tool-btn" id="navMapGridBtn" aria-pressed="false" title="显示/隐藏世界坐标米制网格">网格</button>
+                <button type="button" class="nav-map-tool-btn" id="navMapThemeBtn" aria-pressed="false" title="切换深色战术图 / 浅色室内图">亮底</button>
+              </div>
+              <span class="nav-tool-sep" role="separator" aria-orientation="vertical"></span>
+              <div class="nav-tool-group" role="group" aria-label="地图与路网编辑开关">
+                <button type="button" class="nav-map-tool-btn" id="navEditMapBtn" aria-pressed="false" title="打开栅格修补 / 贝塞尔路网 / 电子围栏编辑工具栏">编辑地图</button>
+              </div>
             </div>
-            <div id="navEditBar" class="nav-edit-bar" role="toolbar" aria-label="栅格地图编辑工具" hidden>
-              <button type="button" class="nav-map-tool-btn" id="navToolWallBtn" aria-pressed="false" title="左键拖拽绘制 Nav2 禁行虚拟墙，路径规划与代价层立即绕行">虚拟墙</button>
-              <button type="button" class="nav-map-tool-btn" id="navToolEraseBtn" aria-pressed="false" title="左键涂抹擦除地图中的漂浮杂点/临时障碍">擦除杂点</button>
-              <button type="button" class="nav-map-tool-btn" id="navSmartDenoiseBtn" aria-pressed="false" title="连通域一键清除地图中孤立漂浮 SLAM 杂点簇">一键去杂点</button>
-              <span class="nav-tool-sep" aria-hidden="true"></span>
-              <button type="button" class="nav-map-tool-btn" id="navUndoEditBtn" title="撤销最近一道虚拟墙或擦除笔画">撤销</button>
-              <button type="button" class="nav-map-tool-btn" id="navExportNav2Btn" title="导出融合去噪与虚拟墙的标准 ROS 2 / Nav2 占用栅格 PNG">导出 Nav2</button>
-              <button type="button" class="nav-map-tool-btn" id="navResetEditsBtn" title="清空当前地图所有虚拟墙与擦除编辑，恢复原始建图">还原</button>
+            <div id="navEditBar" class="nav-edit-bar" role="toolbar" focusgroup="toolbar wrap" aria-label="栅格、路网与电子围栏编辑工具" aria-controls="navMapCanvas" hidden>
+              <div class="nav-tool-group" role="group" aria-label="栅格修补">
+                <button type="button" class="nav-map-tool-btn" id="navToolWallBtn" aria-pressed="false" title="左键拖拽绘制 Nav2 禁行虚拟墙，路径规划与代价层立即绕行">虚拟墙</button>
+                <button type="button" class="nav-map-tool-btn" id="navToolEraseBtn" aria-pressed="false" title="左键涂抹擦除地图中的漂浮杂点/临时障碍">擦除杂点</button>
+                <button type="button" class="nav-map-tool-btn" id="navSmartDenoiseBtn" aria-pressed="false" title="连通域一键清除地图中孤立漂浮 SLAM 杂点簇">一键去杂点</button>
+                <button type="button" class="nav-map-tool-btn" id="navUndoEditBtn" aria-disabled="true" title="撤销最近一道虚拟墙或擦除笔画">撤销</button>
+                <button type="button" class="nav-map-tool-btn" id="navExportNav2Btn" title="导出融合去噪与虚拟墙的标准 ROS 2 / Nav2 占用栅格 PNG">导出 Nav2</button>
+                <button type="button" class="nav-map-tool-btn" id="navResetEditsBtn" title="清空当前地图所有虚拟墙与擦除编辑，恢复原始建图">还原</button>
+              </div>
+              <span class="nav-tool-sep" role="separator" aria-orientation="vertical"></span>
+              <div class="nav-tool-group" role="group" aria-label="贝塞尔路网与擦墙体检">
+                <button type="button" class="nav-map-tool-btn" id="navToolRoadNodeBtn" data-tone="bezier" aria-pressed="false" title="左键点击地图放置路网节点">路网加点</button>
+                <button type="button" class="nav-map-tool-btn" id="navToolBezierBtn" data-tone="bezier" aria-pressed="false" title="依次点击两点连成三次贝塞尔曲线，点击曲线后可拖拽 C1/C2 手柄弯折">贝塞尔曲线</button>
+                <button type="button" class="nav-map-tool-btn" id="navAuditRoadBtn" title="基于 ESDF 障碍距离场检测全网擦墙风险 (<0.50m 标红)">全网擦墙体检</button>
+                <button type="button" class="nav-map-tool-btn" id="navAutoCenterBtn" title="沿 ESDF 走廊中轴梯度一键居中吸附全部擦墙路段">走廊居中吸附</button>
+                <button type="button" class="nav-map-tool-btn" id="navLoadPresetBtn" title="载入当前地图预置贝塞尔路网或 7 层地库 3D 自动提取骨架">载入3D骨架</button>
+                <button type="button" class="nav-map-tool-btn" id="navSaveRoadBtn" title="持久化当前路网至后端">保存路网</button>
+              </div>
+              <span class="nav-tool-sep" role="separator" aria-orientation="vertical"></span>
+              <div class="nav-tool-group" role="group" aria-label="语义电子围栏">
+                <button type="button" class="nav-map-tool-btn" id="navToolKeepoutBtn" data-tone="keepout" aria-pressed="false" title="左键依次落点绘制多边形禁行区，双击或点击起点闭合">禁行区</button>
+                <button type="button" class="nav-map-tool-btn" id="navToolSpeedBtn" data-tone="speed" aria-pressed="false" title="左键依次落点绘制多边形限速区 (0.30m/s)，双击或点击起点闭合">限速区</button>
+                <button type="button" class="nav-map-tool-btn" id="navClearZonesBtn" title="清空当前地图全部电子围栏">清围栏</button>
+                <button type="button" class="nav-map-tool-btn" id="navExportYamlBtn" title="导出 C++ robust_nav 线级兼容 road_network.yaml 与 zones.yaml">导出 YAML</button>
+              </div>
               <span id="navEditCountTag" class="nav-edit-count">原图</span>
             </div>
             <div id="navRouteBanner" class="nav-route-pill" hidden></div>
@@ -154,9 +186,10 @@ export function initNavigationTab(container) {
               X: 0.00m | Y: 0.00m | 悬停探测壁距
             </div>
             <div id="navMapLegend" class="nav-map-legend">
-              <div>青色：位姿/雷达 · 红蓝环：Nav2 代价层 · 橙色：目标</div>
+              <div>青色：位姿/雷达 · 紫线：MPPI 预测 · 红/黄区：禁行/限速</div>
             </div>
           </div>
+          <p id="navToolbarStatus" class="sr-only" role="status"></p>
 
           <!-- Manual Goal Inputs Bar -->
           <div style="margin-top:12px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; background:var(--bg-subtle); padding:10px 14px; border-radius:var(--radius-sm);">
@@ -211,6 +244,66 @@ export function initNavigationTab(container) {
           </div>
         </div>
 
+        <!-- Unified Robust-Nav P0+P1 Engine & Closed-Loop Preview -->
+        <div class="card" style="margin-bottom:0;" id="navRobustEngineCard">
+          <div class="card-header" style="margin-bottom:10px;">
+            <span class="card-title">Robust-Nav P0/P1 导航与自恢复</span>
+            <span class="badge badge-passed" id="navRecoveryBadge">L0 正常巡航</span>
+          </div>
+          <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:10px; font-size:12px;">
+            <label style="display:flex; flex-direction:column; gap:3px;">
+              <span style="color:var(--text-muted); font-size:11px;">局部控制器</span>
+              <select id="navRobustCtrlSelect" class="select-clean" style="font-size:11px; padding:4px 6px;">
+                <option value="mppi" selected>全向 MPPI-3D (推荐)</option>
+                <option value="mpc">轻量 MPC</option>
+                <option value="pure_pursuit_ff">前馈 Stanley</option>
+              </select>
+            </label>
+            <label style="display:flex; flex-direction:column; gap:3px;">
+              <span style="color:var(--text-muted); font-size:11px;">路由模式</span>
+              <select id="navRobustRouteSelect" class="select-clean" style="font-size:11px; padding:4px 6px;">
+                <option value="ROADMAP_HYBRID" selected>混合路网 (Hybrid)</option>
+                <option value="ROADMAP_STRICT">严格路网 (Strict)</option>
+                <option value="FREE_SPACE">自由空间 (Free)</option>
+              </select>
+            </label>
+          </div>
+          <div style="display:flex; gap:12px; flex-wrap:wrap; font-size:12px; margin-bottom:10px;">
+            <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+              <input type="checkbox" id="navRobustCbfChk" checked style="accent-color:var(--accent);">
+              <span>预测动态 CBF 避让</span>
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:5px; cursor:pointer;">
+              <input type="checkbox" id="navRobustRecChk" checked style="accent-color:var(--accent);">
+              <span>L1/L2/L3 分级自恢复</span>
+            </label>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm btn-primary" id="navRunRobustSimBtn" style="flex:1;" title="免 Lease 只读运行 P0+P1 闭环仿真并叠加 MPPI 预测扇形与迎面行人避让轨迹">P0+P1 闭环仿真预演</button>
+            <button type="button" class="btn btn-sm" id="navApplyRobustCfgBtn" title="下发实机控制器与路由模式（需 Lease 授权）">应用实机参数</button>
+            <button type="button" class="btn btn-sm" id="navClearRobustSimBtn" hidden>清除预演</button>
+          </div>
+          <div class="robust-kpi-grid">
+            <div class="robust-kpi-cell">
+              <div class="k-label">动态障碍追踪 (CV)</div>
+              <div class="k-val" id="navDynTrackCount">0 目标</div>
+            </div>
+            <div class="robust-kpi-cell">
+              <div class="k-label">当前区域有效限速</div>
+              <div class="k-val" id="navEffSpeedCap">0.65 m/s</div>
+            </div>
+            <div class="robust-kpi-cell">
+              <div class="k-label">路网节点 / 贝塞尔</div>
+              <div class="k-val" id="navRoadNetSummary">0 点 / 0 曲</div>
+            </div>
+            <div class="robust-kpi-cell">
+              <div class="k-label">擦墙体检 / 电子围栏</div>
+              <div class="k-val" id="navRoadHealthStat">未体检 · 0 围栏</div>
+            </div>
+          </div>
+          <div id="navRobustSimKpi" class="robust-kpi-grid" hidden style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--border);"></div>
+        </div>
+
         <!-- Manual Chassis Teleop D-Pad (Hold-to-Move Dead-man Switch) -->
         <div class="card" style="margin-bottom:0;">
           <div class="card-header" style="margin-bottom:10px;">
@@ -218,7 +311,7 @@ export function initNavigationTab(container) {
             <span class="badge badge-idle" id="navTeleopStatusBadge">MANUAL 模式可控</span>
           </div>
           <div style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
-            支持<strong>按住持续微动、松手即停</strong>（死人开关语义）与键盘 <kbd>W</kbd>/<kbd>S</kbd>/<kbd>A</kbd>/<kbd>D</kbd>/<kbd>Q</kbd>/<kbd>E</kbd>/<kbd>X</kbd> 控制。
+            支持<strong>按住持续微动、松手即停</strong>（300ms 死人看门狗）、键盘 <kbd>W</kbd>/<kbd>S</kbd>/<kbd>A</kbd>/<kbd>D</kbd>/<kbd>Q</kbd>/<kbd>E</kbd>/<kbd>X</kbd>、触控摇杆与 USB/蓝牙手柄。
           </div>
 
           <div style="margin-bottom:14px; background:var(--bg-subtle); padding:10px; border-radius:var(--radius-sm); font-size:12px;">
@@ -247,6 +340,17 @@ export function initNavigationTab(container) {
             <div></div>
             <button class="btn btn-sm btn-primary" id="btnChassisBackward" title="按住后退 (S)">▼ S</button>
             <div></div>
+          </div>
+
+          <div class="nav-joystick-wrap">
+            <div id="navJoystickPad" class="nav-joystick-pad" role="application" aria-label="全向触控虚拟摇杆（拖拽微动，松手自动归零）" title="拖拽全向控制 Vx/Vy，松手立即停机">
+              <div id="navJoystickPuck" class="nav-joystick-puck"></div>
+            </div>
+            <div style="flex:1; font-size:11px; display:flex; flex-direction:column; gap:6px;">
+              <div style="font-weight:600; color:var(--text-main);">虚拟全向摇杆 &amp; 手柄</div>
+              <div id="navJoystickReadout" style="font-family:var(--font-mono); color:var(--text-muted);">Vx 0.00 · Vy 0.00 m/s</div>
+              <div><span id="navGamepadBadge" class="badge badge-idle">手柄: 未接入</span></div>
+            </div>
           </div>
         </div>
 
@@ -315,6 +419,36 @@ export function initNavigationTab(container) {
   let isPanning = false;
   let panStartX = 0;
   let panStartY = 0;
+  let stageSkipped = false;
+
+  // Robust-Nav P0+P1 Unified State (Straight + Cubic Bezier RoadNetwork, Zones, ESDF Audit, MPPI-3D & Sim)
+  let roadNetwork = { map_frame: "map", nodes: [], edges: [] };
+  let roadAudit = null;
+  let navZones = [];
+  let selectedRoadNodeId = null;
+  let selectedEdgeIdx = -1;
+  let draggingControlHandle = null; // { edgeIdx, which: "cp1" | "cp2" }
+  let draftZonePoly = []; // [[wx, wy], ...]
+  let liveMppiRollout = [];
+  let liveTrackedObstacles = [];
+  let simPreview = null;
+  let robustConfigSynced = false;
+
+  const announceToolbar = (msg) => {
+    const statusEl = container.querySelector("#navToolbarStatus");
+    if (statusEl) statusEl.textContent = msg;
+  };
+  const cleanupTb1 = applyFocusgroupFallback(container.querySelector("#nav2dToolbar"));
+  const cleanupTb2 = applyFocusgroupFallback(container.querySelector("#navEditBar"));
+
+  const onStageCvChange = (ev) => {
+    stageSkipped = Boolean(ev?.skipped);
+    if (stageSkipped) stopAnimLoop();
+    else syncAnimLoop();
+  };
+  if (stageEl) {
+    stageEl.addEventListener("contentvisibilityautostatechange", onStageCvChange);
+  }
 
   let cloudMode = "orbit"; // "orbit" | "pick_goal" | "plan_waypoints"
   let cloudTravGrid = null;
@@ -838,9 +972,62 @@ export function initNavigationTab(container) {
     updateCloudPlanUi();
     load2DImage(mapEntry.image_url);
     loadMapEdits(mapEntry.id);
+    loadRobustNavAssets(mapEntry.id);
     updateMapNotes();
     loadWaypoints();
     if (mapView === "cloud3d") ensureActiveCloud(false);
+  }
+
+  function updateRobustNavSummaryUi() {
+    const stats = computeRoadNetworkStats(roadNetwork, roadAudit, navZones);
+    const rnEl = container.querySelector("#navRoadNetSummary");
+    if (rnEl) rnEl.textContent = `${stats.nodeCount} 点 / ${stats.edgeCount} 边 (${stats.bezierEdges} 曲)`;
+    const hlEl = container.querySelector("#navRoadHealthStat");
+    if (hlEl) {
+      const zonePart = `${stats.keepoutCount} 禁 / ${stats.speedCount} 限`;
+      if (!roadAudit) {
+        hlEl.textContent = `未体检 · ${zonePart}`;
+        hlEl.className = "k-val";
+      } else if (stats.grazingEdges > 0) {
+        hlEl.textContent = `擦墙 ${stats.grazingEdges} 段 · ${zonePart}`;
+        hlEl.className = "k-val bad";
+      } else {
+        hlEl.textContent = `全网通过 · ${zonePart}`;
+        hlEl.className = "k-val ok";
+      }
+    }
+  }
+
+  async function loadRobustNavAssets(mapId) {
+    roadNetwork = { map_frame: "map", nodes: [], edges: [] };
+    roadAudit = null;
+    navZones = [];
+    selectedRoadNodeId = null;
+    selectedEdgeIdx = -1;
+    draggingControlHandle = null;
+    draftZonePoly = [];
+    simPreview = null;
+    const simKpi = container.querySelector("#navRobustSimKpi");
+    const clrSimBtn = container.querySelector("#navClearRobustSimBtn");
+    if (simKpi) simKpi.hidden = true;
+    if (clrSimBtn) clrSimBtn.hidden = true;
+    updateRobustNavSummaryUi();
+    updateEditBarUi();
+    if (!mapId) return;
+    try {
+      const [rnRes, zRes] = await Promise.all([
+        api.getRoadNetwork(mapId).catch(() => null),
+        api.getNavZones(mapId).catch(() => null),
+      ]);
+      if (activeMap?.id !== mapId) return;
+      if (rnRes?.road_network) roadNetwork = rnRes.road_network;
+      if (Array.isArray(zRes?.zones)) navZones = zRes.zones;
+      updateRobustNavSummaryUi();
+      updateEditBarUi();
+      drawMap();
+    } catch (err) {
+      console.warn("Load robust nav assets failed:", err);
+    }
   }
 
   function updateEditBarUi() {
@@ -877,22 +1064,36 @@ export function initNavigationTab(container) {
     }
     if (undoBtn) {
       const canUndo = (mapEdits.virtualWalls?.length || 0) + (mapEdits.eraseStrokes?.length || 0) > 0;
-      undoBtn.disabled = !canUndo;
-      undoBtn.style.opacity = canUndo ? "1" : "0.42";
+      undoBtn.setAttribute("aria-disabled", canUndo ? "false" : "true");
+    }
+    const toolBindings = [
+      ["#navToolRoadNodeBtn", "road_node"],
+      ["#navToolBezierBtn", "road_bezier"],
+      ["#navToolKeepoutBtn", "zone_keepout"],
+      ["#navToolSpeedBtn", "zone_speed"],
+    ];
+    for (const [sel, modeName] of toolBindings) {
+      const el = container.querySelector(sel);
+      if (el) el.setAttribute("aria-pressed", editTool === modeName ? "true" : "false");
     }
     if (countTag) {
       const wCnt = mapEdits.virtualWalls?.length || 0;
       const eCnt = mapEdits.eraseStrokes?.length || 0;
+      const rnCnt = roadNetwork?.edges?.length || 0;
+      const zCnt = navZones?.length || 0;
       const parts = [];
       if (wCnt) parts.push(`墙 ${wCnt}`);
       if (eCnt) parts.push(`擦 ${eCnt}`);
+      if (rnCnt) parts.push(`路 ${rnCnt}`);
+      if (zCnt) parts.push(`区 ${zCnt}`);
       if (mapEdits.denoiseLevel >= 2) parts.push("强去噪");
       countTag.textContent = parts.length ? parts.join(" · ") : "原图";
     }
     if (canvas) {
       if (editTool === "erase_noise") canvas.style.cursor = "none";
-      else if (editTool === "draw_wall") canvas.style.cursor = "crosshair";
-      else if (measureMode) canvas.style.cursor = "cell";
+      else if (editTool === "draw_wall" || editTool === "road_node" || editTool === "road_bezier" || editTool === "zone_keepout" || editTool === "zone_speed") {
+        canvas.style.cursor = "crosshair";
+      } else if (measureMode) canvas.style.cursor = "cell";
       else canvas.style.cursor = "crosshair";
     }
   }
@@ -1207,6 +1408,9 @@ export function initNavigationTab(container) {
     editTool = editTool === nextTool ? null : nextTool;
     draftWall = null;
     activeEraseStroke = null;
+    draftZonePoly = [];
+    selectedRoadNodeId = null;
+    draggingControlHandle = null;
     if (editTool) {
       measureMode = false;
       measurePoints = [];
@@ -1228,6 +1432,10 @@ export function initNavigationTab(container) {
       editTool = null;
       draftWall = null;
       activeEraseStroke = null;
+      draftZonePoly = [];
+      selectedRoadNodeId = null;
+      selectedEdgeIdx = -1;
+      draggingControlHandle = null;
       updateEditBarUi();
       drawMap();
     } else {
@@ -1236,12 +1444,255 @@ export function initNavigationTab(container) {
   });
   container.querySelector("#navToolWallBtn")?.addEventListener("click", () => setEditTool("draw_wall"));
   container.querySelector("#navToolEraseBtn")?.addEventListener("click", () => setEditTool("erase_noise"));
+  container.querySelector("#navToolRoadNodeBtn")?.addEventListener("click", () => setEditTool("road_node"));
+  container.querySelector("#navToolBezierBtn")?.addEventListener("click", () => {
+    setEditTool("road_bezier");
+    if (editTool === "road_bezier") {
+      notify("贝塞尔曲线模式：依次点击两点连成曲线；点击已有曲线可拖拽 C1/C2 橙青控制柄弯折", "info");
+    }
+  });
+  container.querySelector("#navToolKeepoutBtn")?.addEventListener("click", () => {
+    setEditTool("zone_keepout");
+    if (editTool === "zone_keepout") {
+      notify("禁行区绘制：依次左键点选多边形顶点，双击或点击起点闭合保存", "info");
+    }
+  });
+  container.querySelector("#navToolSpeedBtn")?.addEventListener("click", () => {
+    setEditTool("zone_speed");
+    if (editTool === "zone_speed") {
+      notify("限速区绘制 (0.30 m/s)：依次左键点选多边形顶点，双击或点击起点闭合保存", "info");
+    }
+  });
+
+  async function saveCurrentRoadNetwork({ quiet = false } = {}) {
+    if (!activeMap?.id) return;
+    try {
+      const res = await api.saveRoadNetwork(activeMap.id, roadNetwork);
+      if (res?.road_network) roadNetwork = res.road_network;
+      updateRobustNavSummaryUi();
+      updateEditBarUi();
+      if (!quiet) {
+        const msg = `已保存路网 (${roadNetwork.nodes.length} 节点 / ${roadNetwork.edges.length} 路段)`;
+        announceToolbar(msg);
+        notify(msg, "success");
+      }
+    } catch (err) {
+      notify(`保存路网失败: ${err.message}`, "error");
+    }
+  }
+
+  async function saveCurrentZones({ quiet = false } = {}) {
+    if (!activeMap?.id) return;
+    try {
+      const res = await api.saveNavZones(activeMap.id, navZones);
+      if (Array.isArray(res?.zones)) navZones = res.zones;
+      updateRobustNavSummaryUi();
+      updateEditBarUi();
+      if (!quiet) {
+        const msg = `已保存电子围栏 (${navZones.length} 处)`;
+        announceToolbar(msg);
+        notify(msg, "success");
+      }
+    } catch (err) {
+      notify(`保存电子围栏失败: ${err.message}`, "error");
+    }
+  }
+
+  container.querySelector("#navSaveRoadBtn")?.addEventListener("click", () => saveCurrentRoadNetwork());
+
+  container.querySelector("#navLoadPresetBtn")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    try {
+      const res = await api.loadRoadNetworkPreset(activeMap.id);
+      if (res?.road_network) {
+        roadNetwork = res.road_network;
+        roadAudit = null;
+        selectedEdgeIdx = -1;
+        selectedRoadNodeId = null;
+        updateRobustNavSummaryUi();
+        updateEditBarUi();
+        drawMap();
+        const msg = `已载入 ${res.source || "预置路网"}：${roadNetwork.nodes.length} 节点 / ${roadNetwork.edges.length} 路段`;
+        announceToolbar(msg);
+        notify(msg, "success");
+      }
+    } catch (err) {
+      notify(`载入预置路网失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navAuditRoadBtn")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    if (!roadNetwork?.edges?.length) {
+      notify("当前地图尚无路网路段，请先点击「载入3D骨架」或用「贝塞尔曲线」绘制", "info");
+      return;
+    }
+    try {
+      const res = await api.auditRoadNetwork(activeMap.id, {
+        ...roadNetwork,
+        zones: navZones,
+        warn_clearance_m: 0.50,
+      });
+      roadAudit = res;
+      updateRobustNavSummaryUi();
+      drawMap();
+      syncAnimLoop();
+      const g = res.grazing_edges || 0;
+      const msg = g > 0
+        ? `擦墙体检发现 ${g} 段高风险路段 (<0.50m 已标红)，可点击「走廊居中吸附」一键修正`
+        : `全网 ${res.edges?.length || 0} 条路段体检通过，最小壁距均 ≥ 0.50m`;
+      announceToolbar(msg);
+      notify(msg, g > 0 ? "error" : "success");
+    } catch (err) {
+      notify(`擦墙体检失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navAutoCenterBtn")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    if (!roadNetwork?.edges?.length) {
+      notify("当前地图尚无路网路段，请先载入或绘制路网", "info");
+      return;
+    }
+    try {
+      const res = await api.autoCenterRoadNetwork(activeMap.id, {
+        ...roadNetwork,
+        zones: navZones,
+        target_clearance_m: 0.85,
+        persist: true,
+      });
+      if (res?.road_network) roadNetwork = res.road_network;
+      if (res?.audit) roadAudit = res.audit;
+      updateRobustNavSummaryUi();
+      updateEditBarUi();
+      drawMap();
+      const adj = res.adjusted_edges || 0;
+      const rem = roadAudit?.grazing_edges || 0;
+      const msg = `走廊居中吸附完成：已沿 ESDF 中轴修正 ${adj} 条曲线，剩余擦墙路段 ${rem} 条`;
+      announceToolbar(msg);
+      notify(msg, "success");
+    } catch (err) {
+      notify(`走廊居中吸附失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navClearZonesBtn")?.addEventListener("click", async () => {
+    navZones = [];
+    draftZonePoly = [];
+    roadAudit = null;
+    await saveCurrentZones({ quiet: true });
+    drawMap();
+    announceToolbar("已清空全部电子围栏");
+    notify("已清空当前地图全部禁行区与限速区", "info");
+  });
+
+  container.querySelector("#navExportYamlBtn")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    try {
+      const res = await api.exportRobustNavYaml(activeMap.id);
+      const bundle = `# === road_network.yaml (${activeMap.id}) ===\n${res.road_network_yaml || ""}\n# === zones.yaml (${activeMap.id}) ===\n${res.zones_yaml || ""}`;
+      const blob = new Blob([bundle], { type: "text/yaml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${activeMap.id}_robust_nav_p0_p1.yaml`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      announceToolbar("已导出 C++ 兼容路网与电子围栏 YAML");
+      notify(`已导出 C++ robust_nav 兼容配置 (${activeMap.id}_robust_nav_p0_p1.yaml)`, "success");
+    } catch (err) {
+      notify(`导出 YAML 失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navApplyRobustCfgBtn")?.addEventListener("click", async () => {
+    const controller_type = container.querySelector("#navRobustCtrlSelect")?.value || "mppi";
+    const routing_mode = container.querySelector("#navRobustRouteSelect")?.value || "ROADMAP_HYBRID";
+    const predictive_dynamic_cbf = Boolean(container.querySelector("#navRobustCbfChk")?.checked);
+    const recovery_enabled = Boolean(container.querySelector("#navRobustRecChk")?.checked);
+    try {
+      await api.setRobustNavConfig({
+        controller_type,
+        routing_mode,
+        predictive_dynamic_cbf,
+        recovery_enabled,
+      });
+      notify(`已下发实机导航参数: ${controller_type.toUpperCase()} · ${routing_mode}`, "success");
+    } catch (err) {
+      notify(`下发导航参数被拒: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#navRunRobustSimBtn")?.addEventListener("click", async () => {
+    if (!activeMap?.id) return;
+    const btn = container.querySelector("#navRunRobustSimBtn");
+    const controller_type = container.querySelector("#navRobustCtrlSelect")?.value || "mppi";
+    const routing_mode = container.querySelector("#navRobustRouteSelect")?.value || "ROADMAP_HYBRID";
+    const predictive_cbf = Boolean(container.querySelector("#navRobustCbfChk")?.checked);
+    try {
+      if (btn) btn.disabled = true;
+      // Ensure we have a curve preset if road network is empty in hybrid/strict mode
+      if ((!roadNetwork?.edges?.length) && routing_mode !== "FREE_SPACE") {
+        const pre = await api.loadRoadNetworkPreset(activeMap.id);
+        if (pre?.road_network) roadNetwork = pre.road_network;
+        updateRobustNavSummaryUi();
+        updateEditBarUi();
+      }
+      const res = await api.runRobustNavSim({
+        map_id: activeMap.id,
+        start_x: latestRobotPose.x,
+        start_y: latestRobotPose.y,
+        goal_x: goalPose ? goalPose.x : latestRobotPose.x + 6.0,
+        goal_y: goalPose ? goalPose.y : latestRobotPose.y,
+        controller_type,
+        routing_mode,
+        predictive_cbf,
+        with_oncoming_pedestrian: true,
+        road_network: roadNetwork,
+        zones: navZones,
+      });
+      simPreview = res;
+      const kpiEl = container.querySelector("#navRobustSimKpi");
+      const clrBtn = container.querySelector("#navClearRobustSimBtn");
+      if (clrBtn) clrBtn.hidden = false;
+      if (kpiEl && res.metrics) {
+        const m = res.metrics;
+        const slowTxt = m.max_speed_in_slow_zone_mps != null ? `${m.max_speed_in_slow_zone_mps.toFixed(2)} m/s` : "未经过限速区";
+        kpiEl.hidden = false;
+        kpiEl.innerHTML = `
+          <div class="robust-kpi-cell"><div class="k-label">闭环仿真状态</div><div class="k-val ${res.reached ? "ok" : "warn"}">${res.reached ? "到达目标 ✓" : "运行完成"} (${m.steps} 步)</div></div>
+          <div class="robust-kpi-cell"><div class="k-label">迎面行人最小避让距</div><div class="k-val ${m.min_dynamic_clearance_m >= 0.7 ? "ok" : "bad"}">${m.min_dynamic_clearance_m.toFixed(2)} m</div></div>
+          <div class="robust-kpi-cell"><div class="k-label">禁行区侵入次数</div><div class="k-val ${m.keepout_intrusions === 0 ? "ok" : "bad"}">${m.keepout_intrusions} 次</div></div>
+          <div class="robust-kpi-cell"><div class="k-label">限速区峰值 / 曲线 RMSE</div><div class="k-val">${slowTxt} · ${m.curve_rmse_cm.toFixed(1)}cm</div></div>
+        `;
+      }
+      syncAnimLoop();
+      drawMap();
+      notify(`P0+P1 闭环预演完成：最小行人距 ${res.metrics.min_dynamic_clearance_m.toFixed(2)}m · 禁行侵入 ${res.metrics.keepout_intrusions} 次`, "success");
+    } catch (err) {
+      notify(`闭环仿真预演失败: ${err.message}`, "error");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  container.querySelector("#navClearRobustSimBtn")?.addEventListener("click", () => {
+    simPreview = null;
+    const kpiEl = container.querySelector("#navRobustSimKpi");
+    const clrBtn = container.querySelector("#navClearRobustSimBtn");
+    if (kpiEl) kpiEl.hidden = true;
+    if (clrBtn) clrBtn.hidden = true;
+    drawMap();
+  });
+
   container.querySelector("#navSmartDenoiseBtn")?.addEventListener("click", () => {
     mapEdits.denoiseLevel = mapEdits.denoiseLevel >= 2 ? 1 : 2;
     rebuildMapFromEdits({ toastStats: true });
     persistMapEdits();
   });
   container.querySelector("#navUndoEditBtn")?.addEventListener("click", () => {
+    const undoEl = container.querySelector("#navUndoEditBtn");
+    if (undoEl && undoEl.getAttribute("aria-disabled") === "true") return;
     const lastKind = editHistory.pop();
     if (lastKind === "wall" && mapEdits.virtualWalls.length) {
       mapEdits.virtualWalls.pop();
@@ -1445,9 +1896,17 @@ export function initNavigationTab(container) {
   }
 
   function shouldAnimate2d() {
-    if (!mapSupported || mapView !== "occupancy2d" || document.hidden) return false;
+    if (!mapSupported || mapView !== "occupancy2d" || document.hidden || stageSkipped) return false;
     if (!container.classList.contains("active")) return false;
-    return lidarEnabled || (plannedPath && plannedPath.length > 1) || !!(previewRoute && previewRoute.ok) || !!goalPose;
+    return (
+      lidarEnabled ||
+      (plannedPath && plannedPath.length > 1) ||
+      !!(previewRoute && previewRoute.ok) ||
+      !!goalPose ||
+      !!simPreview ||
+      liveMppiRollout.length > 1 ||
+      (roadAudit?.grazing_edges || 0) > 0
+    );
   }
 
   function animTick(ts) {
@@ -1875,6 +2334,249 @@ export function initNavigationTab(container) {
       ctx.restore();
     }
 
+    // 6d. Robust-Nav P0 Semantic Zones (Keepout + Speed-Limit Polygons & Draft Polygon)
+    const drawZonePolygon = (poly, type, label, isDraft = false) => {
+      if (!poly || poly.length < 2) return;
+      const isKeep = type === "keepout";
+      const pts = poly.map(([wx, wy]) => worldToCanvas(wx, wy));
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(pts[0].cx, pts[0].cy);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].cx, pts[i].cy);
+      if (!isDraft && pts.length >= 3) {
+        ctx.closePath();
+        ctx.fillStyle = isKeep ? "rgba(239, 68, 68, 0.22)" : "rgba(245, 158, 11, 0.20)";
+        ctx.fill();
+      }
+      ctx.strokeStyle = isKeep ? "#ef4444" : "#f59e0b";
+      ctx.lineWidth = isDraft ? 2.2 : 1.8;
+      ctx.setLineDash(isDraft ? [5, 4] : [7, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (isDraft) {
+        for (const p of pts) {
+          ctx.fillStyle = isKeep ? "#ef4444" : "#f59e0b";
+          ctx.beginPath();
+          ctx.arc(p.cx, p.cy, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (label && pts.length >= 3) {
+        const cx = pts.reduce((a, p) => a + p.cx, 0) / pts.length;
+        const cy = pts.reduce((a, p) => a + p.cy, 0) / pts.length;
+        ctx.font = "600 10px ui-sans-serif, system-ui, sans-serif";
+        const tw = ctx.measureText(label).width + 12;
+        drawRoundedRect(ctx, cx - tw / 2, cy - 9, tw, 18, 5);
+        ctx.fillStyle = isKeep ? "rgba(69, 10, 10, 0.88)" : "rgba(69, 26, 3, 0.88)";
+        ctx.fill();
+        ctx.strokeStyle = isKeep ? "rgba(248, 113, 113, 0.72)" : "rgba(251, 191, 36, 0.72)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = isKeep ? "#fecaca" : "#fde68a";
+        ctx.textAlign = "center";
+        ctx.fillText(label, cx, cy + 3.5);
+      }
+      ctx.restore();
+    };
+    for (const z of navZones) {
+      const zLbl = z.type === "keepout" ? `禁行: ${z.name || z.id}` : `限速 ${Number(z.max_speed_mps || 0.3).toFixed(2)}m/s`;
+      drawZonePolygon(z.polygon, z.type, zLbl, false);
+    }
+    if (draftZonePoly.length > 0 && (editTool === "zone_keepout" || editTool === "zone_speed")) {
+      const previewPoly = hoverWorld ? [...draftZonePoly, [hoverWorld.wx, hoverWorld.wy]] : draftZonePoly;
+      drawZonePolygon(previewPoly, editTool === "zone_keepout" ? "keepout" : "speed_limit", "", true);
+    }
+
+    // 6e. Robust-Nav Straight & Cubic Bezier Road Network (+ Wall-Graze Audit & C1/C2 Control Handles)
+    if (roadNetwork?.nodes?.length) {
+      const nodeById = new Map(roadNetwork.nodes.map((n) => [n.id, n]));
+      const auditByEdge = new Map((roadAudit?.edges || []).map((a) => [a.edge_index, a]));
+      const denseSkeleton = roadNetwork.edges.length > 80;
+      ctx.save();
+      roadNetwork.edges.forEach((e, idx) => {
+        const na = nodeById.get(e.from);
+        const nb = nodeById.get(e.to);
+        if (!na || !nb) return;
+        const p0C = worldToCanvas(na.x, na.y);
+        const p1C = worldToCanvas(nb.x, nb.y);
+        const isBez = e.curve_type === "bezier" && Array.isArray(e.cp1) && Array.isArray(e.cp2);
+        const aud = auditByEdge.get(idx);
+        const grazing = Boolean(aud?.grazing);
+        const isSel = idx === selectedEdgeIdx;
+
+        ctx.beginPath();
+        ctx.moveTo(p0C.cx, p0C.cy);
+        if (isBez) {
+          const c1C = worldToCanvas(e.cp1[0], e.cp1[1]);
+          const c2C = worldToCanvas(e.cp2[0], e.cp2[1]);
+          ctx.bezierCurveTo(c1C.cx, c1C.cy, c2C.cx, c2C.cy, p1C.cx, p1C.cy);
+        } else {
+          ctx.lineTo(p1C.cx, p1C.cy);
+        }
+        ctx.strokeStyle = grazing
+          ? "#ef4444"
+          : isSel
+            ? "#f59e0b"
+            : isBez
+              ? (isLight ? "#059669" : "#34d399")
+              : (isLight ? "#2563eb" : "#60a5fa");
+        ctx.lineWidth = grazing ? 3.2 : isSel ? 3.4 : denseSkeleton ? 1.5 : 2.6;
+        ctx.stroke();
+
+        // Grazing worst-point warning marker
+        if (grazing && Array.isArray(aud.worst_point)) {
+          const wC = worldToCanvas(aud.worst_point[0], aud.worst_point[1]);
+          ctx.fillStyle = "rgba(239, 68, 68, 0.28)";
+          ctx.beginPath();
+          ctx.arc(wC.cx, wC.cy, 7, 0, Math.PI * 2);
+          ctx.fill();
+          if (!denseSkeleton) {
+            ctx.font = "700 9px ui-monospace, SFMono-Regular, Menlo, monospace";
+            ctx.fillStyle = "#fca5a5";
+            ctx.textAlign = "center";
+            ctx.fillText(`${Number(aud.min_clearance_m).toFixed(2)}m!`, wC.cx, wC.cy - 9);
+          }
+        }
+
+        // Draggable C1 / C2 Cubic Bezier tangent handles when selected
+        if (isSel && isBez) {
+          const c1C = worldToCanvas(e.cp1[0], e.cp1[1]);
+          const c2C = worldToCanvas(e.cp2[0], e.cp2[1]);
+          ctx.strokeStyle = "rgba(251, 191, 36, 0.72)";
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(p0C.cx, p0C.cy);
+          ctx.lineTo(c1C.cx, c1C.cy);
+          ctx.moveTo(p1C.cx, p1C.cy);
+          ctx.lineTo(c2C.cx, c2C.cy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          for (const [hC, col, tag] of [[c1C, "#f59e0b", "C1"], [c2C, "#38bdf8", "C2"]]) {
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.arc(hC.cx, hC.cy, 6.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.font = "700 9px ui-monospace, monospace";
+            ctx.fillStyle = "#ffffff";
+            ctx.textAlign = "center";
+            ctx.fillText(tag, hC.cx, hC.cy - 9);
+          }
+        }
+      });
+
+      // Road nodes (compact dots for dense 3D skeletons, full numbered pins for editable networks)
+      const nodeR = denseSkeleton ? 2.2 : 5.2;
+      for (const n of roadNetwork.nodes) {
+        const nC = worldToCanvas(n.x, n.y);
+        const isPicked = n.id === selectedRoadNodeId;
+        ctx.fillStyle = isPicked ? "#f59e0b" : "#10b981";
+        ctx.beginPath();
+        ctx.arc(nC.cx, nC.cy, isPicked ? 7 : nodeR, 0, Math.PI * 2);
+        ctx.fill();
+        if (!denseSkeleton) {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+          ctx.font = "700 9px ui-monospace, monospace";
+          ctx.fillStyle = isLight ? "#064e3b" : "#d1fae5";
+          ctx.textAlign = "center";
+          ctx.fillText(`N${n.id}`, nC.cx, nC.cy - 8);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 6f. P0+P1 Read-Only Closed-Loop Simulation Trajectory Overlay
+    if (simPreview?.trajectory?.length > 1) {
+      const tPts = simPreview.trajectory.map(([wx, wy]) => worldToCanvas(wx, wy));
+      ctx.save();
+      ctx.strokeStyle = isLight ? "rgba(5, 150, 105, 0.30)" : "rgba(52, 211, 153, 0.30)";
+      ctx.lineWidth = 7;
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(tPts[0].cx, tPts[0].cy);
+      for (let i = 1; i < tPts.length; i++) ctx.lineTo(tPts[i].cx, tPts[i].cy);
+      ctx.stroke();
+
+      ctx.strokeStyle = isLight ? "#059669" : "#34d399";
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.moveTo(tPts[0].cx, tPts[0].cy);
+      for (let i = 1; i < tPts.length; i++) ctx.lineTo(tPts[i].cx, tPts[i].cy);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 6g. Live / Simulated MPPI-3D Rollout Fan (Violet) + CV-Tracked Dynamic Obstacles & Velocity Vectors
+    const activeRollout = simPreview?.mppi_rollout?.length > 1 ? simPreview.mppi_rollout : liveMppiRollout;
+    if (activeRollout && activeRollout.length > 1) {
+      const mPts = activeRollout.map(([wx, wy]) => worldToCanvas(wx, wy));
+      ctx.save();
+      ctx.strokeStyle = "rgba(192, 132, 252, 0.34)";
+      ctx.lineWidth = 7.5;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(mPts[0].cx, mPts[0].cy);
+      for (let i = 1; i < mPts.length; i++) ctx.lineTo(mPts[i].cx, mPts[i].cy);
+      ctx.stroke();
+
+      ctx.strokeStyle = "#c084fc";
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([5, 4]);
+      ctx.lineDashOffset = -(animPhase * 22);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    const activeDynObs = simPreview?.tracked_obstacles?.length ? simPreview.tracked_obstacles : liveTrackedObstacles;
+    if (activeDynObs && activeDynObs.length > 0) {
+      ctx.save();
+      for (const ob of activeDynObs) {
+        const oC = worldToCanvas(ob.x, ob.y);
+        const rPx = Math.max(7, (Number(ob.radius_m) || 0.28) * pxPerMeter);
+        ctx.fillStyle = "rgba(251, 146, 60, 0.28)";
+        ctx.beginPath();
+        ctx.arc(oC.cx, oC.cy, rPx + 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#f97316";
+        ctx.beginPath();
+        ctx.arc(oC.cx, oC.cy, Math.max(4.5, rPx * 0.72), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+
+        const spd = Math.hypot(ob.vx || 0, ob.vy || 0);
+        if (spd > 0.08) {
+          const tipC = worldToCanvas(ob.x + (ob.vx || 0) * 1.1, ob.y + (ob.vy || 0) * 1.1);
+          const ang = Math.atan2(tipC.cy - oC.cy, tipC.cx - oC.cx);
+          ctx.strokeStyle = "#fb923c";
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(oC.cx, oC.cy);
+          ctx.lineTo(tipC.cx, tipC.cy);
+          ctx.stroke();
+          ctx.fillStyle = "#fb923c";
+          ctx.beginPath();
+          ctx.moveTo(tipC.cx, tipC.cy);
+          ctx.lineTo(tipC.cx - 8 * Math.cos(ang - 0.45), tipC.cy - 8 * Math.sin(ang - 0.45));
+          ctx.lineTo(tipC.cx - 8 * Math.cos(ang + 0.45), tipC.cy - 8 * Math.sin(ang + 0.45));
+          ctx.closePath();
+          ctx.fill();
+          ctx.font = "700 9px ui-monospace, monospace";
+          ctx.fillStyle = "#fed7aa";
+          ctx.textAlign = "center";
+          ctx.fillText(`行人 ${spd.toFixed(1)}m/s`, oC.cx, oC.cy - rPx - 6);
+        }
+      }
+      ctx.restore();
+    }
+
     // 7. Real Cost-Aware A* Preview Route (or 3D Point-Cloud Multi-Waypoint Route / Active Nav Path)
     const hasBackendPath = plannedPath && plannedPath.length > 1;
     if (hasBackendPath) {
@@ -2245,6 +2947,126 @@ export function initNavigationTab(container) {
         drawMap();
         return;
       }
+
+      // Check draggable Cubic Bezier C1/C2 control handles first when an edge is selected
+      if (editPanelOpen && selectedEdgeIdx >= 0 && roadNetwork.edges[selectedEdgeIdx]) {
+        const selEdge = roadNetwork.edges[selectedEdgeIdx];
+        if (selEdge.curve_type === "bezier" && Array.isArray(selEdge.cp1) && Array.isArray(selEdge.cp2)) {
+          const c1C = worldToCanvas(selEdge.cp1[0], selEdge.cp1[1]);
+          const c2C = worldToCanvas(selEdge.cp2[0], selEdge.cp2[1]);
+          if (Math.hypot(cx - c1C.cx, cy - c1C.cy) <= 13) {
+            draggingControlHandle = { edgeIdx: selectedEdgeIdx, which: "cp1" };
+            return;
+          }
+          if (Math.hypot(cx - c2C.cx, cy - c2C.cy) <= 13) {
+            draggingControlHandle = { edgeIdx: selectedEdgeIdx, which: "cp2" };
+            return;
+          }
+        }
+      }
+
+      if (editTool === "road_node") {
+        const nextId = roadNetwork.nodes.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0) + 1;
+        roadNetwork.nodes.push({
+          id: nextId,
+          name: `wp_${nextId}`,
+          x: Math.round(wx * 1000) / 1000,
+          y: Math.round(wy * 1000) / 1000,
+          z: 0,
+          yaw: 0,
+          floor_id: Number(activeMap?.floor_id) || 1,
+          node_type: "waypoint",
+        });
+        selectedRoadNodeId = nextId;
+        roadAudit = null;
+        updateRobustNavSummaryUi();
+        updateEditBarUi();
+        drawMap();
+        saveCurrentRoadNetwork({ quiet: true });
+        return;
+      }
+
+      if (editTool === "road_bezier") {
+        const pickR = Math.max(0.55, 16 / Math.max(1, scale / (Number(mapYaml.resolution) || 0.05)));
+        let hitNode = findNearestRoadNode(roadNetwork, wx, wy, pickR);
+        if (!hitNode) {
+          // If clicking on an existing edge (and not mid-chain), select it to show C1/C2 bend handles
+          if (selectedRoadNodeId == null) {
+            const hitEdge = findNearestRoadEdge(roadNetwork, wx, wy, pickR * 0.85);
+            if (hitEdge >= 0) {
+              selectedEdgeIdx = hitEdge;
+              const edgeObj = roadNetwork.edges[hitEdge];
+              if (edgeObj.curve_type !== "bezier") {
+                const na = roadNetwork.nodes.find((n) => n.id === edgeObj.from);
+                const nb = roadNetwork.nodes.find((n) => n.id === edgeObj.to);
+                if (na && nb) {
+                  const cps = makeSmoothControlPoints([na.x, na.y, na.z], [nb.x, nb.y, nb.z], 0.14);
+                  edgeObj.curve_type = "bezier";
+                  edgeObj.cp1 = cps.cp1;
+                  edgeObj.cp2 = cps.cp2;
+                }
+              }
+              drawMap();
+              notify("已选中曲线段：可直接拖拽橙色 C1 / 青色 C2 控制柄调整弯折弧度", "info");
+              return;
+            }
+          }
+          // Otherwise create a fresh node right where the user clicked
+          const nextId = roadNetwork.nodes.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0) + 1;
+          hitNode = {
+            id: nextId,
+            name: `wp_${nextId}`,
+            x: Math.round(wx * 1000) / 1000,
+            y: Math.round(wy * 1000) / 1000,
+            z: 0,
+            yaw: 0,
+            floor_id: Number(activeMap?.floor_id) || 1,
+            node_type: "transit",
+          };
+          roadNetwork.nodes.push(hitNode);
+        }
+        if (selectedRoadNodeId != null && selectedRoadNodeId !== hitNode.id) {
+          const prevNode = roadNetwork.nodes.find((n) => n.id === selectedRoadNodeId);
+          if (prevNode) {
+            const cps = makeSmoothControlPoints([prevNode.x, prevNode.y, prevNode.z], [hitNode.x, hitNode.y, hitNode.z], 0.16);
+            roadNetwork.edges.push({
+              from: prevNode.id,
+              to: hitNode.id,
+              edge_type: "normal",
+              bidirectional: true,
+              corridor_width_m: 2.0,
+              max_speed_mps: 0.65,
+              allow_detour: true,
+              curve_type: "bezier",
+              cp1: cps.cp1,
+              cp2: cps.cp2,
+            });
+            selectedEdgeIdx = roadNetwork.edges.length - 1;
+            roadAudit = null;
+            saveCurrentRoadNetwork({ quiet: true });
+          }
+        }
+        selectedRoadNodeId = hitNode.id;
+        updateRobustNavSummaryUi();
+        updateEditBarUi();
+        drawMap();
+        return;
+      }
+
+      if (editTool === "zone_keepout" || editTool === "zone_speed") {
+        const pt = [Math.round(wx * 1000) / 1000, Math.round(wy * 1000) / 1000];
+        if (draftZonePoly.length >= 3) {
+          const p0C = worldToCanvas(draftZonePoly[0][0], draftZonePoly[0][1]);
+          if (Math.hypot(cx - p0C.cx, cy - p0C.cy) <= 15) {
+            finalizeDraftZone();
+            return;
+          }
+        }
+        draftZonePoly.push(pt);
+        hoverWorld = { wx, wy };
+        drawMap();
+        return;
+      }
       isDraggingGoal = true;
       dragStartPos = { wx, wy };
       cloudWaypoints = [];
@@ -2281,6 +3103,20 @@ export function initNavigationTab(container) {
         measureHover = { wx, wy };
         drawMap();
       }
+      if (draggingControlHandle) {
+        const edgeObj = roadNetwork.edges[draggingControlHandle.edgeIdx];
+        if (edgeObj && edgeObj[draggingControlHandle.which]) {
+          edgeObj[draggingControlHandle.which][0] = Math.round(wx * 1000) / 1000;
+          edgeObj[draggingControlHandle.which][1] = Math.round(wy * 1000) / 1000;
+          roadAudit = null;
+          drawMap();
+        }
+        return;
+      }
+      if (editTool === "zone_keepout" || editTool === "zone_speed") {
+        hoverWorld = { wx, wy };
+        if (draftZonePoly.length > 0) drawMap();
+      }
       if (editTool === "erase_noise") {
         hoverWorld = { wx, wy };
         if (activeEraseStroke) {
@@ -2290,7 +3126,7 @@ export function initNavigationTab(container) {
           }
         }
         drawMap();
-      } else {
+      } else if (editTool !== "zone_keepout" && editTool !== "zone_speed") {
         hoverWorld = null;
       }
       if (editTool === "draw_wall" && draftWall) {
@@ -2319,7 +3155,45 @@ export function initNavigationTab(container) {
     }
   }
 
+  function finalizeDraftZone() {
+    if (draftZonePoly.length < 3) {
+      draftZonePoly = [];
+      drawMap();
+      return;
+    }
+    const isKeep = editTool === "zone_keepout";
+    const idx = navZones.length + 1;
+    navZones.push({
+      id: `${isKeep ? "keepout" : "slow"}_${Date.now().toString(36)}`,
+      name: isKeep ? `禁行区 #${idx}` : `限速区 #${idx}`,
+      type: isKeep ? "keepout" : "speed_limit",
+      floor_id: Number(activeMap?.floor_id) || 0,
+      max_speed_mps: 0.30,
+      enabled: true,
+      polygon: draftZonePoly.slice(),
+    });
+    draftZonePoly = [];
+    roadAudit = null;
+    updateRobustNavSummaryUi();
+    updateEditBarUi();
+    drawMap();
+    saveCurrentZones();
+  }
+
+  canvas.addEventListener("dblclick", (e) => {
+    if (editTool === "zone_keepout" || editTool === "zone_speed") {
+      e.preventDefault();
+      finalizeDraftZone();
+    }
+  });
+
   function onMapMouseUp() {
+    if (draggingControlHandle) {
+      draggingControlHandle = null;
+      saveCurrentRoadNetwork({ quiet: true });
+      drawMap();
+      return;
+    }
     if (draftWall) {
       const lenM = Math.hypot(draftWall.x2 - draftWall.x1, draftWall.y2 - draftWall.y1);
       if (lenM >= 0.25) {
@@ -2638,7 +3512,108 @@ export function initNavigationTab(container) {
     triggerChassis(0, 0, 0, 0.2);
   });
 
-  const onWindowBlur = () => stopHold(true);
+  // Virtual 2D Omni Touch/Mouse Joystick (300ms Dead-man Watchdog)
+  const joyPad = container.querySelector("#navJoystickPad");
+  const joyPuck = container.querySelector("#navJoystickPuck");
+  const joyReadout = container.querySelector("#navJoystickReadout");
+  let joyActive = false;
+  let joyVec = [0, 0];
+  let joyTimer = null;
+
+  function setJoystickVisual(nx, ny) {
+    if (joyPuck) {
+      joyPuck.style.transform = `translate(${(nx * 36).toFixed(1)}px, ${(ny * 36).toFixed(1)}px)`;
+    }
+    const vx = -ny * getLin();
+    const vy = -nx * getLin();
+    joyVec = [vx, vy];
+    if (joyReadout) {
+      joyReadout.textContent = `Vx ${vx.toFixed(2)} · Vy ${vy.toFixed(2)} m/s`;
+    }
+  }
+
+  function stopJoystick(sendZero = false) {
+    if (joyTimer) {
+      clearInterval(joyTimer);
+      joyTimer = null;
+    }
+    const wasActive = joyActive;
+    joyActive = false;
+    setJoystickVisual(0, 0);
+    if (sendZero && wasActive) {
+      api.sendChassisVelocity(0, 0, 0, 0.2).catch(() => {});
+    }
+  }
+
+  if (joyPad) {
+    const updateJoyFromEvent = (e) => {
+      const rect = joyPad.getBoundingClientRect();
+      const rx = ((e.clientX - (rect.left + rect.width / 2)) / (rect.width / 2));
+      const ry = ((e.clientY - (rect.top + rect.height / 2)) / (rect.height / 2));
+      const mag = Math.hypot(rx, ry);
+      const clamped = mag > 1 ? [rx / mag, ry / mag] : [rx, ry];
+      setJoystickVisual(clamped[0], clamped[1]);
+    };
+    joyPad.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      joyPad.setPointerCapture?.(e.pointerId);
+      joyActive = true;
+      updateJoyFromEvent(e);
+      triggerChassis(joyVec[0], joyVec[1], 0, 0.35);
+      if (joyTimer) clearInterval(joyTimer);
+      joyTimer = setInterval(() => {
+        if (joyActive) triggerChassis(joyVec[0], joyVec[1], 0, 0.35);
+      }, 200);
+    });
+    joyPad.addEventListener("pointermove", (e) => {
+      if (!joyActive) return;
+      updateJoyFromEvent(e);
+    });
+    for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) {
+      joyPad.addEventListener(ev, () => stopJoystick(true));
+    }
+  }
+
+  // Native Gamepad API Poller (auto-paused when tab hidden or content-visibility skipped)
+  let gamepadWasMoving = false;
+  const gamepadPollTimer = setInterval(() => {
+    if (!container.classList.contains("active") || document.hidden || stageSkipped || !mapSupported) return;
+    if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return;
+    const pads = Array.from(navigator.getGamepads() || []).filter(Boolean);
+    const badge = container.querySelector("#navGamepadBadge");
+    if (!pads.length) {
+      if (badge) {
+        badge.textContent = "手柄: 未接入";
+        badge.className = "badge badge-idle";
+      }
+      if (gamepadWasMoving) {
+        gamepadWasMoving = false;
+        api.sendChassisVelocity(0, 0, 0, 0.2).catch(() => {});
+      }
+      return;
+    }
+    const pad = pads[0];
+    if (badge) {
+      badge.textContent = `手柄已连 (${(pad.id || "Gamepad").slice(0, 12)})`;
+      badge.className = "badge badge-passed";
+    }
+    const dz = (v) => (Math.abs(v || 0) < 0.16 ? 0 : v);
+    const vx = -dz(pad.axes?.[1]) * getLin();
+    const vy = -dz(pad.axes?.[0]) * getLin();
+    const om = -dz(pad.axes?.[2]) * getAng();
+    if (Math.abs(vx) > 0.01 || Math.abs(vy) > 0.01 || Math.abs(om) > 0.01) {
+      gamepadWasMoving = true;
+      triggerChassis(vx, vy, om, 0.35);
+    } else if (gamepadWasMoving) {
+      gamepadWasMoving = false;
+      api.sendChassisVelocity(0, 0, 0, 0.2).catch(() => {});
+    }
+  }, 180);
+
+  const onWindowBlur = () => {
+    stopHold(true);
+    stopJoystick(true);
+  };
   window.addEventListener("blur", onWindowBlur);
 
   const onKeyDown = (e) => {
@@ -2765,6 +3740,43 @@ export function initNavigationTab(container) {
         plannedPath = nav.path_points;
       }
       latestPathSource = nav.path_source || "";
+      if (Array.isArray(nav.mppi_rollout)) {
+        liveMppiRollout = nav.mppi_rollout;
+      }
+      if (Array.isArray(nav.tracked_obstacles)) {
+        liveTrackedObstacles = nav.tracked_obstacles;
+      }
+
+      // Bind live P0+P1 Recovery, Dynamic Tracking & Zone Speed telemetry
+      const recBadge = container.querySelector("#navRecoveryBadge");
+      if (recBadge) {
+        const rb = formatRecoveryBadge(nav.recovery_level, nav.recovery_state);
+        recBadge.textContent = rb.text;
+        recBadge.className = `badge ${rb.cls}`;
+      }
+      const dynEl = container.querySelector("#navDynTrackCount");
+      if (dynEl) {
+        const dynCnt = simPreview?.tracked_obstacles?.length || liveTrackedObstacles.length || 0;
+        dynEl.textContent = `${dynCnt} 目标`;
+      }
+      const spdCapEl = container.querySelector("#navEffSpeedCap");
+      if (spdCapEl) {
+        const effCap = Number(nav.effective_speed_limit_mps) || 0.65;
+        spdCapEl.textContent = `${effCap.toFixed(2)} m/s${nav.in_speed_zone ? " (限速区)" : ""}`;
+        spdCapEl.className = nav.in_speed_zone ? "k-val warn" : "k-val";
+      }
+      if (!robustConfigSynced && nav.controller_type) {
+        const ctrlSel = container.querySelector("#navRobustCtrlSelect");
+        const routeSel = container.querySelector("#navRobustRouteSelect");
+        const cbfChk = container.querySelector("#navRobustCbfChk");
+        const recChk = container.querySelector("#navRobustRecChk");
+        if (ctrlSel) ctrlSel.value = nav.controller_type;
+        if (routeSel && nav.routing_mode) routeSel.value = nav.routing_mode;
+        if (cbfChk && typeof nav.predictive_dynamic_cbf === "boolean") cbfChk.checked = nav.predictive_dynamic_cbf;
+        if (recChk && typeof nav.recovery_enabled === "boolean") recChk.checked = nav.recovery_enabled;
+        robustConfigSynced = true;
+      }
+
       if (nav.goal_map && !isDraggingGoal) {
         goalPose = {
           x: Number(nav.goal_map.x) || 0,
@@ -2784,7 +3796,12 @@ export function initNavigationTab(container) {
     },
     destroy() {
       stopHold();
+      stopJoystick(false);
+      clearInterval(gamepadPollTimer);
       stopAnimLoop();
+      cleanupTb1();
+      cleanupTb2();
+      if (stageEl) stageEl.removeEventListener("contentvisibilityautostatechange", onStageCvChange);
       if (mapResizeObserver) mapResizeObserver.disconnect();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onWindowBlur);

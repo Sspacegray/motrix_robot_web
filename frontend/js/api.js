@@ -299,6 +299,49 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/spin`, { active });
   }
 
+  // Robust-Nav P0+P1: Straight + Cubic Bezier Road Network, Semantic Zones, ESDF Audit & Sim Preview
+  getRoadNetwork(mapId) {
+    const q = new URLSearchParams({ map_id: mapId || "fast_slam_20260914" });
+    return this.get(`/api/navigation/road-network?${q.toString()}`);
+  }
+
+  saveRoadNetwork(mapId, data) {
+    return this.put(`/api/navigation/road-network/${encodeURIComponent(mapId)}`, data);
+  }
+
+  auditRoadNetwork(mapId, body = {}) {
+    return this.post(`/api/navigation/road-network/${encodeURIComponent(mapId)}/audit`, body);
+  }
+
+  autoCenterRoadNetwork(mapId, body = {}) {
+    return this.post(`/api/navigation/road-network/${encodeURIComponent(mapId)}/auto-center`, body);
+  }
+
+  loadRoadNetworkPreset(mapId) {
+    return this.post(`/api/navigation/road-network/${encodeURIComponent(mapId)}/load-preset`, {});
+  }
+
+  getNavZones(mapId) {
+    const q = new URLSearchParams({ map_id: mapId || "fast_slam_20260914" });
+    return this.get(`/api/navigation/zones?${q.toString()}`);
+  }
+
+  saveNavZones(mapId, zones) {
+    return this.put(`/api/navigation/zones/${encodeURIComponent(mapId)}`, { zones });
+  }
+
+  exportRobustNavYaml(mapId) {
+    return this.get(`/api/navigation/export-yaml/${encodeURIComponent(mapId)}`);
+  }
+
+  setRobustNavConfig(payload) {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/robust-config`, payload);
+  }
+
+  runRobustNavSim(payload) {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/robust-sim`, payload);
+  }
+
   // Perception
   controlPerception(action, payload = {}) {
     return this.post(`/api/robots/${this.currentRobotId}/perception/${action}`, payload);
