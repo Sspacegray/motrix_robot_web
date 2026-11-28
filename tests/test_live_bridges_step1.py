@@ -337,6 +337,12 @@ def test_ros2_bridge_robust_nav_status_and_control_service_dispatch():
         "in_speed_zone": True,
         "mppi_rollout": [[0.0, 0.0], [0.5, 0.1], [1.0, 0.2]],
         "tracked_obstacles": [{"id": 7, "x": 2.1, "y": -0.3, "vx": -1.1, "vy": 0.0, "radius_m": 0.28, "is_moving": True}],
+        "enhancement_preset": "recommended_v1.1",
+        "stage1_quad_esdf": True,
+        "stage2_lookahead_mpc": False,
+        "stage3_rog_frontend": True,
+        "rog_obstacle_cells": 148,
+        "rog_update_ms": 0.382,
     }
     conn._handle_ros_message("/robust_nav/status", {"data": json.dumps(status_payload)})
     obs = conn.get_observation()
@@ -347,14 +353,23 @@ def test_ros2_bridge_robust_nav_status_and_control_service_dispatch():
     assert obs.navigation.in_speed_zone is True
     assert len(obs.navigation.mppi_rollout) == 3
     assert obs.navigation.tracked_obstacles[0]["id"] == 7
+    assert obs.navigation.enhancement_preset == "recommended_v1.1"
+    assert obs.navigation.rog_obstacle_cells == 148
+    assert abs(obs.navigation.rog_update_ms - 0.382) < 1e-3
 
-    # 2. Outbound /robust_nav/control service calls enqueue cleanly when connected
+    # 2. Outbound /robust_nav/control & /robust_slam/control service calls enqueue cleanly when connected
     loop = asyncio.new_event_loop()
     try:
         conn._loop = loop
-        conn._outbox = asyncio.Queue(maxsize=32)
+        conn._outbox = asyncio.Queue(maxsize=64)
         conn._connected = True
-        conn.set_robust_nav_config(controller_type="mpc", routing_mode="ROADMAP_HYBRID")
+        conn.set_robust_nav_config(
+            controller_type="mpc",
+            routing_mode="ROADMAP_HYBRID",
+            enhancement_preset="agile_all4_v1.1",
+            subscan_batch_count=4,
+        )
+        conn.set_robust_nav_config(stage2_lookahead_mpc=False)  # triggers custom per-stage calls
         conn.push_robust_nav_assets(road_network_yaml="map_frame: map\n", zones_yaml="zones: []\n")
         conn.clear_global_costmap()
         conn.safe_stop("test")
@@ -363,12 +378,22 @@ def test_ros2_bridge_robust_nav_status_and_control_service_dispatch():
         items = []
         while not conn._outbox.empty():
             items.append(conn._outbox.get_nowait())
-        srv_cmds = [it["args"]["command"] for it in items if it.get("op") == "call_service" and it.get("service") == "/robust_nav/control"]
+        nav_calls = [it["args"] for it in items if it.get("op") == "call_service" and it.get("service") == "/robust_nav/control"]
+        slam_calls = [it["args"] for it in items if it.get("op") == "call_service" and it.get("service") == "/robust_slam/control"]
+        srv_cmds = [a["command"] for a in nav_calls]
+        slam_cmds = [a["command"] for a in slam_calls]
+        assert all("argument" in a for a in nav_calls + slam_calls)
         assert "set_controller" in srv_cmds
         assert "set_routing_mode" in srv_cmds
+        assert "set_preset" in srv_cmds
+        assert "set_stage2" in srv_cmds
         assert "load_road_network_yaml" in srv_cmds
         assert "load_zones_yaml" in srv_cmds
         assert "clear_costmap" in srv_cmds
         assert "stop" in srv_cmds
+        assert "set_lio_preset" in slam_cmds
+        assert "set_adaptive_wheel_cov" in slam_cmds
+        assert "set_subscan_batch" in slam_cmds
+        assert "set_subscan_batches" in slam_cmds
     finally:
         loop.close()

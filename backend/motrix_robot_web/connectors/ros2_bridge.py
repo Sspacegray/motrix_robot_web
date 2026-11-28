@@ -27,7 +27,7 @@ from ..schemas import (
     RobotDescriptor,
     Ros2BridgeConfig,
 )
-from .base import RobotConnector
+from .base import RobotConnector, apply_tech_report_preset_to_nav
 
 
 def _quat_to_yaw(qx: float, qy: float, qz: float, qw: float) -> float:
@@ -493,6 +493,23 @@ class Ros2BridgeConnector(RobotConnector):
             self._nav.mppi_rollout = rollout
         if isinstance(st.get("tracked_obstacles"), list):
             self._nav.tracked_obstacles = [ob for ob in st["tracked_obstacles"][:24] if isinstance(ob, dict)]
+        if st.get("enhancement_preset") in ("baseline_v1.0", "recommended_v1.1", "agile_all4_v1.1", "custom"):
+            self._nav.enhancement_preset = st["enhancement_preset"]
+        if "stage1_quad_esdf" in st:
+            self._nav.stage1_quad_esdf = bool(st["stage1_quad_esdf"])
+        if "stage2_lookahead_mpc" in st:
+            self._nav.stage2_lookahead_mpc = bool(st["stage2_lookahead_mpc"])
+        if "stage3_rog_frontend" in st:
+            self._nav.stage3_rog_frontend = bool(st["stage3_rog_frontend"])
+        if "rog_obstacle_cells" in st:
+            try:
+                self._nav.rog_obstacle_cells = max(0, int(st["rog_obstacle_cells"]))
+            except (TypeError, ValueError):
+                pass
+        if "rog_update_ms" in st:
+            v = _finite_float(st["rog_update_ms"])
+            if v is not None:
+                self._nav.rog_update_ms = round(max(0.0, v), 3)
 
     def _measure_hz(self, hits: deque[float], now: float) -> float:
         recent = [t for t in hits if now - t <= 3.0]
@@ -720,6 +737,13 @@ class Ros2BridgeConnector(RobotConnector):
         routing_mode: str | None = None,
         predictive_dynamic_cbf: bool | None = None,
         recovery_enabled: bool | None = None,
+        enhancement_preset: str | None = None,
+        stage1_quad_esdf: bool | None = None,
+        stage2_lookahead_mpc: bool | None = None,
+        stage3_rog_frontend: bool | None = None,
+        stage4a_adaptive_wheel: bool | None = None,
+        stage4b_subscan_batch: bool | None = None,
+        subscan_batch_count: int | None = None,
     ) -> dict[str, Any]:
         self._require_writable("set_robust_nav_config")
         if controller_type in ("mppi", "mpc", "pure_pursuit_ff"):
@@ -728,7 +752,7 @@ class Ros2BridgeConnector(RobotConnector):
                 self._enqueue_service_call(
                     "/robust_nav/control",
                     "robust_nav_ros2/srv/NavControl",
-                    {"command": "set_controller", "arg": controller_type},
+                    {"command": "set_controller", "argument": controller_type},
                 )
         if routing_mode in ("FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"):
             self._nav.routing_mode = routing_mode  # type: ignore[assignment]
@@ -736,18 +760,99 @@ class Ros2BridgeConnector(RobotConnector):
                 self._enqueue_service_call(
                     "/robust_nav/control",
                     "robust_nav_ros2/srv/NavControl",
-                    {"command": "set_routing_mode", "arg": routing_mode},
+                    {"command": "set_routing_mode", "argument": routing_mode},
                 )
         if predictive_dynamic_cbf is not None:
             self._nav.predictive_dynamic_cbf = bool(predictive_dynamic_cbf)
         if recovery_enabled is not None:
             self._nav.recovery_enabled = bool(recovery_enabled)
+
+        stage_touched = any(
+            v is not None
+            for v in (
+                enhancement_preset,
+                stage1_quad_esdf,
+                stage2_lookahead_mpc,
+                stage3_rog_frontend,
+                stage4a_adaptive_wheel,
+                stage4b_subscan_batch,
+                subscan_batch_count,
+            )
+        )
+        if stage_touched:
+            resolved_preset = apply_tech_report_preset_to_nav(
+                self._nav,
+                enhancement_preset=enhancement_preset,
+                stage1_quad_esdf=stage1_quad_esdf,
+                stage2_lookahead_mpc=stage2_lookahead_mpc,
+                stage3_rog_frontend=stage3_rog_frontend,
+                stage4a_adaptive_wheel=stage4a_adaptive_wheel,
+                stage4b_subscan_batch=stage4b_subscan_batch,
+                subscan_batch_count=subscan_batch_count,
+            )
+            if self._connected:
+                if resolved_preset in ("baseline_v1.0", "recommended_v1.1", "agile_all4_v1.1"):
+                    self._enqueue_service_call(
+                        "/robust_nav/control",
+                        "robust_nav_ros2/srv/NavControl",
+                        {"command": "set_preset", "argument": resolved_preset},
+                    )
+                    self._enqueue_service_call(
+                        "/robust_slam/control",
+                        "robust_slam_ros2/srv/SlamControl",
+                        {"command": "set_lio_preset", "argument": resolved_preset},
+                    )
+                else:
+                    self._enqueue_service_call(
+                        "/robust_nav/control",
+                        "robust_nav_ros2/srv/NavControl",
+                        {"command": "set_stage1", "argument": "true" if self._nav.stage1_quad_esdf else "false"},
+                    )
+                    self._enqueue_service_call(
+                        "/robust_nav/control",
+                        "robust_nav_ros2/srv/NavControl",
+                        {"command": "set_stage2", "argument": "true" if self._nav.stage2_lookahead_mpc else "false"},
+                    )
+                    self._enqueue_service_call(
+                        "/robust_nav/control",
+                        "robust_nav_ros2/srv/NavControl",
+                        {"command": "set_stage3", "argument": "true" if self._nav.stage3_rog_frontend else "false"},
+                    )
+                    self._enqueue_service_call(
+                        "/robust_slam/control",
+                        "robust_slam_ros2/srv/SlamControl",
+                        {
+                            "command": "set_adaptive_wheel_cov",
+                            "argument": "true" if self._nav.stage4a_adaptive_wheel else "false",
+                        },
+                    )
+                    self._enqueue_service_call(
+                        "/robust_slam/control",
+                        "robust_slam_ros2/srv/SlamControl",
+                        {
+                            "command": "set_subscan_batch",
+                            "argument": "true" if self._nav.stage4b_subscan_batch else "false",
+                        },
+                    )
+                if subscan_batch_count is not None:
+                    self._enqueue_service_call(
+                        "/robust_slam/control",
+                        "robust_slam_ros2/srv/SlamControl",
+                        {"command": "set_subscan_batches", "argument": str(self._nav.subscan_batch_count)},
+                    )
         return {
             "ok": True,
             "controller_type": self._nav.controller_type,
             "routing_mode": self._nav.routing_mode,
             "predictive_dynamic_cbf": self._nav.predictive_dynamic_cbf,
             "recovery_enabled": self._nav.recovery_enabled,
+            "enhancement_preset": self._nav.enhancement_preset,
+            "stage1_quad_esdf": self._nav.stage1_quad_esdf,
+            "stage2_lookahead_mpc": self._nav.stage2_lookahead_mpc,
+            "stage3_rog_frontend": self._nav.stage3_rog_frontend,
+            "stage4a_adaptive_wheel": self._nav.stage4a_adaptive_wheel,
+            "stage4b_subscan_batch": self._nav.stage4b_subscan_batch,
+            "subscan_batch_count": self._nav.subscan_batch_count,
             "ros_dispatched": self._connected,
         }
 
@@ -762,14 +867,14 @@ class Ros2BridgeConnector(RobotConnector):
             self._enqueue_service_call(
                 "/robust_nav/control",
                 "robust_nav_ros2/srv/NavControl",
-                {"command": "load_road_network_yaml", "arg": road_network_yaml},
+                {"command": "load_road_network_yaml", "argument": road_network_yaml},
             )
             dispatched.append("road_network_yaml")
         if zones_yaml:
             self._enqueue_service_call(
                 "/robust_nav/control",
                 "robust_nav_ros2/srv/NavControl",
-                {"command": "load_zones_yaml", "arg": zones_yaml},
+                {"command": "load_zones_yaml", "argument": zones_yaml},
             )
             dispatched.append("zones_yaml")
         return {"ok": True, "dispatched": dispatched, "service": "/robust_nav/control"}
@@ -779,7 +884,7 @@ class Ros2BridgeConnector(RobotConnector):
         self._enqueue_service_call(
             "/robust_nav/control",
             "robust_nav_ros2/srv/NavControl",
-            {"command": "clear_costmap", "arg": ""},
+            {"command": "clear_costmap", "argument": ""},
         )
         return {"ok": True, "service": "/robust_nav/control"}
 
@@ -869,7 +974,7 @@ class Ros2BridgeConnector(RobotConnector):
                 self._enqueue_service_call(
                     "/robust_nav/control",
                     "robust_nav_ros2/srv/NavControl",
-                    {"command": "stop", "arg": reason},
+                    {"command": "stop", "argument": reason},
                 )
             except Exception:
                 pass

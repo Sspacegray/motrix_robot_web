@@ -282,6 +282,41 @@ export function initNavigationTab(container) {
               <span>L1/L2/L3 分级自恢复</span>
             </label>
           </div>
+          <!-- Tech-Report v1.1 Stages 1-4 A/B Preset & Per-Stage Toggle Panel -->
+          <div style="margin-bottom:10px; padding:8px 10px; border-radius:var(--radius-sm); background:var(--bg-subtle); border:1px solid var(--border); font-size:11px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px;">
+              <span style="font-weight:600; color:var(--text);">v1.1 算法迭代 A/B 预设</span>
+              <span class="badge badge-passed" id="navTechPresetBadge" style="font-size:10px; padding:2px 6px;">v1.1 推荐 (S1+S3+S4A)</span>
+            </div>
+            <select id="navTechPresetSelect" class="select-clean" style="width:100%; font-size:11px; padding:4px 6px; margin-bottom:6px;">
+              <option value="recommended_v1.1" selected>推荐 v1.1 (S1 二次ESDF + S3 ROG-Lite + S4A 轮速自适应)</option>
+              <option value="baseline_v1.0">基线 v1.0 (全关 · 原始对照基线)</option>
+              <option value="agile_all4_v1.1">高动态全开 v1.1 (S1 + S2 10Hz前瞻MPC + S3 + S4B 40Hz分批)</option>
+              <option value="custom">自定义阶段组合</option>
+            </select>
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px 8px;">
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="Stage 1: 3x3 C1 二次 B 样条 ESDF + 两阶段无切向梯度 L-BFGS">
+                <input type="checkbox" id="navStage1Chk" checked style="accent-color:var(--accent);">
+                <span>S1 二次ESDF+两阶段</span>
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="Stage 2: 10Hz 前瞻重规划拼接 + 窄道自适应法向 SE(2) MPC">
+                <input type="checkbox" id="navStage2Chk" style="accent-color:var(--accent);">
+                <span>S2 10Hz前瞻+MPC</span>
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="Stage 3: ROG-Lite 高程差+密度滑窗遗忘无先验前端">
+                <input type="checkbox" id="navStage3Chk" checked style="accent-color:var(--accent);">
+                <span>S3 ROG无先验前端</span>
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="Stage 4A: Batch-LIWO 轮速残差自适应协方差膨胀">
+                <input type="checkbox" id="navStage4aChk" checked style="accent-color:var(--accent);">
+                <span>S4A 轮速自适应协方差</span>
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer; grid-column:1 / -1;" title="Stage 4B: 帧内按时间戳 4 分批 40Hz 高频 I-ESKF 里程计输出">
+                <input type="checkbox" id="navStage4bChk" style="accent-color:var(--accent);">
+                <span>S4B 40Hz 帧内分批 I-ESKF (B=4)</span>
+              </label>
+            </div>
+          </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button type="button" class="btn btn-sm btn-primary" id="navRunRobustSimBtn" style="flex:1;" title="免 Lease 只读运行 P0+P1 闭环仿真并叠加 MPPI 预测扇形与迎面行人避让轨迹">P0+P1 闭环仿真预演</button>
             <button type="button" class="btn btn-sm" id="navApplyRobustCfgBtn" title="下发实机控制器与路由模式（需 Lease 授权）">应用实机参数</button>
@@ -1961,19 +1996,89 @@ export function initNavigationTab(container) {
     }
   });
 
+  const TECH_PRESET_MAP = {
+    baseline_v1_0: { key: "baseline_v1.0", s1: false, s2: false, s3: false, s4a: false, s4b: false, label: "v1.0 基线对照", cls: "badge-idle" },
+    recommended_v1_1: { key: "recommended_v1.1", s1: true, s2: false, s3: true, s4a: true, s4b: false, label: "v1.1 推荐 (S1+S3+S4A)", cls: "badge-passed" },
+    agile_all4_v1_1: { key: "agile_all4_v1.1", s1: true, s2: true, s3: true, s4a: true, s4b: true, label: "v1.1 全开 (S1~S4)", cls: "badge-info" },
+  };
+  const presetFromKey = (k) => Object.values(TECH_PRESET_MAP).find((p) => p.key === k) || null;
+  const detectPresetFromChecks = () => {
+    const s1 = Boolean(container.querySelector("#navStage1Chk")?.checked);
+    const s2 = Boolean(container.querySelector("#navStage2Chk")?.checked);
+    const s3 = Boolean(container.querySelector("#navStage3Chk")?.checked);
+    const s4a = Boolean(container.querySelector("#navStage4aChk")?.checked);
+    const s4b = Boolean(container.querySelector("#navStage4bChk")?.checked);
+    const hit = Object.values(TECH_PRESET_MAP).find((p) => p.s1 === s1 && p.s2 === s2 && p.s3 === s3 && p.s4a === s4a && p.s4b === s4b);
+    return hit ? hit.key : "custom";
+  };
+  const updateTechPresetBadge = (presetKey, rogCells = 0, rogMs = 0) => {
+    const badge = container.querySelector("#navTechPresetBadge");
+    if (!badge) return;
+    const hit = presetFromKey(presetKey);
+    const baseText = hit ? hit.label : "自定义阶段组合";
+    const rogSuffix = rogCells > 0 ? ` · ROG ${rogCells}格/${Number(rogMs || 0).toFixed(1)}ms` : "";
+    badge.textContent = `${baseText}${rogSuffix}`;
+    badge.className = `badge ${hit ? hit.cls : "badge-warn"}`;
+  };
+  const applyTechPresetToControls = (presetKey) => {
+    const hit = presetFromKey(presetKey);
+    if (!hit) return;
+    const s1El = container.querySelector("#navStage1Chk");
+    const s2El = container.querySelector("#navStage2Chk");
+    const s3El = container.querySelector("#navStage3Chk");
+    const s4aEl = container.querySelector("#navStage4aChk");
+    const s4bEl = container.querySelector("#navStage4bChk");
+    if (s1El) s1El.checked = hit.s1;
+    if (s2El) s2El.checked = hit.s2;
+    if (s3El) s3El.checked = hit.s3;
+    if (s4aEl) s4aEl.checked = hit.s4a;
+    if (s4bEl) s4bEl.checked = hit.s4b;
+    updateTechPresetBadge(hit.key);
+  };
+  container.querySelector("#navTechPresetSelect")?.addEventListener("change", (ev) => {
+    const v = ev.target?.value || "recommended_v1.1";
+    if (v !== "custom") applyTechPresetToControls(v);
+    else updateTechPresetBadge("custom");
+  });
+  ["#navStage1Chk", "#navStage2Chk", "#navStage3Chk", "#navStage4aChk", "#navStage4bChk"].forEach((sel) => {
+    container.querySelector(sel)?.addEventListener("change", () => {
+      const detected = detectPresetFromChecks();
+      const selEl = container.querySelector("#navTechPresetSelect");
+      if (selEl) selEl.value = detected;
+      updateTechPresetBadge(detected);
+    });
+  });
+
   container.querySelector("#navApplyRobustCfgBtn")?.addEventListener("click", async () => {
     const controller_type = container.querySelector("#navRobustCtrlSelect")?.value || "mppi";
     const routing_mode = container.querySelector("#navRobustRouteSelect")?.value || "ROADMAP_HYBRID";
     const predictive_dynamic_cbf = Boolean(container.querySelector("#navRobustCbfChk")?.checked);
     const recovery_enabled = Boolean(container.querySelector("#navRobustRecChk")?.checked);
+    const enhancement_preset = container.querySelector("#navTechPresetSelect")?.value || detectPresetFromChecks();
+    const stage1_quad_esdf = Boolean(container.querySelector("#navStage1Chk")?.checked);
+    const stage2_lookahead_mpc = Boolean(container.querySelector("#navStage2Chk")?.checked);
+    const stage3_rog_frontend = Boolean(container.querySelector("#navStage3Chk")?.checked);
+    const stage4a_adaptive_wheel = Boolean(container.querySelector("#navStage4aChk")?.checked);
+    const stage4b_subscan_batch = Boolean(container.querySelector("#navStage4bChk")?.checked);
     try {
-      await api.setRobustNavConfig({
+      const resp = await api.setRobustNavConfig({
         controller_type,
         routing_mode,
         predictive_dynamic_cbf,
         recovery_enabled,
+        enhancement_preset,
+        stage1_quad_esdf,
+        stage2_lookahead_mpc,
+        stage3_rog_frontend,
+        stage4a_adaptive_wheel,
+        stage4b_subscan_batch,
+        subscan_batch_count: stage4b_subscan_batch ? 4 : 1,
       });
-      notify(`已下发实机导航参数: ${controller_type.toUpperCase()} · ${routing_mode}`, "success");
+      const resolved = resp?.enhancement_preset || enhancement_preset;
+      const selEl = container.querySelector("#navTechPresetSelect");
+      if (selEl) selEl.value = resolved;
+      updateTechPresetBadge(resolved);
+      notify(`已下发实机导航参数: ${controller_type.toUpperCase()} · ${routing_mode} · ${resolved}`, "success");
     } catch (err) {
       notify(`下发导航参数被拒: ${err.message}`, "error");
     }
@@ -4157,11 +4262,26 @@ export function initNavigationTab(container) {
         const routeSel = container.querySelector("#navRobustRouteSelect");
         const cbfChk = container.querySelector("#navRobustCbfChk");
         const recChk = container.querySelector("#navRobustRecChk");
+        const presetSel = container.querySelector("#navTechPresetSelect");
+        const s1El = container.querySelector("#navStage1Chk");
+        const s2El = container.querySelector("#navStage2Chk");
+        const s3El = container.querySelector("#navStage3Chk");
+        const s4aEl = container.querySelector("#navStage4aChk");
+        const s4bEl = container.querySelector("#navStage4bChk");
         if (ctrlSel) ctrlSel.value = nav.controller_type;
         if (routeSel && nav.routing_mode) routeSel.value = nav.routing_mode;
         if (cbfChk && typeof nav.predictive_dynamic_cbf === "boolean") cbfChk.checked = nav.predictive_dynamic_cbf;
         if (recChk && typeof nav.recovery_enabled === "boolean") recChk.checked = nav.recovery_enabled;
+        if (s1El && typeof nav.stage1_quad_esdf === "boolean") s1El.checked = nav.stage1_quad_esdf;
+        if (s2El && typeof nav.stage2_lookahead_mpc === "boolean") s2El.checked = nav.stage2_lookahead_mpc;
+        if (s3El && typeof nav.stage3_rog_frontend === "boolean") s3El.checked = nav.stage3_rog_frontend;
+        if (s4aEl && typeof nav.stage4a_adaptive_wheel === "boolean") s4aEl.checked = nav.stage4a_adaptive_wheel;
+        if (s4bEl && typeof nav.stage4b_subscan_batch === "boolean") s4bEl.checked = nav.stage4b_subscan_batch;
+        if (presetSel && nav.enhancement_preset) presetSel.value = nav.enhancement_preset;
         robustConfigSynced = true;
+      }
+      if (nav.enhancement_preset) {
+        updateTechPresetBadge(nav.enhancement_preset, nav.rog_obstacle_cells || 0, nav.rog_update_ms || 0);
       }
 
       if (nav.goal_map && !isDraggingGoal) {

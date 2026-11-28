@@ -34,6 +34,16 @@ def generate_launch_description() -> LaunchDescription:
         default_value="false",
         description="Safe default: start armed-disabled until Web operator switches to NAVIGATION mode.",
     )
+    preset_arg = DeclareLaunchArgument(
+        "enhancement_preset",
+        default_value="recommended_v1.1",
+        description="Tech-report v1.1 preset: baseline_v1.0 | recommended_v1.1 (S1+S3) | agile_all4_v1.1 (S1+S2+S3).",
+    )
+    raw_cloud_arg = DeclareLaunchArgument(
+        "raw_lidar_cloud_topic",
+        default_value="/hdas/lidar_chassis_left",
+        description="Raw 3D LiDAR PointCloud2 topic fed to Stage-3 ROG-Lite sliding elevation frontend.",
+    )
 
     robust_nav_node = Node(
         package="robust_nav_ros2",
@@ -46,10 +56,12 @@ def generate_launch_description() -> LaunchDescription:
                 "map_frame": "map",
                 "map_topic": "/map",
                 "obstacle_cloud_topic": "/hdas/lidar_chassis_left",
+                "raw_lidar_cloud_topic": LaunchConfiguration("raw_lidar_cloud_topic"),
                 "cmd_vel_topic": "/cmd_vel",
                 "goal_topic": "/goal_pose",
                 "controller_type": "mppi",
                 "routing_mode": "ROADMAP_HYBRID",
+                "enhancement_preset": LaunchConfiguration("enhancement_preset"),
                 "road_network_yaml": LaunchConfiguration("road_network_yaml"),
                 "zones_yaml": LaunchConfiguration("zones_yaml"),
                 "initial_tmap_path": LaunchConfiguration("initial_tmap_path"),
@@ -89,6 +101,8 @@ def generate_launch_description() -> LaunchDescription:
             start_rosbridge_arg,
             rosbridge_port_arg,
             nav_output_arg,
+            preset_arg,
+            raw_cloud_arg,
             robust_nav_node,
             cmd_vel_bridge,
             rosbridge_node,

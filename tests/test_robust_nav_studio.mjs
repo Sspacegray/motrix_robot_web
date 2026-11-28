@@ -82,6 +82,9 @@ test("robust-nav-studio stays strictly pure with zero network/control imports an
   assert.match(navSrc, /navToolKeepoutBtn/);
   assert.match(navSrc, /navToolSpeedBtn/);
   assert.match(navSrc, /navRunRobustSimBtn/);
+  assert.match(navSrc, /navTechPresetSelect/);
+  assert.match(navSrc, /navStage1Chk/);
+  assert.match(navSrc, /navStage4bChk/);
   assert.match(navSrc, /navJoystickPad/);
   assert.match(navSrc, /contentvisibilityautostatechange/);
 

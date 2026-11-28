@@ -194,6 +194,16 @@ class NavigationState(BaseModel):
     tracked_obstacles: list[dict[str, Any]] = Field(default_factory=list)
     keepout_zones_count: int = 0
     speed_zones_count: int = 0
+    # Tech-Report v1.1 Stages 1-4 A/B preset & per-stage runtime state
+    enhancement_preset: Literal["baseline_v1.0", "recommended_v1.1", "agile_all4_v1.1", "custom"] = "recommended_v1.1"
+    stage1_quad_esdf: bool = True
+    stage2_lookahead_mpc: bool = False
+    stage3_rog_frontend: bool = True
+    stage4a_adaptive_wheel: bool = True
+    stage4b_subscan_batch: bool = False
+    subscan_batch_count: int = 4
+    rog_obstacle_cells: int = 0
+    rog_update_ms: float = 0.0
 
 
 class PerceptionState(BaseModel):
@@ -445,6 +455,13 @@ class RobustNavConfigRequest(BaseModel):
     routing_mode: Literal["FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"] | None = None
     predictive_dynamic_cbf: bool | None = None
     recovery_enabled: bool | None = None
+    enhancement_preset: Literal["baseline_v1.0", "recommended_v1.1", "agile_all4_v1.1", "custom"] | None = None
+    stage1_quad_esdf: bool | None = None
+    stage2_lookahead_mpc: bool | None = None
+    stage3_rog_frontend: bool | None = None
+    stage4a_adaptive_wheel: bool | None = None
+    stage4b_subscan_batch: bool | None = None
+    subscan_batch_count: int | None = Field(default=None, ge=1, le=10)
 
 
 class RobustNavSimRequest(BaseModel):

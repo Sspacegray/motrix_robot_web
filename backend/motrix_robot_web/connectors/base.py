@@ -6,6 +6,61 @@ from typing import Any
 from ..schemas import ObservationSnapshot, RobotDescriptor
 
 
+TECH_REPORT_PRESET_FLAGS: dict[str, tuple[bool, bool, bool, bool, bool]] = {
+    "baseline_v1.0": (False, False, False, False, False),
+    "recommended_v1.1": (True, False, True, True, False),
+    "agile_all4_v1.1": (True, True, True, True, True),
+}
+
+
+def apply_tech_report_preset_to_nav(
+    nav: Any,
+    *,
+    enhancement_preset: str | None = None,
+    stage1_quad_esdf: bool | None = None,
+    stage2_lookahead_mpc: bool | None = None,
+    stage3_rog_frontend: bool | None = None,
+    stage4a_adaptive_wheel: bool | None = None,
+    stage4b_subscan_batch: bool | None = None,
+    subscan_batch_count: int | None = None,
+) -> str:
+    """Apply preset defaults + optional per-stage overrides onto NavigationState and return canonical preset name."""
+    if enhancement_preset in TECH_REPORT_PRESET_FLAGS:
+        s1, s2, s3, s4a, s4b = TECH_REPORT_PRESET_FLAGS[enhancement_preset]
+        nav.stage1_quad_esdf = s1
+        nav.stage2_lookahead_mpc = s2
+        nav.stage3_rog_frontend = s3
+        nav.stage4a_adaptive_wheel = s4a
+        nav.stage4b_subscan_batch = s4b
+    if stage1_quad_esdf is not None:
+        nav.stage1_quad_esdf = bool(stage1_quad_esdf)
+    if stage2_lookahead_mpc is not None:
+        nav.stage2_lookahead_mpc = bool(stage2_lookahead_mpc)
+    if stage3_rog_frontend is not None:
+        nav.stage3_rog_frontend = bool(stage3_rog_frontend)
+    if stage4a_adaptive_wheel is not None:
+        nav.stage4a_adaptive_wheel = bool(stage4a_adaptive_wheel)
+    if stage4b_subscan_batch is not None:
+        nav.stage4b_subscan_batch = bool(stage4b_subscan_batch)
+    if subscan_batch_count is not None:
+        nav.subscan_batch_count = max(1, min(10, int(subscan_batch_count)))
+
+    cur = (
+        bool(nav.stage1_quad_esdf),
+        bool(nav.stage2_lookahead_mpc),
+        bool(nav.stage3_rog_frontend),
+        bool(nav.stage4a_adaptive_wheel),
+        bool(nav.stage4b_subscan_batch),
+    )
+    resolved = "custom"
+    for name, flags in TECH_REPORT_PRESET_FLAGS.items():
+        if cur == flags:
+            resolved = name
+            break
+    nav.enhancement_preset = resolved
+    return resolved
+
+
 class RobotConnector(ABC):
     """Unified high-level connector interface aligned to Edge Observation/Action Layout.
 
@@ -75,6 +130,13 @@ class RobotConnector(ABC):
         routing_mode: str | None = None,
         predictive_dynamic_cbf: bool | None = None,
         recovery_enabled: bool | None = None,
+        enhancement_preset: str | None = None,
+        stage1_quad_esdf: bool | None = None,
+        stage2_lookahead_mpc: bool | None = None,
+        stage3_rog_frontend: bool | None = None,
+        stage4a_adaptive_wheel: bool | None = None,
+        stage4b_subscan_batch: bool | None = None,
+        subscan_batch_count: int | None = None,
     ) -> dict[str, Any]:
         return {"ok": False, "message": "Robust-Nav config not supported by this connector."}
 

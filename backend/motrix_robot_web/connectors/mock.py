@@ -23,7 +23,7 @@ from ..schemas import (
     RobotCapabilities,
     RobotDescriptor,
 )
-from .base import RobotConnector
+from .base import RobotConnector, apply_tech_report_preset_to_nav
 from .r1pro_catalog import R1PRO_CODE_WORKFLOWS_CATALOG
 
 
@@ -981,6 +981,13 @@ class MockRobotConnector(RobotConnector):
         routing_mode: str | None = None,
         predictive_dynamic_cbf: bool | None = None,
         recovery_enabled: bool | None = None,
+        enhancement_preset: str | None = None,
+        stage1_quad_esdf: bool | None = None,
+        stage2_lookahead_mpc: bool | None = None,
+        stage3_rog_frontend: bool | None = None,
+        stage4a_adaptive_wheel: bool | None = None,
+        stage4b_subscan_batch: bool | None = None,
+        subscan_batch_count: int | None = None,
     ) -> dict[str, Any]:
         if not self.descriptor.capabilities.navigation:
             raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
@@ -992,12 +999,41 @@ class MockRobotConnector(RobotConnector):
             self._nav.predictive_dynamic_cbf = bool(predictive_dynamic_cbf)
         if recovery_enabled is not None:
             self._nav.recovery_enabled = bool(recovery_enabled)
+        if any(
+            v is not None
+            for v in (
+                enhancement_preset,
+                stage1_quad_esdf,
+                stage2_lookahead_mpc,
+                stage3_rog_frontend,
+                stage4a_adaptive_wheel,
+                stage4b_subscan_batch,
+                subscan_batch_count,
+            )
+        ):
+            apply_tech_report_preset_to_nav(
+                self._nav,
+                enhancement_preset=enhancement_preset,
+                stage1_quad_esdf=stage1_quad_esdf,
+                stage2_lookahead_mpc=stage2_lookahead_mpc,
+                stage3_rog_frontend=stage3_rog_frontend,
+                stage4a_adaptive_wheel=stage4a_adaptive_wheel,
+                stage4b_subscan_batch=stage4b_subscan_batch,
+                subscan_batch_count=subscan_batch_count,
+            )
         return {
             "accepted": True,
             "controller_type": self._nav.controller_type,
             "routing_mode": self._nav.routing_mode,
             "predictive_dynamic_cbf": self._nav.predictive_dynamic_cbf,
             "recovery_enabled": self._nav.recovery_enabled,
+            "enhancement_preset": self._nav.enhancement_preset,
+            "stage1_quad_esdf": self._nav.stage1_quad_esdf,
+            "stage2_lookahead_mpc": self._nav.stage2_lookahead_mpc,
+            "stage3_rog_frontend": self._nav.stage3_rog_frontend,
+            "stage4a_adaptive_wheel": self._nav.stage4a_adaptive_wheel,
+            "stage4b_subscan_batch": self._nav.stage4b_subscan_batch,
+            "subscan_batch_count": self._nav.subscan_batch_count,
         }
 
     def clear_global_costmap(self) -> dict[str, Any]:

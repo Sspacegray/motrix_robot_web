@@ -1282,6 +1282,13 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             routing_mode=req.routing_mode,
             predictive_dynamic_cbf=req.predictive_dynamic_cbf,
             recovery_enabled=req.recovery_enabled,
+            enhancement_preset=req.enhancement_preset,
+            stage1_quad_esdf=req.stage1_quad_esdf,
+            stage2_lookahead_mpc=req.stage2_lookahead_mpc,
+            stage3_rog_frontend=req.stage3_rog_frontend,
+            stage4a_adaptive_wheel=req.stage4a_adaptive_wheel,
+            stage4b_subscan_batch=req.stage4b_subscan_batch,
+            subscan_batch_count=req.subscan_batch_count,
         )
 
     @app.post("/api/robots/{robot_id}/navigation/sync-robust-assets")

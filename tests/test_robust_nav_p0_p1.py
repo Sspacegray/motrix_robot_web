@@ -227,3 +227,44 @@ def test_robust_config_enforces_lease_and_sim_preview_stays_readonly(tmp_path):
         assert nav["routing_mode"] == "ROADMAP_STRICT"
         assert nav["predictive_dynamic_cbf"] is True
         assert nav["recovery_enabled"] is True
+        # Default v1.1 recommended preset is active
+        assert nav["enhancement_preset"] == "recommended_v1.1"
+        assert nav["stage1_quad_esdf"] is True
+        assert nav["stage2_lookahead_mpc"] is False
+        assert nav["stage3_rog_frontend"] is True
+        assert nav["stage4a_adaptive_wheel"] is True
+        assert nav["stage4b_subscan_batch"] is False
+
+        # 4. Live A/B switching: baseline_v1.0 -> agile_all4_v1.1 -> custom override
+        r_base = client.post(
+            "/api/robots/r1pro-mock/navigation/robust-config",
+            json={"enhancement_preset": "baseline_v1.0"},
+        )
+        assert r_base.status_code == 200
+        bdata = r_base.json()
+        assert bdata["enhancement_preset"] == "baseline_v1.0"
+        assert bdata["stage1_quad_esdf"] is False
+        assert bdata["stage3_rog_frontend"] is False
+        assert bdata["stage4a_adaptive_wheel"] is False
+
+        r_all = client.post(
+            "/api/robots/r1pro-mock/navigation/robust-config",
+            json={"enhancement_preset": "agile_all4_v1.1", "subscan_batch_count": 4},
+        )
+        assert r_all.status_code == 200
+        adata = r_all.json()
+        assert adata["enhancement_preset"] == "agile_all4_v1.1"
+        assert adata["stage2_lookahead_mpc"] is True
+        assert adata["stage4b_subscan_batch"] is True
+        assert adata["subscan_batch_count"] == 4
+
+        r_custom = client.post(
+            "/api/robots/r1pro-mock/navigation/robust-config",
+            json={"stage2_lookahead_mpc": False, "stage4b_subscan_batch": True},
+        )
+        assert r_custom.status_code == 200
+        cdata = r_custom.json()
+        assert cdata["enhancement_preset"] == "custom"
+        assert cdata["stage1_quad_esdf"] is True
+        assert cdata["stage2_lookahead_mpc"] is False
+        assert cdata["stage4b_subscan_batch"] is True
