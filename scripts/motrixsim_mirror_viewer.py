@@ -264,9 +264,10 @@ class MirrorState:
     def request_scene_reload(self, next_scene: str) -> bool:
         if next_scene not in PBR_THEMES:
             return False
-        with self.lock:
+        with self.frame_cond:
             self.reload_scene = next_scene
-        self.stop_event.set()
+            self.stop_event.set()
+            self.frame_cond.notify_all()
         return True
 
     def status_dict(self) -> dict[str, Any]:
@@ -336,6 +337,7 @@ def _ws_thread_entry(state: MirrorState, ws_url: str, model_joint_names: set[str
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 
 def _start_mjpeg_server(state: MirrorState, host: str, port: int) -> _ReusableThreadingHTTPServer:
@@ -470,13 +472,18 @@ def _start_mjpeg_server(state: MirrorState, host: str, port: int) -> _ReusableTh
                 return
             if path == "/scene":
                 next_scene = str((body or {}).get("scene") or "light_oak")
-                ok = state.request_scene_reload(next_scene)
+                ok = next_scene in PBR_THEMES
                 resp = json.dumps({"ok": ok, "reloading": ok, "scene": next_scene}).encode("utf-8")
                 self.send_response(200 if ok else 400)
                 self._cors()
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
                 self.end_headers()
                 self.wfile.write(resp)
+                self.wfile.flush()
+                if ok:
+                    # Trigger reload slightly after HTTP 200 flushes so browser fetch never drops
+                    threading.Timer(0.06, state.request_scene_reload, args=(next_scene,)).start()
                 return
             self.send_response(404)
             self._cors()

@@ -1774,9 +1774,12 @@ export function initJointsTab(container) {
   let motrixStreamOpen = false;
 
   const motrixSimSceneSel = container.querySelector("#motrixSimSceneSelect");
+  let motrixSceneSwitching = false;
+  let motrixImgRetryCount = 0;
+  let motrixImgRetryTimer = null;
 
   async function refreshMotrixSimMeta() {
-    if (!motrixStreamOpen || !motrixStreamMeta) return;
+    if (!motrixStreamOpen || !motrixStreamMeta || motrixSceneSwitching) return;
     try {
       const r = await fetch(`${motrixSimBaseUrl}/status`);
       if (r.ok) {
@@ -1789,23 +1792,84 @@ export function initJointsTab(container) {
     }
   }
 
+  async function waitForMotrixSimReady(targetScene, timeoutMs = 18000) {
+    const t0 = performance.now();
+    // Wait briefly for old process to exit before polling new process
+    await new Promise((r) => setTimeout(r, 900));
+    while (performance.now() - t0 < timeoutMs) {
+      if (!container.isConnected) return false;
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
+      if (motrixStreamMeta) {
+        motrixStreamMeta.textContent = `正在切换场景至 ${targetScene}（重载 Vulkan PBR 中… ${elapsed}s）`;
+      }
+      try {
+        const r = await fetch(`${motrixSimBaseUrl}/status`, { cache: "no-store" });
+        if (r.ok) {
+          const st = await r.json();
+          if (st.scene === targetScene && Number(st.frames_rendered || 0) >= 1) {
+            return true;
+          }
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 450));
+    }
+    return false;
+  }
+
+  if (motrixStreamImg) {
+    motrixStreamImg.addEventListener("load", () => {
+      motrixImgRetryCount = 0;
+    });
+    motrixStreamImg.addEventListener("error", () => {
+      if (!motrixStreamOpen || motrixSceneSwitching || !container.isConnected) return;
+      if (motrixImgRetryCount >= 4) return;
+      motrixImgRetryCount += 1;
+      if (motrixImgRetryTimer) clearTimeout(motrixImgRetryTimer);
+      motrixImgRetryTimer = setTimeout(() => {
+        if (!motrixStreamOpen || motrixSceneSwitching || !container.isConnected) return;
+        motrixStreamImg.src = `${motrixSimBaseUrl}/stream.mjpeg?_t=${Date.now()}`;
+        refreshMotrixSimMeta();
+      }, 1400);
+    });
+  }
+
   motrixSimSceneSel?.addEventListener("change", async () => {
+    if (motrixSceneSwitching) return;
     const scene = motrixSimSceneSel.value;
-    if (motrixStreamMeta) motrixStreamMeta.textContent = `正在切换 MotrixSim PBR 场景至 ${scene}（约 2 秒）…`;
+    motrixSceneSwitching = true;
+    motrixSimSceneSel.disabled = true;
+    if (motrixImgRetryTimer) {
+      clearTimeout(motrixImgRetryTimer);
+      motrixImgRetryTimer = null;
+    }
+    // Close existing MJPEG stream first so :8098 shuts down and re-execs cleanly in <1ms
+    if (motrixStreamImg) motrixStreamImg.src = "";
+    if (motrixStreamMeta) motrixStreamMeta.textContent = `正在切换场景至 ${scene}（准备重载 Vulkan PBR）…`;
     try {
-      await fetch(`${motrixSimBaseUrl}/scene`, {
+      const resp = await fetch(`${motrixSimBaseUrl}/scene`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ scene }),
       });
-      setTimeout(() => {
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const ready = await waitForMotrixSimReady(scene, 18000);
+      motrixSceneSwitching = false;
+      motrixSimSceneSel.disabled = false;
+      if (ready) {
+        motrixImgRetryCount = 0;
         if (motrixStreamOpen && motrixStreamImg) {
           motrixStreamImg.src = `${motrixSimBaseUrl}/stream.mjpeg?_t=${Date.now()}`;
         }
         refreshMotrixSimMeta();
-      }, 2400);
+      } else {
+        notify(`场景 ${scene} 重载超时，请稍后重试`, "warning");
+        refreshMotrixSimMeta();
+      }
     } catch (err) {
+      motrixSceneSwitching = false;
+      motrixSimSceneSel.disabled = false;
       notify(`切换 MotrixSim 场景失败: ${err.message}`, "error");
+      refreshMotrixSimMeta();
     }
   });
 
