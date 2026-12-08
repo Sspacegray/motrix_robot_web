@@ -399,8 +399,8 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     markDirty();
   }
 
-  // Zero-reallocation 300k-point incremental GPU buffer for silky 60fps live Bag-SLAM growth!
-  const LIVE_MAX_PTS = 300000;
+  // Zero-reallocation 450k-point incremental GPU buffer for silky 60fps live Bag-SLAM growth!
+  const LIVE_MAX_PTS = 450000;
   let liveBufPos = null;
   let liveBufCol = null;
   let livePointsMesh = null;
@@ -552,7 +552,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     markDirty();
   }
 
-  function setOverlays({ pose, goal, path, waypoints = [], virtualWalls = [], activeNav = false } = {}) {
+  function setOverlays({ pose, goal, path, waypoints = [], virtualWalls = [], activeNav = false, slamTrajectory = false } = {}) {
     const floorZ = traversabilityGrid?.defaultFloorZ ?? 0.0;
     if (pose) {
       poseMark.position.set(pose.x || 0, pose.y || 0, (pose.z ?? floorZ) + 0.10);
@@ -569,6 +569,35 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     // 1. Rebuild glowing 3D elevated path ribbon + directional chevrons
     disposeGroup(pathGroup);
     if (Array.isArray(path) && path.length > 1) {
+      if (slamTrajectory) {
+        // Clean continuous 3D LIO trajectory polyline (zero jumping chevron cones!)
+        const linePts = [];
+        for (const pt of path) {
+          const vx = Number(pt[0]);
+          const vy = Number(pt[1]);
+          const vz = (pt.length >= 3 && Number.isFinite(pt[2]) ? Number(pt[2]) : floorZ) + 0.14;
+          if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
+          if (linePts.length === 0 || linePts[linePts.length - 1].distanceToSquared(new THREE.Vector3(vx, vy, vz)) > 0.015) {
+            linePts.push(new THREE.Vector3(vx, vy, vz));
+          }
+        }
+        if (linePts.length >= 2) {
+          const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+          const lineMat = new THREE.LineBasicMaterial({ color: 0xfb923c, transparent: true, opacity: 0.95 });
+          pathGroup.add(new THREE.Line(lineGeo, lineMat));
+          const xrayGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+          const xrayMat = new THREE.LineBasicMaterial({
+            color: 0x38bdf8,
+            transparent: true,
+            opacity: 0.45,
+            depthTest: false,
+            depthWrite: false,
+          });
+          const xrayLine = new THREE.Line(xrayGeo, xrayMat);
+          xrayLine.renderOrder = 6;
+          pathGroup.add(xrayLine);
+        }
+      } else {
       const vecs = [];
       for (const pt of path) {
         const vx = Number(pt[0]);
@@ -623,6 +652,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
           cone.quaternion.setFromUnitVectors(upAxis, tan);
           pathGroup.add(cone);
         }
+      }
       }
     }
 

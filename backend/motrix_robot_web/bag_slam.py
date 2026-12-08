@@ -1007,9 +1007,9 @@ class BagSlamEngine:
             return f"{stem}-map.pcd", encode_binary_pcd_xyz(pts)
         raise ValueError("尚未生成可下载的 3D 点云，请先运行 Bag 建图")
 
-    def get_live_cloud(self, max_points: int = 260000, since: int = 0, rev: int = -1) -> dict[str, Any]:
+    def get_live_cloud(self, max_points: int = 450000, since: int = 0, rev: int = -1) -> dict[str, Any]:
         """Return incremental delta ('append') or full ('replace') base64 Float32 3D point cloud + 3D trajectory."""
-        cap = max(1000, min(280000, int(max_points)))
+        cap = max(1000, min(480000, int(max_points)))
         since_idx = max(0, int(since))
         req_rev = int(rev)
         with self._lock:

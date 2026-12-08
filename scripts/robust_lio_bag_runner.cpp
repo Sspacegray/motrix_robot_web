@@ -245,7 +245,7 @@ inline int64_t packVoxelKey(int32_t ix, int32_t iy, int32_t iz) {
 
 // Append-only HdMapBuilder-style best-range voxel map for razor-sharp, zero-flicker 3D incremental streaming!
 struct BestRangeLiveMap {
-  static constexpr size_t kMaxLivePts = 260000;
+  static constexpr size_t kMaxLivePts = 450000;
   double voxel_m{0.07};
   double inv_v{1.0 / 0.07};
   double max_range_m{20.0};
@@ -809,7 +809,7 @@ int main(int argc, char** argv) {
   const double max_r2 = cfg.lio.max_range_m * cfg.lio.max_range_m;
 
   BestRangeLiveMap live_map;
-  live_map.init(std::max(0.06, voxel_res), std::min(20.0, cfg.lio.max_range_m));
+  live_map.init(std::max(0.08, voxel_res * 1.4), std::min(20.0, cfg.lio.max_range_m));
   std::vector<TrajPt> live_traj;
   live_traj.reserve(2048);
   std::vector<PointCloud> kf_ceil_clouds;

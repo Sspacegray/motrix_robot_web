@@ -1267,7 +1267,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
 
     @app.get("/api/navigation/bag-slam/cloud")
     def get_bag_slam_live_cloud(
-        max_points: int = Query(260000, ge=1000, le=280000),
+        max_points: int = Query(450000, ge=1000, le=480000),
         since: int = Query(0, ge=0),
         rev: int = Query(-1),
     ) -> dict[str, Any]:

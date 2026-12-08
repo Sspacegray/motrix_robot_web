@@ -820,7 +820,7 @@ export function initNavigationTab(container) {
   }
 
   function syncCloudOverlays() {
-    if (mapView !== "cloud3d") return;
+    if (mapView !== "cloud3d" || bagSlamLive3DActive) return;
     const isActiveNav = plannedPath && plannedPath.length > 1;
     let path3d = [];
     if (isActiveNav) {
@@ -4349,7 +4349,7 @@ export function initNavigationTab(container) {
     try {
       const reqSince = force ? 0 : bagLiveCursor;
       const reqRev = force ? -1 : bagLiveRev;
-      const data = await api.getBagSlamCloud({ maxPoints: 260000, since: reqSince, rev: reqRev });
+      const data = await api.getBagSlamCloud({ maxPoints: 450000, since: reqSince, rev: reqRev });
       if (!data) return;
 
       const mode = data.mode === "append" ? "append" : "replace";
@@ -4425,6 +4425,7 @@ export function initNavigationTab(container) {
         waypoints: [],
         virtualWalls: [],
         activeNav: true,
+        slamTrajectory: true,
       });
       if (bagFollowPoseCb?.checked && data.current_pose && data.state === "running") {
         cloudViewer.followPose(data.current_pose);
