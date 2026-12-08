@@ -880,8 +880,8 @@ class EdgeConnector(RobotConnector):
         with self._lock:
             prev_ts = self._motion_last_ts
             if prev_ts > 0 and (now - prev_ts) > 1e-3:
-                inst_hz = 1.0 / (now - prev_ts)
-                self._motion_hz = round(0.8 * self._motion_hz + 0.2 * inst_hz, 1) if self._motion_hz > 0 else round(inst_hz, 1)
+                inst_hz = min(60.0, 1.0 / (now - prev_ts))
+                self._motion_hz = round(0.94 * self._motion_hz + 0.06 * inst_hz, 1) if self._motion_hz > 0 else round(inst_hz, 1)
             self._motion_last_ts = now
             self._last_preview_ts = now
             self._observer_available = True
@@ -1106,8 +1106,10 @@ class EdgeConnector(RobotConnector):
     def get_observation(self) -> ObservationSnapshot:
         with self._lock:
             now = time.monotonic()
-            age = round(max(0.0, now - self._last_ok_ts), 3) if self._last_ok_ts > 0 else 999.0
-            fresh = self._connected and age < 4.0
+            latest_ts = max(self._last_ok_ts, self._motion_last_ts)
+            age = round(max(0.0, now - latest_ts), 3) if latest_ts > 0 else 999.0
+            health_age = max(0.0, now - self._last_ok_ts) if self._last_ok_ts > 0 else 999.0
+            fresh = self._connected and health_age < 4.0
             safe_stopped = self._safe_stopped
             ready = self._ready
             node_state = self._node_state

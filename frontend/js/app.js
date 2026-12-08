@@ -409,15 +409,45 @@ class MotphysRobotApp {
       }
     }
 
-    // 5. Update Connection & Age Indicator
+    // 5. Update Connection & Age Indicator (1Hz rolling-average display with tabular-nums to prevent flicker)
     const ageEl = document.querySelector("#headerConnAge");
     if (ageEl) {
-      if (obs.connected) {
-        ageEl.textContent = `${obs.feedback_age_ms || 18}ms · ${obs.measured_hz || 30}Hz`;
-        ageEl.style.color = "var(--success)";
-      } else {
-        ageEl.textContent = `断联 · ${obs.feedback_age_ms || 2400}ms`;
-        ageEl.style.color = "var(--danger)";
+      if (!ageEl.dataset.styled) {
+        ageEl.style.fontVariantNumeric = "tabular-nums";
+        ageEl.style.display = "inline-block";
+        ageEl.style.minWidth = "86px";
+        ageEl.style.textAlign = "right";
+        ageEl.dataset.styled = "1";
+      }
+      const rid = desc.id || "";
+      const connFlag = Boolean(obs.connected);
+      const nowMs = Date.now();
+      if (this._connStatRobot !== rid || this._connStatOnline !== connFlag) {
+        this._connStatRobot = rid;
+        this._connStatOnline = connFlag;
+        this._connStatLastRender = 0;
+        this._connAgeSamples = [];
+        this._connHzSamples = [];
+      }
+      if (Number.isFinite(obs.feedback_age_ms)) this._connAgeSamples.push(Number(obs.feedback_age_ms));
+      if (Number.isFinite(obs.measured_hz)) this._connHzSamples.push(Number(obs.measured_hz));
+      if (!this._connStatLastRender || nowMs - this._connStatLastRender >= 1000) {
+        this._connStatLastRender = nowMs;
+        const avgAge = this._connAgeSamples.length
+          ? Math.round(this._connAgeSamples.reduce((a, b) => a + b, 0) / this._connAgeSamples.length)
+          : Math.round(obs.feedback_age_ms || 18);
+        const avgHz = this._connHzSamples.length
+          ? Math.round(this._connHzSamples.reduce((a, b) => a + b, 0) / this._connHzSamples.length)
+          : Math.round(obs.measured_hz || 30);
+        this._connAgeSamples = [];
+        this._connHzSamples = [];
+        if (connFlag) {
+          ageEl.textContent = `${avgAge}ms · ${avgHz}Hz`;
+          ageEl.style.color = "var(--success)";
+        } else {
+          ageEl.textContent = `断联 · ${avgAge}ms`;
+          ageEl.style.color = "var(--danger)";
+        }
       }
     }
 
