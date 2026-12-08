@@ -1251,8 +1251,47 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         return ctx.bag_slam.resume()
 
     @app.post("/api/navigation/bag-slam/stop")
-    def stop_bag_slam() -> dict[str, Any]:
-        return ctx.bag_slam.stop()
+    def stop_bag_slam(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        # MotrixSim runs: default stop = graceful "finish mapping" (final PGO + HD map); {"hard": true} aborts.
+        return ctx.bag_slam.stop(hard=bool((body or {}).get("hard", False)))
+
+    # ---- Mode A + B: MotrixSim 1.0 live simulated mapping (same LIO runner, live cloud & save flow) ----
+
+    @app.get("/api/navigation/sim-slam/scenes")
+    def list_sim_slam_scenes(refresh: bool = Query(False)) -> dict[str, Any]:
+        return ctx.bag_slam.list_sim_scenes(force=refresh)
+
+    @app.post("/api/navigation/sim-slam/start")
+    def start_sim_slam(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ctx.bag_slam.start_sim(
+                scene=str(body.get("scene") or ""),
+                drive_mode=str(body.get("drive_mode") or "auto"),
+                speed=float(body.get("speed") or 2.0),
+                resolution=float(body.get("resolution") or 0.05),
+                max_time_s=float(body.get("max_time_s") or 900.0),
+                record_db3=bool(body.get("record_db3", True)),
+                auto_finish=bool(body.get("auto_finish", True)),
+                profile_path=str(body.get("profile_path") or "auto"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/navigation/sim-slam/drive-mode")
+    def set_sim_slam_drive_mode(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ctx.bag_slam.sim_set_drive_mode(str(body.get("mode") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/navigation/sim-slam/teleop")
+    def sim_slam_teleop(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ctx.bag_slam.sim_teleop(
+                float(body.get("vx") or 0.0), float(body.get("vy") or 0.0), float(body.get("wz") or 0.0)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/navigation/bag-slam/status")
     def get_bag_slam_status() -> dict[str, Any]:

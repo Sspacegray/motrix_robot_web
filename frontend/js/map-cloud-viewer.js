@@ -552,7 +552,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     markDirty();
   }
 
-  function setOverlays({ pose, goal, path, waypoints = [], virtualWalls = [], activeNav = false, slamTrajectory = false } = {}) {
+  function setOverlays({ pose, goal, path, waypoints = [], virtualWalls = [], activeNav = false, slamTrajectory = false, gtPath = null } = {}) {
     const floorZ = traversabilityGrid?.defaultFloorZ ?? 0.0;
     if (pose) {
       poseMark.position.set(pose.x || 0, pose.y || 0, (pose.z ?? floorZ) + 0.10);
@@ -596,6 +596,25 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
           const xrayLine = new THREE.Line(xrayGeo, xrayMat);
           xrayLine.renderOrder = 6;
           pathGroup.add(xrayLine);
+        }
+        // Optional simulator ground-truth trajectory (MotrixSim) drawn as a dashed white-green polyline
+        if (Array.isArray(gtPath) && gtPath.length > 1) {
+          const gtPts = [];
+          for (const pt of gtPath) {
+            const gx = Number(pt[0]);
+            const gy = Number(pt[1]);
+            if (!Number.isFinite(gx) || !Number.isFinite(gy)) continue;
+            const gz = (pt.length >= 3 && Number.isFinite(pt[2]) ? Number(pt[2]) : floorZ) + 0.18;
+            gtPts.push(new THREE.Vector3(gx, gy, gz));
+          }
+          if (gtPts.length >= 2) {
+            const gtGeo = new THREE.BufferGeometry().setFromPoints(gtPts);
+            const gtMat = new THREE.LineDashedMaterial({ color: 0xa7f3d0, dashSize: 0.35, gapSize: 0.18, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false });
+            const gtLine = new THREE.Line(gtGeo, gtMat);
+            gtLine.computeLineDistances();
+            gtLine.renderOrder = 7;
+            pathGroup.add(gtLine);
+          }
         }
       } else {
       const vecs = [];

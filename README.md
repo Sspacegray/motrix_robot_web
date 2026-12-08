@@ -1,7 +1,7 @@
 # Motphys Robot Web (`loop_control_web`) — 机器人高层控制、3D 数字孪生与感知建图统一平台
 
-> **当前基线（2026-12-08）**：`121` 条后端 API / WebSocket 路由 · `7` 大工作台 · `197` 项自动化回归测试全绿（`128 Python + 69 Node`）。  
-> 已完成 **R1 Pro `pc10`（67/67 路由）全功能替代**、**Piper 真机 `motrix-edge` 只读镜像联调（22 Hz 遥测 + 3 路真机相机 + 1.97 mm 手眼标定 3D 物体成像）**、**MotrixSim 720p Vulkan PBR 只读镜像**，以及 **原生 C++17 Robust-SLAM 15D ESKF LIO 实时 3D 增量 Bag 建图**。  
+> **当前基线（2026-12-08）**：`128` 条后端 API / WebSocket 路由 · `7` 大工作台 · `203` 项自动化回归测试全绿（`134 Python + 69 Node`）。  
+> 已完成 **R1 Pro `pc10`（67/67 路由）全功能替代**、**Piper 真机 `motrix-edge` 只读镜像联调（22 Hz 遥测 + 3 路真机相机 + 1.97 mm 手眼标定 3D 物体成像）**、**MotrixSim 720p Vulkan PBR 只读镜像**、**原生 C++17 Robust-SLAM 15D ESKF LIO 实时 3D 增量 Bag 建图**，以及 **MotrixSim 1.0 物理仿真实时建图（自主探索 / 手动遥控 + 真值 ATE + 同步录制 ROS 2 `.db3`）**。  
 > 详细进展对照与跨仓合入 `loop` / `motrix-edge` TodoList 见 [docs/PROGRESS_AND_TODOLIST_2026-12-08.md](docs/PROGRESS_AND_TODOLIST_2026-12-08.md)，历史基线与架构设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/LOO-1.md](docs/LOO-1.md)。
 
 整合 **`r1pro_web`**（视觉感知 / 原子动作 / 工作流 / 导航 / 6D 末端）、**`dex_web`**（3D URDF / Motrix 只读仿真镜像 / 逐电机联锁诊断 / 安全心跳）、**`piper_lelab`**（动态切模 / 6 步安全向导 / 离线回放评测 / 打标）以及 **Robust-SLAM 3D LIO** 能力，严格遵守高层/底层安全隔离红线，采用 **Motphys Loop** 设计体系。
@@ -29,7 +29,18 @@
   2. **Step 2 传感器与外参确认**：可视化确认/微调 LiDAR & 活动 IMU 话题、6-DoF 外参（`X/Y/Z` m + `R/P/Y` °）、IMU 加速度缩放（自动 / `9.81` / `1.0`）、最大量程与室内 Z 先验。
   3. **Step 3 Best-Range 实时 3D 增量生长与导出**：近距加权体素融合（`6 cm` 精细体素）+ `SLM2` 增量差量协议（`since/rev`）+ Three.js 预分配 **30 万点零闪烁 GPU 缓冲**，支持 **`0.5x ~ 8x` 动态变速**、**镜头跟随**、**藏顶棚**、回环 PGO 自动纠偏、**`⬇ 下载 PCD`** 与一键 **固化至自选地图**。
 
-### 5. R1 Pro 全功能工作台 & 通用机器人导入
+### 5. MotrixSim 1.0 物理仿真实时建图（模式 A 实时 LIO + 模式 B 录制 ROS 2 `.db3`）
+- **入口**：「地图导航 → 建图工作台」顶部切换 **`🧪 MotrixSim 1.0 仿真`**，选择场景、驾驶方式与倍速后点「开始建图」。与 Bag 回放共用同一套 3D 实时视口、PGO、`⬇ 下载 PCD` 与「固化至自选地图」流程。
+- **同一套 SLAM 内核**：[scripts/motrixsim_slam_sim_worker.py](scripts/motrixsim_slam_sim_worker.py) 在 MotrixSim 1.0 中以**无头物理仿真（不启动 RenderApp，0 GPU 显存）**运行 Galaxea R1 Pro + 仿真 Livox Mid-360（`msd.LidarSensor` 24 线 10 Hz）+ 200 Hz IMU（`msd.FrameSensor`），通过 `RSS1` 二进制流经 stdin 管道送入 `robust_lio_bag_runner -`（**与真机 Bag 完全相同的 C++17 LIO / 回环 / PGO / Best-Range 体素图**）。机器人外参、量程、自滤框全部来自外部配置 [config/slam_profiles/motrixsim_r1pro_mid360.yaml](config/slam_profiles/motrixsim_r1pro_mid360.yaml)，C++ 内零硬编码。
+- **5 个场景**：真实办公室数字孪生 `fast_slam_20260914`（默认）/ `r1pro_20260918`、NVIDIA Isaac 仓储工厂、地下车库 2F、车库 1F 大场景（来自 `motrixsim_slam_nav_lab`，可用 `MOTRIXSIM_LAB_ROOT` / `MOTRIXSIM_PYTHON` 覆盖）。
+- **两种驾驶方式**：
+  - **🧭 自主探索**：基于仿真 LiDAR 的在线占据栅格 + 前沿（Frontier）检测 + 净空加权 Dijkstra 规划 + 全向底盘路径跟随与墙面斥力，卡住自动拉黑目标；探索完成后**自动返航回起点触发回环**，再执行全局 PGO 并导出高精地图。
+  - **🎮 手动遥控**：键盘 `WASD/QE` 或面板方向键（按住行驶、松手 0.6 s 死人开关自动停车），带**防撞安全罩**；运行中按键**只驱动仿真、绝不下发真机底盘**，自主探索中按键即**人工接管**，可随时切回自主探索。
+- **真值精度评估**：驾驶仅使用仿真真值，地图与轨迹由 LIO **独立估计**；C++ 端实时计算 **ATE（均值 / RMSE / 最大 / 当前）** 与 **PGO 后关键帧 RMSE**，3D 视口叠加**真值虚线轨迹**与自主探索当前目标点。
+- **模式 B 同步录制**：勾选「同步录制 ROS 2 `.db3`」后，同一份传感器流写入标准 rosbag2 SQLite（`/sim/lidar_points` PointCloud2、`/sim/imu` Imu、`/sim/ground_truth` Odometry，纯 Python 零 ROS 依赖 [ros2_db3_writer.py](backend/motrix_robot_web/ros2_db3_writer.py)），保存至 `data/bags/`；完成后点「↻ 用此 Bag 回放复现」即可切到 Bag 回放调外参/倍速（自动匹配仿真 YAML 配置），回放结果与实时建图逐帧一致。
+- **新增接口**：`GET /api/navigation/sim-slam/scenes`、`POST /api/navigation/sim-slam/start`、`POST /api/navigation/sim-slam/drive-mode`、`POST /api/navigation/sim-slam/teleop`；`POST /api/navigation/bag-slam/stop` 在仿真模式下默认「结束并优化」，`{"hard": true}` 为立即中止。
+
+### 6. R1 Pro 全功能工作台 & 通用机器人导入
 - 完整 7 大模块：3D URDF 全息幽灵与 6D FK/IK 轨迹预演、多步工作流闭环到位与单步断点调试、2D/3D Robust-Nav 导航与贝塞尔路网编辑、4 路视觉与 `YOLO → Latch → FoundationPose` / `ArUco` 门禁、VLA/OpenPI 切模与离线曲线、逐电机诊断，以及标准 `.zip` URDF 资产包向导与 ROS 2 WebSocket 桥接。
 
 ---
@@ -121,13 +132,26 @@ g++ -O3 -std=c++17 \
 ```
 编译产物位于 `bin/robust_lio_bag_runner`（或通过环境变量 `ROBUST_LIO_RUNNER_BIN`、`ROBUST_SLAM_CONFIG_DIR` 指定路径），Web 后端会自动发现并在回放 LiDAR+IMU `.db3` 时自动启用。
 
+### 4. 命令行运行 MotrixSim 1.0 仿真建图（模式 A + B）
+```bash
+# 需要 MotrixSim 1.0 Python 环境（默认 /home/omah/Work/motrixsim_slam_nav_lab/.venv_1_0）
+RUN=/tmp/sim_slam_run && mkdir -p $RUN
+/home/omah/Work/motrixsim_slam_nav_lab/.venv_1_0/bin/python scripts/motrixsim_slam_sim_worker.py \
+    --scene office_0914 --drive auto --speed 16 --max-time 900 \
+    --out-dir $RUN --control-file $RUN/control.json --record-db3 $RUN/sim.db3 2> $RUN/worker.log \
+  | ./bin/robust_lio_bag_runner - $RUN \
+    --config config/slam_profiles/motrixsim_r1pro_mid360.yaml --voxel 0.05 --loop 1 --duration 900
+# 结果: $RUN/hd_map.pcd（PGO 高精地图）、$RUN/live_status.json（含 gt_ate_* 真值精度）、$RUN/sim.db3（可离线复现）
+# 列出场景: python scripts/motrixsim_slam_sim_worker.py --list-scenes
+```
+
 ---
 
 ## 运行测试
 
 ```bash
 cd motrix_robot_web
-.venv/bin/pytest -q          # 128 项后端 / 契约 / Bag-SLAM / Edge 回归测试
+.venv/bin/pytest -q          # 134 项后端 / 契约 / Bag-SLAM / MotrixSim 仿真建图 / Edge 回归测试
 node --test tests/*.mjs      # 69 项前端运动学 / 点云 / 导航 / 3D 物体成像测试
 ```
 

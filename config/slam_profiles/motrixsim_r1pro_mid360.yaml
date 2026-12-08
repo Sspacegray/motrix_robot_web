@@ -1,0 +1,56 @@
+# MotrixSim 1.0 Simulated Galaxea R1 Pro (Mid-360 chassis LiDAR + 200 Hz IMU) SLAM Profile
+# Used by the Web "MotrixSim 1.0 仿真建图" mode (live stdin stream) and for replaying recorded
+# simulated ROS 2 bags (/sim/lidar_points + /sim/imu). Extrinsics match the simulated
+# `mid360_body_site` mounted on `base_link` (identical to the calibrated real r1pro_mid360.yaml).
+# All robot parameters live here (external YAML) — never hardcoded in robust_lio_bag_runner.cpp.
+
+robust_slam_engine:
+  ros__parameters:
+    mode: "mapping"
+    use_2d_scan: false
+    lidar_topic: "/sim/lidar_points"
+    imu_topic: "/sim/imu"
+    base_frame: "base_link"
+
+    lidar2base_x: 0.15711
+    lidar2base_y: 0.26215
+    lidar2base_z: 0.29465
+    lidar2base_roll: 0.0
+    lidar2base_pitch: 0.0
+    lidar2base_yaw: 0.0
+
+    imu2base_x: 0.15711
+    imu2base_y: 0.26215
+    imu2base_z: 0.29465
+    imu2base_roll: 0.0
+    imu2base_pitch: 0.0
+    imu2base_yaw: 0.0
+
+    imu_acc_in_g: false               # MotrixSim FrameLinAcc outputs specific force in m/s^2
+    # Simulated swerve-chassis wheel encoders (50 Hz, 1% scale bias + noise) fused into the ESKF;
+    # keeps LIO robust in long smooth corridors / feature-poor areas exactly like the real R1 Pro.
+    enable_wheel_fusion: true
+    wheel_odom_topic: "/sim/wheel_odom"
+    enable_adaptive_wheel_cov: true
+    wheel_vel_noise_std: 0.05
+    wheel_yaw_rate_noise_std: 0.03
+    enable_deskew: true               # simulated Mid-360 scans are instantaneous (offset_time = 0)
+    lio_preset: "recommended_v1.1"
+
+    enable_self_filter: true
+    self_box_min_x: -0.50
+    self_box_min_y: -0.55
+    self_box_min_z: -0.10
+    self_box_max_x: 0.50
+    self_box_max_y: 0.55
+    self_box_max_z: 1.80
+    mode_3d_traversability: true
+    sensor_height: 0.295
+    min_range: 0.60
+    max_range: 30.0
+    max_traversable_slope_deg: 18.0
+
+    enable_backend_pgo: true
+    enable_loop_closure: true
+    enable_floor_z_prior: true        # flat indoor / single-deck simulated floors
+    loop_search_radius_m: 8.0

@@ -31,6 +31,8 @@ export function initNavigationTab(container) {
   let mapImage = null;
   let bagSlamLive3DActive = false;
   let pullBagSlamLive3DCloud = async () => {};
+  // MotrixSim keyboard router: returns true when a key was consumed by the simulator (never reaches the real chassis)
+  let simKeyRouter = (_e, _down) => false;
   let mapCatalog = [];
   let activeMap = {
     id: "fast_slam_20260914",
@@ -232,16 +234,21 @@ export function initNavigationTab(container) {
         <div class="card" style="margin-bottom:0; border-left:4px solid var(--accent);">
           <div class="card-header" style="margin-bottom:8px; padding-bottom:6px; flex-wrap:wrap; gap:8px;">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-              <span class="card-title" style="font-size:13px;">Bag 包回放建图 (Adjustable-Speed Bag SLAM)</span>
+              <span class="card-title" style="font-size:13px;">建图工作台 · Bag 回放 / MotrixSim 1.0 仿真</span>
               <span class="badge badge-no_result" id="bagSlamStateBadge">空闲</span>
+              <div style="display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden;" role="group" aria-label="建图数据源">
+                <button type="button" class="btn btn-sm slam-src-btn" data-src="bag" style="border:none; border-radius:0; padding:2px 8px; font-size:11px;" title="回放 ROS 2 .db3 / .pcd 数据建图">📦 Bag 回放</button>
+                <button type="button" class="btn btn-sm slam-src-btn" data-src="sim" style="border:none; border-left:1px solid var(--border); border-radius:0; padding:2px 8px; font-size:11px;" title="MotrixSim 1.0 物理仿真实时建图（Mid-360 + IMU 仿真，同一套 C++ LIO）">🧪 MotrixSim 1.0 仿真</button>
+              </div>
             </div>
             <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-              <span style="font-size:11px; color:var(--text-muted);">回放倍速:</span>
+              <span style="font-size:11px; color:var(--text-muted);" id="bagSpeedLabel">回放倍速:</span>
               <button type="button" class="btn btn-sm bag-speed-btn" data-speed="0.5" style="padding:2px 7px; font-size:11px;">0.5x</button>
               <button type="button" class="btn btn-sm bag-speed-btn" data-speed="1" style="padding:2px 7px; font-size:11px; background:var(--accent-light); color:var(--accent);">1x</button>
               <button type="button" class="btn btn-sm bag-speed-btn" data-speed="2" style="padding:2px 7px; font-size:11px;">2x</button>
               <button type="button" class="btn btn-sm bag-speed-btn" data-speed="4" style="padding:2px 7px; font-size:11px;">4x</button>
               <button type="button" class="btn btn-sm bag-speed-btn" data-speed="8" style="padding:2px 7px; font-size:11px;">8x</button>
+              <button type="button" class="btn btn-sm bag-speed-btn" data-speed="16" style="padding:2px 7px; font-size:11px;" title="不限速（仿真/回放按算力极限运行）">极速</button>
             </div>
           </div>
 
@@ -267,6 +274,48 @@ export function initNavigationTab(container) {
               <input type="checkbox" id="bagSlamFollowPose" checked>
               镜头跟随
             </label>
+          </div>
+
+          <!-- MotrixSim 1.0 simulated mapping (Mode A live LIO + Mode B .db3 recording) -->
+          <div id="simSlamPanel" hidden style="margin-bottom:8px; background:var(--bg-subtle); border:1px solid var(--border); border-left:3px solid #8b5cf6; border-radius:var(--radius-sm); padding:8px 10px; font-size:11px;">
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:6px;">
+              <label style="display:inline-flex; align-items:center; gap:4px;">仿真场景
+                <select id="simSlamSceneSel" class="select-clean" aria-label="选择 MotrixSim 1.0 仿真场景" style="min-width:240px; font-size:11px; padding:3px 6px;"><option value="">正在加载场景…</option></select>
+              </label>
+              <span style="color:var(--text-muted);">驾驶:</span>
+              <div style="display:inline-flex; border:1px solid var(--border); border-radius:6px; overflow:hidden;" role="group" aria-label="仿真驾驶模式">
+                <button type="button" class="btn btn-sm sim-drive-btn" data-drive="auto" style="border:none; border-radius:0; padding:2px 8px; font-size:11px;" title="前沿自主探索：自动选择未知区域边界、避障行驶，探索完成后返航触发回环">🧭 自主探索</button>
+                <button type="button" class="btn btn-sm sim-drive-btn" data-drive="manual" style="border:none; border-left:1px solid var(--border); border-radius:0; padding:2px 8px; font-size:11px;" title="键盘 WASD/QE 或下方方向键手动驾驶仿真 R1 Pro（带防撞安全罩）">🎮 手动遥控</button>
+              </div>
+              <label style="display:inline-flex; align-items:center; gap:4px;">最长仿真
+                <input type="number" id="simSlamMaxTime" value="900" min="30" max="3600" step="30" style="width:62px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px; font-family:var(--font-mono);">s
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="模式 B：把仿真 LiDAR/IMU/真值同步录制为标准 ROS 2 .db3，可在 Bag 回放中复现与调参">
+                <input type="checkbox" id="simSlamRecordDb3" checked> 同步录制 ROS 2 .db3（模式 B）
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="自主探索无剩余边界时自动返回起点、完成全局 PGO 并导出高精地图">
+                <input type="checkbox" id="simSlamAutoFinish" checked> 探索完成自动返航结束
+              </label>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span style="color:var(--text-muted);">仿真遥控:</span>
+              <button type="button" class="btn btn-sm sim-move-btn" data-key="q" style="padding:2px 8px; font-size:11px;" title="左转 (Q)">↺ Q</button>
+              <button type="button" class="btn btn-sm sim-move-btn" data-key="w" style="padding:2px 8px; font-size:11px;" title="前进 (W)">▲ W</button>
+              <button type="button" class="btn btn-sm sim-move-btn" data-key="e" style="padding:2px 8px; font-size:11px;" title="右转 (E)">↻ E</button>
+              <button type="button" class="btn btn-sm sim-move-btn" data-key="a" style="padding:2px 8px; font-size:11px;" title="左移 (A)">◀ A</button>
+              <button type="button" class="btn btn-sm sim-move-btn" data-key="s" style="padding:2px 8px; font-size:11px;" title="后退 (S)">▼ S</button>
+              <button type="button" class="btn btn-sm sim-move-btn" data-key="d" style="padding:2px 8px; font-size:11px;" title="右移 (D)">▶ D</button>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="仿真运行时键盘 WASD/QE 只驱动仿真机器人，绝不下发真机底盘">
+                <input type="checkbox" id="simSlamKeyboardCb" checked> 键盘驱动仿真（不下发真机）
+              </label>
+              <span class="badge badge-info" id="simSlamDriveBadge" style="margin-left:auto;">未运行</span>
+              <button type="button" class="btn btn-sm" id="btnSimSlamAbort" style="padding:2px 8px; font-size:11px;" title="立即中止仿真（不执行最终 PGO 优化与导出）">✕ 中止</button>
+            </div>
+            <div id="simSlamEnvText" style="margin-top:6px; color:var(--text-muted); font-family:var(--font-mono);">正在检测 MotrixSim 1.0 仿真环境…</div>
+            <div id="simSlamDb3Row" style="margin-top:6px; display:none; gap:8px; align-items:center; flex-wrap:wrap; font-family:var(--font-mono);">
+              <span id="simSlamDb3Text"></span>
+              <button type="button" class="btn btn-sm" id="btnSimSlamReplayDb3" style="padding:2px 8px; font-size:11px;" title="切换到 Bag 回放并选中刚录制的仿真 .db3（可调外参/倍速复现）">↻ 用此 Bag 回放复现</button>
+            </div>
           </div>
 
           <!-- Small-Point-SLAM style Step-2 Bag Summary & Editable Sensor/Extrinsics Card -->
@@ -4218,6 +4267,7 @@ export function initNavigationTab(container) {
   window.addEventListener("blur", onWindowBlur);
 
   const onKeyDown = (e) => {
+    if (container.classList.contains("active") && !["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName) && simKeyRouter(e, true)) return;
     if (!container.classList.contains("active") || !mapSupported) return;
     if (e.key === "Escape") {
       if (measureMode) {
@@ -4244,6 +4294,10 @@ export function initNavigationTab(container) {
     else if (key === "x") triggerChassis(0, 0, 0, 0.2);
   };
   window.addEventListener("keydown", onKeyDown);
+  const onKeyUpSim = (e) => {
+    simKeyRouter(e, false);
+  };
+  window.addEventListener("keyup", onKeyUpSim);
 
   async function refreshMapCatalog(robotId, preferredMapId = null) {
     mapCatalogLoadedFor = robotId;
@@ -4289,6 +4343,249 @@ export function initNavigationTab(container) {
   let bagSlamLastCloudPoll = 0;
   let bagLiveRev = -1;
   let bagLiveCursor = 0;
+
+  // ---- MotrixSim 1.0 simulated mapping (Mode A: live LIO, Mode B: .db3 recording) ----
+  const simPanel = container.querySelector("#simSlamPanel");
+  const simSceneSel = container.querySelector("#simSlamSceneSel");
+  const simEnvText = container.querySelector("#simSlamEnvText");
+  const simDriveBadge = container.querySelector("#simSlamDriveBadge");
+  const simKeyboardCb = container.querySelector("#simSlamKeyboardCb");
+  const simDb3Row = container.querySelector("#simSlamDb3Row");
+  const simDb3Text = container.querySelector("#simSlamDb3Text");
+  const simReplayBtn = container.querySelector("#btnSimSlamReplayDb3");
+  const slamSrcBtns = container.querySelectorAll(".slam-src-btn");
+  const simDriveBtns = container.querySelectorAll(".sim-drive-btn");
+  const bagOnlyEls = ["#bagSlamSourceSelect", "#bagSlamProfileSelect", "#btnBagSlamUpload", "#btnBagSlamRefresh", "#bagSlamSensorDetails"]
+    .map((sel) => container.querySelector(sel))
+    .filter(Boolean);
+  const SIM_PHASE_LABELS = {
+    loading: "加载场景…",
+    static_init: "静止初始化 IMU",
+    exploring: "🧭 自主探索中",
+    returning_home: "🏠 返航闭环",
+    done: "✅ 探索完成",
+    manual: "🎮 手动遥控",
+    finished: "仿真已结束",
+  };
+  const SIM_LIN = 0.5;
+  const SIM_ANG = 0.7;
+  let slamSrcMode = "bag";
+  let simDriveMode = "auto";
+  let simSceneInfo = null;
+  let simEngineActive = false;
+  let simRunState = "idle";
+  let simDb3Path = "";
+  const simHeld = new Set();
+  let simTeleopTimer = null;
+
+  const fmtCm = (m) => (m !== null && m !== undefined && m !== "" && Number.isFinite(Number(m)) && Number(m) >= 0 ? `${(Number(m) * 100).toFixed(1)}cm` : "--");
+  const hasMetric = (m) => m !== null && m !== undefined && m !== "" && Number.isFinite(Number(m)) && Number(m) >= 0;
+  const baseName = (p) => String(p || "").split("/").pop();
+
+  function setSlamSrcMode(mode) {
+    slamSrcMode = mode === "sim" ? "sim" : "bag";
+    slamSrcBtns.forEach((b) => {
+      const on = b.dataset.src === slamSrcMode;
+      b.style.background = on ? "var(--accent-light)" : "";
+      b.style.color = on ? "var(--accent)" : "";
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+    if (simPanel) simPanel.hidden = slamSrcMode !== "sim";
+    bagOnlyEls.forEach((el) => {
+      el.style.display = slamSrcMode === "sim" ? "none" : "";
+    });
+    const speedLbl = container.querySelector("#bagSpeedLabel");
+    if (speedLbl) speedLbl.textContent = slamSrcMode === "sim" ? "仿真倍速:" : "回放倍速:";
+    const stopBtn = container.querySelector("#btnBagSlamStop");
+    if (stopBtn) stopBtn.textContent = slamSrcMode === "sim" ? "■ 结束并优化" : "■ 停止";
+    if (bagPlaceholder && bagPlaceholder.style.display !== "none") {
+      bagPlaceholder.innerHTML = slamSrcMode === "sim"
+        ? "选择 MotrixSim 1.0 仿真场景与驾驶方式（自主探索 / 手动遥控）后点击「开始建图」：仿真 Mid-360 + IMU 实时送入同一套 C++ Robust-SLAM LIO，3D 点云增量生长，并与仿真真值实时对比 ATE。"
+        : "选择 ROS 2 <code>.db3</code> Bag 或 LiDAR <code>.pcd</code> 数据源并点击「开始建图」，运行过程中可随时切换 <code>0.5x ~ 8x</code> 倍速。";
+    }
+    if (slamSrcMode === "sim" && !simSceneInfo) refreshSimScenes();
+  }
+
+  function highlightSimDrive(mode) {
+    simDriveMode = mode === "manual" ? "manual" : "auto";
+    simDriveBtns.forEach((b) => {
+      const on = b.dataset.drive === simDriveMode;
+      b.style.background = on ? "var(--accent-light)" : "";
+      b.style.color = on ? "var(--accent)" : "";
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  async function refreshSimScenes(force = false) {
+    if (!simSceneSel) return;
+    try {
+      const info = await api.listSimSlamScenes(force);
+      simSceneInfo = info;
+      const scenes = Array.isArray(info?.scenes) ? info.scenes : [];
+      simSceneSel.innerHTML = scenes.length
+        ? scenes
+            .map((s) => `<option value="${escapeHtml(s.id)}" ${s.available ? "" : "disabled"} ${s.default ? "selected" : ""}>${escapeHtml(s.label)}${s.available ? "" : "（资源缺失）"}</option>`)
+            .join("")
+        : `<option value="">无可用仿真场景</option>`;
+      if (simEnvText) {
+        simEnvText.textContent = info?.available
+          ? `MotrixSim 1.0 就绪 · 无头物理仿真（0 显存）· Mid-360 24 线 10Hz + IMU 200Hz → C++ Robust-SLAM LIO · 配置 ${baseName(info.profile) || "--"} · 自主探索仅用仿真真值驾驶，地图与轨迹由 LIO 独立估计并实时对比真值 ATE`
+          : `MotrixSim 1.0 仿真建图不可用：${info?.reason || "环境未就绪"}`;
+      }
+    } catch (err) {
+      if (simEnvText) simEnvText.textContent = `MotrixSim 场景检测失败: ${err.message}`;
+    }
+  }
+
+  function simIsRunning() {
+    return simEngineActive && ["loading", "running", "paused"].includes(simRunState);
+  }
+
+  function simTeleopVector() {
+    let vx = 0;
+    let vy = 0;
+    let wz = 0;
+    if (simHeld.has("w")) vx += SIM_LIN;
+    if (simHeld.has("s")) vx -= SIM_LIN;
+    if (simHeld.has("a")) vy += SIM_LIN * 0.8;
+    if (simHeld.has("d")) vy -= SIM_LIN * 0.8;
+    if (simHeld.has("q")) wz += SIM_ANG;
+    if (simHeld.has("e")) wz -= SIM_ANG;
+    return [vx, vy, wz];
+  }
+
+  async function sendSimTeleop() {
+    if (!simIsRunning()) return;
+    const [vx, vy, wz] = simTeleopVector();
+    try {
+      const r = await api.simSlamTeleop(vx, vy, wz);
+      if (r?.takeover) {
+        highlightSimDrive("manual");
+        notify("已人工接管仿真机器人（自主探索暂停，可随时切回「自主探索」继续）", "info");
+      }
+    } catch (_) {}
+  }
+
+  function simKeyChange(key, down) {
+    if (down) {
+      if (simHeld.has(key)) return;
+      simHeld.add(key);
+    } else if (!simHeld.delete(key)) {
+      return;
+    }
+    sendSimTeleop();
+    if (simHeld.size > 0 && !simTeleopTimer) simTeleopTimer = setInterval(sendSimTeleop, 150);
+    if (simHeld.size === 0 && simTeleopTimer) {
+      clearInterval(simTeleopTimer);
+      simTeleopTimer = null;
+    }
+  }
+
+  function simReleaseAll() {
+    if (simHeld.size === 0 && !simTeleopTimer) return;
+    simHeld.clear();
+    if (simTeleopTimer) {
+      clearInterval(simTeleopTimer);
+      simTeleopTimer = null;
+    }
+    sendSimTeleop();
+  }
+
+  simKeyRouter = (e, down) => {
+    if (e === null) {
+      simReleaseAll();
+      return true;
+    }
+    if (!simIsRunning() || !simKeyboardCb?.checked) return false;
+    const k = String(e.key || "").toLowerCase();
+    if (!["w", "a", "s", "d", "q", "e"].includes(k)) return false;
+    e.preventDefault();
+    if (!(down && e.repeat)) simKeyChange(k, down);
+    return true;
+  };
+
+  container.querySelectorAll(".sim-move-btn").forEach((btn) => {
+    const k = btn.dataset.key;
+    btn.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      if (!simIsRunning()) {
+        notify("请先启动 MotrixSim 仿真建图", "info");
+        return;
+      }
+      simKeyChange(k, true);
+    });
+    ["pointerup", "pointerleave", "pointercancel"].forEach((evt) => btn.addEventListener(evt, () => simKeyChange(k, false)));
+  });
+
+  slamSrcBtns.forEach((b) => b.addEventListener("click", () => setSlamSrcMode(b.dataset.src)));
+  simDriveBtns.forEach((b) =>
+    b.addEventListener("click", async () => {
+      highlightSimDrive(b.dataset.drive);
+      if (simIsRunning()) {
+        try {
+          await api.setSimSlamDriveMode(simDriveMode);
+          notify(simDriveMode === "auto" ? "已切回自主探索：继续前往未知区域边界" : "已切换为手动遥控：按住 WASD/QE 或方向按钮驾驶", "info");
+        } catch (err) {
+          notify(`切换驾驶模式失败: ${err.message}`, "error");
+        }
+      }
+    })
+  );
+  container.querySelector("#btnSimSlamAbort")?.addEventListener("click", async () => {
+    try {
+      simReleaseAll();
+      renderBagSlamStatus(await api.stopBagSlam({ hard: true }));
+      stopBagSlamPoll();
+      notify("已中止 MotrixSim 仿真（未执行最终优化）", "info");
+    } catch (err) {
+      notify(`中止失败: ${err.message}`, "error");
+    }
+  });
+  simReplayBtn?.addEventListener("click", async () => {
+    if (!simDb3Path) return;
+    setSlamSrcMode("bag");
+    await refreshBagSources(simDb3Path);
+    notify(`已选中仿真录制 Bag ${baseName(simDb3Path)}，可调整外参/倍速后「开始建图」复现`, "success");
+  });
+
+  function renderSimStatus(st) {
+    const sim = st.sim || {};
+    const ate = st.gt_ate || null;
+    simEngineActive = true;
+    simRunState = st.state || "idle";
+    if (!simIsRunning()) simReleaseAll();
+    if (sim.drive_mode && sim.drive_mode !== simDriveMode && simIsRunning()) highlightSimDrive(sim.drive_mode);
+    if (simDriveBadge) {
+      const phase = st.state === "finalizing" ? "优化导出中…" : (SIM_PHASE_LABELS[sim.phase] || sim.phase || "--");
+      simDriveBadge.textContent = st.state === "paused" ? "⏸ 已暂停" : phase;
+    }
+    const db3 = sim.db3 || null;
+    if (simDb3Row) {
+      if (db3 && db3.path) {
+        simDb3Path = db3.path;
+        simDb3Row.style.display = "flex";
+        const ready = Boolean(db3.ready) && !simIsRunning() && st.state !== "finalizing";
+        if (simDb3Text) {
+          simDb3Text.textContent =
+            `${ready ? "✅ 已录制 ROS 2 Bag" : "● 正在录制 ROS 2 Bag"} ${baseName(db3.path)} · ${db3.size_mb ?? 0} MB` +
+            `${db3.messages ? ` · ${Number(db3.messages).toLocaleString()} 条消息` : ""}${db3.duration_s ? ` · ${db3.duration_s}s` : ""}`;
+        }
+        if (simReplayBtn) simReplayBtn.disabled = !ready;
+      } else {
+        simDb3Row.style.display = "none";
+      }
+    }
+    if (bagStatsText && st.state !== "error") {
+      const finalRmse = ate && hasMetric(ate.final_rmse_m) ? ` | PGO 后 RMSE=${fmtCm(ate.final_rmse_m)} (最大 ${fmtCm(ate.final_max_m)})` : "";
+      const ateTxt = ate ? ` | ATE 实时 RMSE=${fmtCm(ate.rmse_m)} (当前 ${fmtCm(ate.cur_m)} · 最大 ${fmtCm(ate.max_m)})${finalRmse}` : "";
+      bagStatsText.textContent =
+        `引擎=MotrixSim 1.0 → C++ Robust-SLAM LIO [${st.config_profile || "sim"}] | 场景=${sim.scene || "--"} | ` +
+        `仿真=${Number(sim.sim_time_s || 0).toFixed(1)}s (${Number(sim.rt_factor || 0).toFixed(2)}x 实时 · 设定 ${st.speed >= 16 ? "极速" : `${st.speed}x`}) | ` +
+        `关键帧=${st.keyframes || 0} | 回环=${st.loops || 0} | ${Number(st.median_ms || 0).toFixed(1)}ms/帧 | ` +
+        `里程 SLAM ${Number(st.path_m || 0).toFixed(1)}m / 真值 ${Number(sim.gt_path_m || 0).toFixed(1)}m${ateTxt} | ` +
+        `已探索 ${Number(sim.explored_m2 || 0).toFixed(0)}m² · 边界 ${sim.frontiers ?? 0} | 接触 ${sim.contacts ?? 0} | 3D点=${st.points_accumulated}`;
+    }
+  }
 
   function decodeB64ToUint8(b64) {
     if (!b64) return new Uint8Array(0);
@@ -4401,9 +4698,11 @@ export function initNavigationTab(container) {
         }
 
         bagLiveCursor = Number(data.total_count ?? (bagLiveCursor + data.count));
+        const engineLbl = data.engine === "motrixsim_lio" ? "MotrixSim 1.0 仿真 LIO" : data.engine === "robust_slam_lio" ? "Best-Range LIO" : "SLAM";
+        const ateHud = data.gt_ate && hasMetric(data.gt_ate.rmse_m) ? ` · ATE ${fmtCm(data.gt_ate.rmse_m)}` : "";
         const hudText =
-          `3D 实时建图 (${data.engine === "robust_slam_lio" ? "Best-Range LIO" : "SLAM"}) · ` +
-          `${(data.total_count || outCount).toLocaleString()} 体素点 · KFs ${data.keyframes || 0} · 回环 ${data.loops || 0}`;
+          `3D 实时建图 (${engineLbl}) · ` +
+          `${(data.total_count || outCount).toLocaleString()} 体素点 · KFs ${data.keyframes || 0} · 回环 ${data.loops || 0}${ateHud}`;
 
         cloudViewer.updateLiveCloud(positions, colors, {
           mode,
@@ -4418,14 +4717,18 @@ export function initNavigationTab(container) {
       }
 
       const traj = Array.isArray(data.trajectory) ? data.trajectory : [];
+      const simGoal = Array.isArray(data.sim_goal) && data.sim_goal.length >= 2 && ["running", "paused"].includes(data.state)
+        ? { x: Number(data.sim_goal[0]), y: Number(data.sim_goal[1]), yaw: 0 }
+        : null;
       cloudViewer.setOverlays({
         pose: data.current_pose || null,
-        goal: null,
+        goal: simGoal,
         path: traj,
         waypoints: [],
         virtualWalls: [],
         activeNav: true,
         slamTrajectory: true,
+        gtPath: Array.isArray(data.gt_trajectory) ? data.gt_trajectory : null,
       });
       if (bagFollowPoseCb?.checked && data.current_pose && data.state === "running") {
         cloudViewer.followPose(data.current_pose);
@@ -4483,8 +4786,8 @@ export function initNavigationTab(container) {
     if (!st) return;
     const s = st.state || "idle";
     if (bagStateBadge) {
-      const mapLbl = { idle: "空闲", loading: "解码中…", running: `建图中 ${st.speed}x`, paused: "已暂停", completed: "建图完成", error: "失败" };
-      const mapCls = { idle: "badge-no_result", loading: "badge-pending", running: "badge-running", paused: "badge-pending", completed: "badge-passed", error: "badge-failed" };
+      const mapLbl = { idle: "空闲", loading: "解码中…", running: `建图中 ${st.speed >= 16 ? "极速" : `${st.speed}x`}`, paused: "已暂停", finalizing: "PGO 优化导出中…", completed: "建图完成", error: "失败" };
+      const mapCls = { idle: "badge-no_result", loading: "badge-pending", running: "badge-running", paused: "badge-pending", finalizing: "badge-pending", completed: "badge-passed", error: "badge-failed" };
       bagStateBadge.textContent = mapLbl[s] || s;
       bagStateBadge.className = `badge ${mapCls[s] || "badge-info"}`;
     }
@@ -4497,6 +4800,8 @@ export function initNavigationTab(container) {
     if (bagStatsText) {
       if (s === "error") {
         bagStatsText.textContent = `建图报错: ${st.last_error || "未知错误"}`;
+      } else if (st.engine === "motrixsim_lio") {
+        // rendered by renderSimStatus below
       } else if (st.engine === "robust_slam_lio") {
         bagStatsText.textContent =
           `引擎=Robust-SLAM C++ LIO [${st.config_profile || "auto"} · ${st.imu_unit || "auto"}] | 源=${st.source_name || "--"} | ` +
@@ -4511,6 +4816,13 @@ export function initNavigationTab(container) {
     }
     const pauseBtn = container.querySelector("#btnBagSlamPause");
     if (pauseBtn) pauseBtn.textContent = s === "paused" ? "▶ 继续" : "⏸ 暂停";
+    if (st.engine === "motrixsim_lio") {
+      renderSimStatus(st);
+    } else {
+      simEngineActive = false;
+      simReleaseAll();
+      if (simDriveBadge) simDriveBadge.textContent = "未运行";
+    }
     if (st.has_live_cloud && bagSlamLive3DActive) {
       pullBagSlamLive3DCloud(s === "completed");
     }
@@ -4535,7 +4847,7 @@ export function initNavigationTab(container) {
       try {
         const st = await api.setBagSlamSpeed(spd);
         renderBagSlamStatus(st);
-        notify(`Bag 回放建图倍速已切换为 ${spd}x`, "info");
+        notify(`${slamSrcMode === "sim" ? "仿真" : "Bag 回放"}建图倍速已切换为 ${spd >= 16 ? "极速" : `${spd}x`}`, "info");
       } catch (err) {
         notify(`切换倍速失败: ${err.message}`, "error");
       }
@@ -4563,17 +4875,56 @@ export function initNavigationTab(container) {
   bagProfileSel?.addEventListener("change", () => inspectSelectedBag());
 
   container.querySelector("#btnBagSlamStart")?.addEventListener("click", async () => {
+    const res = parseFloat(container.querySelector("#bagSlamResInput")?.value || "0.05") || 0.05;
+    const num = (id, def = 0) => {
+      const v = parseFloat(container.querySelector(id)?.value);
+      return Number.isFinite(v) ? v : def;
+    };
+    const resetLiveView = () => {
+      previewRoute = null;
+      goalPose = null;
+      bagLiveRev = -1;
+      bagLiveCursor = 0;
+      bagSlamLive3DActive = true;
+      bagSlamCameraSeeded = false;
+      cloudViewer.clearLiveCloud();
+      setMapView("cloud3d");
+    };
+    if (slamSrcMode === "sim") {
+      const scene = simSceneSel?.value || "";
+      if (!scene) {
+        notify("请先选择一个可用的 MotrixSim 1.0 仿真场景。", "error");
+        return;
+      }
+      try {
+        const st = await api.startSimSlam({
+          scene,
+          drive_mode: simDriveMode,
+          speed: bagSelectedSpeed,
+          resolution: res,
+          max_time_s: num("#simSlamMaxTime", 900),
+          record_db3: Boolean(container.querySelector("#simSlamRecordDb3")?.checked),
+          auto_finish: Boolean(container.querySelector("#simSlamAutoFinish")?.checked),
+        });
+        resetLiveView();
+        simDb3Path = "";
+        renderBagSlamStatus(st);
+        startBagSlamPoll();
+        notify(
+          `已启动 MotrixSim 1.0 仿真建图（${scene} · ${simDriveMode === "auto" ? "自主探索" : "手动遥控"} · ${bagSelectedSpeed >= 16 ? "极速" : `${bagSelectedSpeed}x`}）— 约 3 秒静止初始化后开始行驶`,
+          "success"
+        );
+      } catch (err) {
+        notify(`启动仿真建图失败: ${err.message}`, "error");
+      }
+      return;
+    }
     const srcPath = bagSourceSel?.value || "";
     if (!srcPath) {
       notify("请先选择一个 Bag/PCD 数据源或点击上传。", "error");
       return;
     }
-    const res = parseFloat(container.querySelector("#bagSlamResInput")?.value || "0.05") || 0.05;
     const profilePath = bagProfileSel?.value || "auto";
-    const num = (id, def = 0) => {
-      const v = parseFloat(container.querySelector(id)?.value);
-      return Number.isFinite(v) ? v : def;
-    };
     const lidarExt = {
       x: num("#bagExtX", 0),
       y: num("#bagExtY", 0),
@@ -4600,14 +4951,7 @@ export function initNavigationTab(container) {
         sensor_overrides: sensorOverrides,
       });
       // Clear any stale static A* preview route & reset incremental cursor
-      previewRoute = null;
-      goalPose = null;
-      bagLiveRev = -1;
-      bagLiveCursor = 0;
-      bagSlamLive3DActive = true;
-      bagSlamCameraSeeded = false;
-      cloudViewer.clearLiveCloud();
-      setMapView("cloud3d");
+      resetLiveView();
       renderBagSlamStatus(st);
       startBagSlamPoll();
       const engTag = st.engine === "robust_slam_lio" ? `Robust-SLAM C++ LIO (${st.config_profile || "auto"})` : "渐进 SLAM";
@@ -4641,9 +4985,15 @@ export function initNavigationTab(container) {
 
   container.querySelector("#btnBagSlamStop")?.addEventListener("click", async () => {
     try {
-      renderBagSlamStatus(await api.stopBagSlam());
-      stopBagSlamPoll();
-      notify("已停止 Bag 建图回放", "info");
+      simReleaseAll();
+      const st = await api.stopBagSlam();
+      renderBagSlamStatus(st);
+      if (st.engine === "motrixsim_lio") {
+        notify("已请求结束仿真建图：正在执行全局 PGO 优化并导出高精 3D 地图…", "info");
+      } else {
+        stopBagSlamPoll();
+        notify("已停止 Bag 建图回放", "info");
+      }
     } catch (err) {
       notify(`停止失败: ${err.message}`, "error");
     }
@@ -4663,7 +5013,21 @@ export function initNavigationTab(container) {
   });
 
   highlightBagSpeed(bagSelectedSpeed);
+  highlightSimDrive("auto");
+  setSlamSrcMode("bag");
   refreshBagSources();
+  // Resume an in-flight run after a page reload (e.g. a long MotrixSim exploration)
+  api.getBagSlamStatus().then((st) => {
+    if (!st) return;
+    if (st.engine === "motrixsim_lio") setSlamSrcMode("sim");
+    if (["loading", "running", "paused", "finalizing"].includes(st.state)) {
+      bagSlamLive3DActive = true;
+      renderBagSlamStatus(st);
+      startBagSlamPoll();
+    }
+  }).catch(() => {});
+  const onBlurSim = () => simKeyRouter(null, false);
+  window.addEventListener("blur", onBlurSim);
 
   return {
     update(state) {
@@ -4826,6 +5190,9 @@ export function initNavigationTab(container) {
       if (stageEl) stageEl.removeEventListener("contentvisibilityautostatechange", onStageCvChange);
       if (mapResizeObserver) mapResizeObserver.disconnect();
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUpSim);
+      window.removeEventListener("blur", onBlurSim);
+      simReleaseAll();
       window.removeEventListener("blur", onWindowBlur);
       mapInteractions.destroy();
       cloudViewer.destroy();

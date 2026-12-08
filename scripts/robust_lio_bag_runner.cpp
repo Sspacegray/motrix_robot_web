@@ -10,15 +10,27 @@
 //   robust_lio_bag_runner <bag.db3> <out_dir>
 //     [--speed 2.0] [--voxel 0.08] [--loop 1] [--duration 0]
 //     [--lidar-topic auto] [--imu-topic auto] [--control-file <out_dir>/control.json]
+//
+// Live stream mode (MotrixSim 1.0 simulated mapping, identical LIO/PGO/live-map pipeline):
+//   <sim_worker> | robust_lio_bag_runner - <out_dir> --config <profile.yaml>
+//   stdin protocol (little-endian): "RSS1" magic, then records [u8 type][payload]:
+//     1 = IMU   : f64 t, gx, gy, gz, ax, ay, az            (sensor frame, rad/s + m/s^2 or g)
+//     2 = SCAN  : f64 t, f32 gt[4] (x,y,z,yaw rel. start; NaN = none), u32 n, n * f32[5] (x,y,z,i,offset_t)
+//     3 = META  : f64 duration_hint_s
+//     4 = WHEEL : f64 t, vx, vy, wz                       (base_link body-frame wheel odometry)
+//     9 = END
 
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -175,6 +187,29 @@ bool decodeCdrPointCloud2(const uint8_t* buf,
     }
     out.points.push_back(pt);
   }
+  return true;
+}
+
+bool decodeCdrOdometryTwist(const uint8_t* buf, size_t len, WheelOdomData& out) {
+  // nav_msgs/msg/Odometry: header, child_frame_id, PoseWithCovariance(7+36 f64), TwistWithCovariance(6+36 f64)
+  if (len < 64) return false;
+  size_t off = 4;
+  int32_t sec = 0;
+  uint32_t nsec = 0;
+  std::string fid, child;
+  if (!readI32(buf, len, off, sec) || !readU32(buf, len, off, nsec) || !readStr(buf, len, off, fid) ||
+      !readStr(buf, len, off, child)) {
+    return false;
+  }
+  off = cdrAlign(off, 8);
+  off += (7 + 36) * 8;
+  if (off + 6 * 8 > len) return false;
+  double tw[6];
+  std::memcpy(tw, buf + off, sizeof(tw));
+  out.timestamp = static_cast<double>(sec) + static_cast<double>(nsec) * 1e-9;
+  out.linear_vel = {tw[0], tw[1], tw[2]};
+  out.angular_vel = {tw[3], tw[4], tw[5]};
+  out.valid = std::isfinite(tw[0]) && std::isfinite(tw[1]) && std::isfinite(tw[5]);
   return true;
 }
 
@@ -523,11 +558,23 @@ bool yamlGetBool(const std::unordered_map<std::string, std::string>& m, const st
   return false;
 }
 
+inline bool readStdinExact(void* dst, size_t n) {
+  return n == 0 || std::fread(dst, 1, n, stdin) == n;
+}
+
+inline int64_t timeKeyUs(double t) {
+  return static_cast<int64_t>(std::llround(t * 1e6));
+}
+
+struct GtSample {
+  float x, y, z, yaw;
+};
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
-    std::cerr << "Usage: robust_lio_bag_runner <bag.db3> <out_dir> "
+    std::cerr << "Usage: robust_lio_bag_runner <bag.db3|-> <out_dir> "
               << "[--config profile.yaml] [--speed 2.0] [--voxel 0.08] [--loop 1] [--duration 0] "
               << "[--lidar-topic auto] [--imu-topic auto] [--control-file path]\n";
     return 1;
@@ -582,6 +629,38 @@ int main(int argc, char** argv) {
   std::filesystem::create_directories(cache_dir);
   const std::string status_path = out_dir + "/live_status.json";
   const std::string cloud_path = out_dir + "/live_cloud.bin";
+  const bool stream_mode = (db_path == "-" || db_path == "stdin");
+
+  // Ground-truth trajectory accuracy (only available in simulated stream mode)
+  std::map<int64_t, GtSample> gt_by_time;
+  double gt_err_sum = 0.0, gt_err_sq = 0.0, gt_err_max = 0.0, gt_err_cur = 0.0;
+  int64_t gt_err_n = 0;
+  double gt_final_rmse = -1.0;
+  double gt_final_max = -1.0;
+  bool cfg_wheel_fusion = false;
+
+  auto findGt = [&](double t, GtSample& out) -> bool {
+    if (gt_by_time.empty()) return false;
+    const int64_t k = timeKeyUs(t);
+    auto it = gt_by_time.lower_bound(k);
+    int64_t best_d = std::numeric_limits<int64_t>::max();
+    const GtSample* best = nullptr;
+    if (it != gt_by_time.end()) {
+      best_d = std::llabs(it->first - k);
+      best = &it->second;
+    }
+    if (it != gt_by_time.begin()) {
+      auto pv = std::prev(it);
+      const int64_t d = std::llabs(pv->first - k);
+      if (d < best_d) {
+        best_d = d;
+        best = &pv->second;
+      }
+    }
+    if (!best || best_d > 60000) return false;  // 60 ms tolerance
+    out = *best;
+    return true;
+  };
 
   auto writeStatus = [&](const std::string& state,
                          int64_t frames_done,
@@ -625,6 +704,15 @@ int main(int argc, char** argv) {
         << "\"current_pose\":{\"x\":" << std::setprecision(4) << cur_pose.x
         << ",\"y\":" << cur_pose.y << ",\"z\":" << cur_pose.z << ",\"yaw\":" << cur_pose.yaw << "},"
         << "\"final_pcd_path\":\"" << jsonEscape(final_pcd) << "\","
+        << "\"source_kind\":\"" << (stream_mode ? "stream" : "db3") << "\","
+        << "\"wheel_fusion\":" << (cfg_wheel_fusion ? "true" : "false") << ","
+        << "\"gt_samples\":" << gt_err_n << ","
+        << "\"gt_ate_mean_m\":" << std::setprecision(4) << (gt_err_n > 0 ? gt_err_sum / gt_err_n : -1.0) << ","
+        << "\"gt_ate_rmse_m\":" << (gt_err_n > 0 ? std::sqrt(gt_err_sq / gt_err_n) : -1.0) << ","
+        << "\"gt_ate_max_m\":" << (gt_err_n > 0 ? gt_err_max : -1.0) << ","
+        << "\"gt_err_cur_m\":" << (gt_err_n > 0 ? gt_err_cur : -1.0) << ","
+        << "\"gt_final_rmse_m\":" << gt_final_rmse << ","
+        << "\"gt_final_max_m\":" << gt_final_max << ","
         << "\"error\":\"" << jsonEscape(err) << "\""
         << "}\n";
     writeAtomicText(status_path, oss.str());
@@ -634,15 +722,22 @@ int main(int argc, char** argv) {
   writeStatus("loading", 0, 0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, "auto", lidar_topic, imu_topic, cur_pose, "", "");
 
   sqlite3* db = nullptr;
-  if (sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+  if (!stream_mode && sqlite3_open_v2(db_path.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
     writeStatus("error", 0, 0, 0, 0, 0, 0, 0, 0, 0, "auto", lidar_topic, imu_topic, cur_pose, "",
                 "Failed to open SQLite bag: " + db_path);
     return 2;
   }
 
-  // Discover all topics + message counts + sample frame_id
   std::vector<TopicInfo> topics;
   sqlite3_stmt* st = nullptr;
+  TopicInfo sel_lidar;
+  TopicInfo sel_imu;
+  double sim_dur_s = 0.0;
+  int64_t t_end_ns = std::numeric_limits<int64_t>::max();
+  int64_t total_scans = 0;
+
+  if (!stream_mode) {
+  // Discover all topics + message counts + sample frame_id
   sqlite3_prepare_v2(db, "SELECT id, name, type FROM topics", -1, &st, nullptr);
   while (sqlite3_step(st) == SQLITE_ROW) {
     TopicInfo ti;
@@ -671,7 +766,6 @@ int main(int argc, char** argv) {
   }
 
   // Pick LiDAR topic
-  TopicInfo sel_lidar;
   for (const auto& ti : topics) {
     if (ti.count <= 0) continue;
     if (lidar_topic != "auto" && !lidar_topic.empty()) {
@@ -687,7 +781,6 @@ int main(int argc, char** argv) {
   }
 
   // Pick IMU topic (strongly prefer exact frame_id match with LiDAR, e.g. livox_frame!)
-  TopicInfo sel_imu;
   for (const auto& ti : topics) {
     if (ti.count <= 0) continue;
     if (imu_topic != "auto" && !imu_topic.empty()) {
@@ -724,17 +817,28 @@ int main(int argc, char** argv) {
   sqlite3_finalize(st);
 
   const double full_dur_s = std::max(0.1, static_cast<double>(t_max_ns - t0_ns) * 1e-9);
-  const double sim_dur_s = (duration_sec > 0.1) ? std::min(full_dur_s, duration_sec) : full_dur_s;
-  const int64_t t_end_ns = (duration_sec > 0.1)
-                               ? (t0_ns + static_cast<int64_t>(duration_sec * 1e9))
-                               : std::numeric_limits<int64_t>::max();
-  int64_t total_scans = sel_lidar.count;
+  sim_dur_s = (duration_sec > 0.1) ? std::min(full_dur_s, duration_sec) : full_dur_s;
+  t_end_ns = (duration_sec > 0.1)
+                 ? (t0_ns + static_cast<int64_t>(duration_sec * 1e9))
+                 : std::numeric_limits<int64_t>::max();
+  total_scans = sel_lidar.count;
   if (duration_sec > 0.1) {
     sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM messages WHERE topic_id=? AND timestamp<=?", -1, &st, nullptr);
     sqlite3_bind_int(st, 1, sel_lidar.id);
     sqlite3_bind_int64(st, 2, t_end_ns);
     if (sqlite3_step(st) == SQLITE_ROW) total_scans = sqlite3_column_int64(st, 0);
     sqlite3_finalize(st);
+  }
+  } else {
+    // Live MotrixSim stream: topics are virtual labels (same names the sim worker records into .db3)
+    sel_lidar.name = (lidar_topic != "auto" && !lidar_topic.empty()) ? lidar_topic : "/sim/lidar_points";
+    sel_imu.name = (imu_topic != "auto" && !imu_topic.empty()) ? imu_topic : "/sim/imu";
+    sel_lidar.frame_id = "sim_mid360";
+    sel_imu.frame_id = "sim_mid360";
+    if (duration_sec > 0.1) {
+      sim_dur_s = duration_sec;
+      total_scans = static_cast<int64_t>(duration_sec * 10.0);
+    }
   }
 
   // Configure Robust-SLAM LIO Pipeline strictly from external YAML profile + CLI parameters
@@ -788,6 +892,8 @@ int main(int argc, char** argv) {
     cfg.lio.imu_acc_in_g = false;
   }
   cfg.lio.enable_wheel_fusion = false;
+  if (yamlGetBool(yparams, "enable_wheel_fusion", btmp)) cfg.lio.enable_wheel_fusion = btmp;
+  if (yamlGetBool(yparams, "enable_adaptive_wheel_cov", btmp)) cfg.lio.enable_adaptive_wheel_cov = btmp;
   cfg.lio.enable_deskew = true;
   if (yamlGetBool(yparams, "enable_deskew", btmp)) cfg.lio.enable_deskew = btmp;
   cfg.lio.enable_post_ieskf_redeskew = true;
@@ -836,11 +942,14 @@ int main(int argc, char** argv) {
   if (yamlGetDouble(yparams, "loop_search_radius_m", dtmp)) cfg.backend.loop_search_radius_m = dtmp;
   if (yamlGetBool(yparams, "enable_floor_z_prior", btmp)) cfg.backend.enable_floor_z_prior = btmp;
   if (cli_floor_z_prior >= 0) cfg.backend.enable_floor_z_prior = (cli_floor_z_prior != 0);
+  if (yamlGetDouble(yparams, "wheel_vel_noise_std", dtmp) && dtmp > 0.0) cfg.lio.wheel_vel_noise_std = dtmp;
+  if (yamlGetDouble(yparams, "wheel_yaw_rate_noise_std", dtmp) && dtmp > 0.0) cfg.lio.wheel_yaw_rate_noise_std = dtmp;
 
   cfg.tile_map.tile_cache_dir = cache_dir;
   cfg.tile_map.map_voxel_leaf_m = std::max(0.05, voxel_res);
 
   SlamPipeline pipeline(cfg);
+  cfg_wheel_fusion = cfg.lio.enable_wheel_fusion;
   if (yparams.count("lio_preset") && !yparams.at("lio_preset").empty()) {
     pipeline.applyLioPreset(yparams.at("lio_preset"));
   }
@@ -898,8 +1007,8 @@ int main(int argc, char** argv) {
 
     if (first_scan_t < 0.0) first_scan_t = scan.timestamp;
 
-    // Pace scan according to bag dt / speed
-    if (prev_scan_t >= 0.0 && ctrl.speed < 15.0) {
+    // Pace scan according to bag dt / speed (stream mode is paced by the live simulator itself)
+    if (!stream_mode && prev_scan_t >= 0.0 && ctrl.speed < 15.0) {
       const double dt_bag = std::max(0.0, std::min(1.0, scan.timestamp - prev_scan_t));
       const double target_wall = dt_bag / std::max(0.25, ctrl.speed);
       const double elapsed_wall =
@@ -937,6 +1046,18 @@ int main(int argc, char** argv) {
     };
     live_traj.push_back(cur_pose);
 
+    GtSample gs{};
+    if (findGt(scan.timestamp, gs)) {
+      const double ex = out.map_body_pose.t.x - static_cast<double>(gs.x);
+      const double ey = out.map_body_pose.t.y - static_cast<double>(gs.y);
+      const double e = std::sqrt(ex * ex + ey * ey);
+      gt_err_cur = e;
+      gt_err_sum += e;
+      gt_err_sq += e * e;
+      gt_err_max = std::max(gt_err_max, e);
+      ++gt_err_n;
+    }
+
     if (out.accepted_keyframe) {
       kf_ceil_clouds.push_back(out.ceiling_cloud);
       live_map.insertBodyCloud(out.map_body_pose, out.ground_cloud, 0);
@@ -963,13 +1084,111 @@ int main(int argc, char** argv) {
   std::deque<PointCloud> pending_scans;
   double latest_imu_t = -1.0;
 
+  if (stream_mode) {
+    writeStatus("running", 0, total_scans, 0.0, sim_dur_s, 0, 0, 0, 0.0, 0.0, "auto",
+                sel_lidar.name, sel_imu.name, cur_pose, "", "");
+    char magic[4] = {0, 0, 0, 0};
+    if (!readStdinExact(magic, 4) || std::memcmp(magic, "RSS1", 4) != 0) {
+      writeStatus("error", 0, 0, 0, 0, 0, 0, 0, 0, 0, "auto", sel_lidar.name, sel_imu.name, cur_pose, "",
+                  "Invalid live sensor stream header (expected RSS1)");
+      return 4;
+    }
+    std::vector<float> fbuf;
+    while (!ctrl.stop) {
+      uint8_t rtype = 0;
+      if (!readStdinExact(&rtype, 1)) break;
+      if (rtype == 1) {
+        double v[7];
+        if (!readStdinExact(v, sizeof(v))) break;
+        ImuData imu;
+        imu.timestamp = v[0];
+        imu.gyro = {v[1], v[2], v[3]};
+        imu.acc = {v[4], v[5], v[6]};
+        pipeline.feedImu(imu);
+        latest_imu_t = imu.timestamp;
+        while (!ctrl.stop && !pending_scans.empty() && latest_imu_t >= pending_scans.front().timestamp + 0.105) {
+          runOneScan(pending_scans.front());
+          pending_scans.pop_front();
+        }
+      } else if (rtype == 2) {
+        double t = 0.0;
+        float gt[4];
+        uint32_t n = 0;
+        if (!readStdinExact(&t, 8) || !readStdinExact(gt, sizeof(gt)) || !readStdinExact(&n, 4)) break;
+        if (n > 2000000u) break;
+        fbuf.resize(static_cast<size_t>(n) * 5);
+        if (!readStdinExact(fbuf.data(), fbuf.size() * sizeof(float))) break;
+        PointCloud scan;
+        scan.timestamp = t;
+        scan.frame_id = sel_lidar.frame_id;
+        scan.points.reserve(n);
+        for (uint32_t i = 0; i < n; ++i) {
+          const float* r = &fbuf[static_cast<size_t>(i) * 5];
+          if (!std::isfinite(r[0]) || !std::isfinite(r[1]) || !std::isfinite(r[2])) continue;
+          const double r2 = static_cast<double>(r[0]) * r[0] + static_cast<double>(r[1]) * r[1] +
+                            static_cast<double>(r[2]) * r[2];
+          if (r2 < min_r2 || r2 > max_r2) continue;
+          Point3D pt;
+          pt.x = r[0];
+          pt.y = r[1];
+          pt.z = r[2];
+          pt.intensity = r[3];
+          pt.offset_time = r[4];
+          scan.points.push_back(pt);
+        }
+        if (std::isfinite(gt[0]) && std::isfinite(gt[1])) {
+          gt_by_time[timeKeyUs(t)] = GtSample{gt[0], gt[1], gt[2], gt[3]};
+        }
+        ++lidar_seen;
+        pending_scans.push_back(std::move(scan));
+      } else if (rtype == 3) {
+        double dur_hint = 0.0;
+        if (!readStdinExact(&dur_hint, 8)) break;
+        if (std::isfinite(dur_hint) && dur_hint > 0.5) {
+          sim_dur_s = dur_hint;
+          total_scans = static_cast<int64_t>(dur_hint * 10.0);
+        }
+      } else if (rtype == 4) {
+        double wv[4];
+        if (!readStdinExact(wv, sizeof(wv))) break;
+        if (cfg.lio.enable_wheel_fusion) {
+          WheelOdomData w;
+          w.timestamp = wv[0];
+          w.linear_vel = {wv[1], wv[2], 0.0};
+          w.angular_vel = {0.0, 0.0, wv[3]};
+          w.valid = std::isfinite(wv[1]) && std::isfinite(wv[2]) && std::isfinite(wv[3]);
+          if (w.valid) pipeline.feedWheelOdom(w);
+        }
+      } else if (rtype == 9) {
+        break;
+      } else {
+        std::cerr << "[stream] unknown record type " << static_cast<int>(rtype) << ", aborting stream\n";
+        break;
+      }
+    }
+    while (!ctrl.stop && !pending_scans.empty()) {
+      runOneScan(pending_scans.front());
+      pending_scans.pop_front();
+    }
+  } else {
+  // Optional wheel odometry topic (nav_msgs/Odometry twist) when wheel fusion is enabled in the YAML profile
+  int wheel_tid = -1;
+  if (cfg.lio.enable_wheel_fusion) {
+    const std::string wtopic = yparams.count("wheel_odom_topic") ? yparams.at("wheel_odom_topic") : std::string();
+    for (const auto& ti : topics) {
+      if (ti.count > 0 && !wtopic.empty() && ti.name == wtopic && ti.type.find("Odometry") != std::string::npos) {
+        wheel_tid = ti.id;
+      }
+    }
+  }
   sqlite3_prepare_v2(
       db,
-      "SELECT topic_id, timestamp, data FROM messages WHERE topic_id IN (?, ?) AND timestamp <= ? ORDER BY timestamp ASC",
+      "SELECT topic_id, timestamp, data FROM messages WHERE topic_id IN (?, ?, ?) AND timestamp <= ? ORDER BY timestamp ASC",
       -1, &st, nullptr);
   sqlite3_bind_int(st, 1, sel_lidar.id);
   sqlite3_bind_int(st, 2, sel_imu.id);
-  sqlite3_bind_int64(st, 3, t_end_ns);
+  sqlite3_bind_int(st, 3, wheel_tid);
+  sqlite3_bind_int64(st, 4, t_end_ns);
 
   while (!ctrl.stop && sqlite3_step(st) == SQLITE_ROW) {
     const int tid = sqlite3_column_int(st, 0);
@@ -977,6 +1196,11 @@ int main(int argc, char** argv) {
     const size_t blen = static_cast<size_t>(sqlite3_column_bytes(st, 2));
     if (!blob || blen == 0) continue;
 
+    if (wheel_tid >= 0 && tid == wheel_tid) {
+      WheelOdomData w;
+      if (decodeCdrOdometryTwist(blob, blen, w) && w.valid) pipeline.feedWheelOdom(w);
+      continue;
+    }
     if (tid == sel_imu.id) {
       ImuData imu;
       if (decodeCdrImu(blob, blen, imu)) {
@@ -1001,6 +1225,7 @@ int main(int argc, char** argv) {
   }
   sqlite3_finalize(st);
   sqlite3_close(db);
+  }
 
   // Final PGO optimization & crisp HD 3D PCD export
   std::string final_pcd_path;
@@ -1022,6 +1247,26 @@ int main(int argc, char** argv) {
         hd_builder.insertKeyframeCloud(kf.opt_pose, kf_ceil_clouds[ki], PointLabel::CEILING);
       }
     }
+    // Post-PGO keyframe trajectory accuracy vs simulator ground truth
+    if (!gt_by_time.empty()) {
+      double sq = 0.0, mx = 0.0;
+      int64_t cnt = 0;
+      for (const auto& kf : post_kfs) {
+        GtSample g{};
+        if (!findGt(kf.timestamp, g)) continue;
+        const double ex = kf.opt_pose.t.x - static_cast<double>(g.x);
+        const double ey = kf.opt_pose.t.y - static_cast<double>(g.y);
+        const double e2 = ex * ex + ey * ey;
+        sq += e2;
+        mx = std::max(mx, std::sqrt(e2));
+        ++cnt;
+      }
+      if (cnt > 0) {
+        gt_final_rmse = std::sqrt(sq / static_cast<double>(cnt));
+        gt_final_max = mx;
+      }
+    }
+
     PointCloud hd_cloud;
     hd_builder.exportAll(out_dir, &hd_cloud);
     final_pcd_path = out_dir + "/hd_map.pcd";

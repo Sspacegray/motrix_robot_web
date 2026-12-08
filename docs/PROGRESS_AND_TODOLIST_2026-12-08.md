@@ -60,6 +60,12 @@
   - 新增 `GET /api/navigation/bag-slam/cloud`（Base64 Float32 压缩流），在「地图导航 → 3D 真实点云地图」中**实时一帧帧长出语义着色的 3D 点云与 3D 发光轨迹**。
   - 实测 1.68 GB 真实 `20260914_r1pro_full.db3`：单帧 LIO 中位耗时 **6.2 ms**，动态 `4x→8x` 即时生效，3D 点云与 2D 预览同步输出。
 
+### 7. MotrixSim 1.0 物理仿真实时建图（模式 A 实时 LIO + 模式 B 录制 ROS 2 `.db3`）
+- **改动文件**：[motrixsim_slam_sim_worker.py](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/scripts/motrixsim_slam_sim_worker.py)（新）、[ros2_db3_writer.py](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/backend/motrix_robot_web/ros2_db3_writer.py)（新）、[motrixsim_r1pro_mid360.yaml](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/config/slam_profiles/motrixsim_r1pro_mid360.yaml)（新）、[robust_lio_bag_runner.cpp](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/scripts/robust_lio_bag_runner.cpp)、[bag_slam.py](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/backend/motrix_robot_web/bag_slam.py)、[app.py](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/backend/motrix_robot_web/app.py)、[navigation.js](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/frontend/js/tabs/navigation.js)、[map-cloud-viewer.js](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/frontend/js/map-cloud-viewer.js)、[test_sim_slam.py](file:///Users/wubinxin/work/DEPLOY/motrix_robot_web/tests/test_sim_slam.py)（新，6 项）
+- **架构**：MotrixSim 1.0 无头物理仿真（0 显存）→ `RSS1` stdin 流（IMU 200 Hz + Mid-360 10 Hz + 轮速计 50 Hz + 真值）→ **与真机 Bag 同一个** `robust_lio_bag_runner -`；外参/轮速融合/量程全部由外部 YAML 控制。可同步写出标准 rosbag2 `.db3`（含 `/sim/wheel_odom` 与 `/sim/ground_truth`）。
+- **驾驶**：前沿自主探索（场景地理围栏 + 目标承诺滞回 + 信息增益看门狗 + 探索完成自动返航闭环）/ 键盘 WASD·QE 手动遥控（防撞安全罩 + 0.6 s 死人开关 + 随时人工接管，按键绝不下发真机）。
+- **实测（`omah`，办公室 `fast_slam_20260914` 场景，极速，Web 全链路）**：自主探索 **319.9 s 仿真用时约 2.6 min 墙钟（≈ 1.9x 实时）**、覆盖 **1285 m²** 后自动返航，**342 关键帧 / 7 次回环 / 0 碰撞**，实时 ATE RMSE **4.2 cm**、PGO 后关键帧 RMSE **5.9 cm**（最大 15.3 cm），高精地图 247,903 点已一键入库；录制 `.db3` 463 MB / 86,376 条消息，经 Web Bag 回放（自动匹配仿真 YAML + 轮速话题）复现：3200/3200 帧、343 关键帧、7 次回环，与实时建图一致。
+
 ---
 
 ## 三、对照 2026-12-01 汇报：缺口变化总览
@@ -88,7 +94,8 @@
 - [x] **MotrixSim 720p Vulkan PBR 只读镜像服务（`omah:8098`）**：6 PBR 场景 + 6 视角实时切换（`0e746ed`、`b6beee4`）
 - [x] **类 GraspNet 机械臂前方 3D 物体成像**：实时手眼标定（RMS 1.97 mm）+ Three.js 彩色点云/物体 3D 包围盒/相机视锥（`86b8853`）
 - [x] **原生 C++17 Robust-SLAM 15D ESKF LIO Bag 建图**：自动识别 `.db3` LiDAR+IMU、动态 `0.5x~8x` 变速、Web 端实时 3D 点云+轨迹生长、PGO 高精 `.pcd` 一键入库（`c370abd`）
-- [x] **全量回归与同步部署**：128 Python + 69 Node 测试全绿；已部署 `omah:8096`/`:8098`、本地 `18096` 并推送 `Sspacegray/loop_control_web`
+- [x] **MotrixSim 1.0 仿真实时建图（模式 A+B）**：5 场景、自主探索/手动遥控、真值 ATE、同步录制 ROS 2 `.db3` 并可回放复现
+- [x] **全量回归与同步部署**：134 Python + 69 Node 测试全绿；已部署 `omah:8096`/`:8098`、本地 `18096` 并推送 `Sspacegray/loop_control_web`
 
 ---
 

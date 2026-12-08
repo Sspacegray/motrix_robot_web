@@ -452,8 +452,24 @@ export class RobotApi {
     return this.post("/api/navigation/bag-slam/resume", {});
   }
 
-  stopBagSlam() {
-    return this.post("/api/navigation/bag-slam/stop", {});
+  stopBagSlam({ hard = false } = {}) {
+    return this.post("/api/navigation/bag-slam/stop", { hard });
+  }
+
+  listSimSlamScenes(refresh = false) {
+    return this.get(`/api/navigation/sim-slam/scenes${refresh ? "?refresh=true" : ""}`);
+  }
+
+  startSimSlam(payload) {
+    return this.post("/api/navigation/sim-slam/start", payload);
+  }
+
+  setSimSlamDriveMode(mode) {
+    return this.post("/api/navigation/sim-slam/drive-mode", { mode });
+  }
+
+  simSlamTeleop(vx, vy, wz) {
+    return this.post("/api/navigation/sim-slam/teleop", { vx, vy, wz });
   }
 
   getBagSlamStatus() {

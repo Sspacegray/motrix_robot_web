@@ -29,6 +29,11 @@ from typing import Any
 
 from .map_registry import MapRegistry, encode_png_gray, parse_pcd_xyz
 
+# Engines that stream through the native C++17 Robust-SLAM LIO runner (live_status.json + live_cloud.bin)
+LIO_ENGINES = ("robust_slam_lio", "motrixsim_lio")
+DEFAULT_MOTRIXSIM_LAB_ROOT = "/home/omah/Work/motrixsim_slam_nav_lab"
+DEFAULT_MOTRIXSIM_PYTHON = "/home/omah/Work/motrixsim_slam_nav_lab/.venv_1_0/bin/python"
+
 
 def _png_chunk(tag: bytes, payload: bytes) -> bytes:
     crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
@@ -425,6 +430,87 @@ class BagSlamEngine:
         self._lio_last_png_ts: float = 0.0
         self._lio_live_bounds: dict[str, float] = {}
 
+        # Mode A/B: MotrixSim 1.0 live simulated mapping (sim worker | LIO runner pipeline)
+        self._sim_proc: subprocess.Popen[bytes] | None = None
+        self._sim_meta: dict[str, Any] = {}
+        self._sim_gt_traj: list[list[float]] = []
+        self._sim_plan_path: list[list[float]] | None = None
+        self._sim_ctrl: dict[str, Any] = {}
+        self._sim_scenes_cache: tuple[float, dict[str, Any]] | None = None
+        self._sim_db3_path: str = ""
+        self._sim_scene: str = ""
+        self._hard_stop = False
+
+    # ---- MotrixSim 1.0 simulated mapping helpers ----
+
+    @property
+    def repo_root(self) -> Path:
+        return self.frontend_dir.parent
+
+    def _sim_lab_root(self) -> Path:
+        return Path(os.environ.get("MOTRIXSIM_LAB_ROOT", "").strip() or DEFAULT_MOTRIXSIM_LAB_ROOT)
+
+    def _find_sim_python(self) -> Path | None:
+        cand = Path(os.environ.get("MOTRIXSIM_PYTHON", "").strip() or DEFAULT_MOTRIXSIM_PYTHON)
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
+        except OSError:
+            pass
+        return None
+
+    def _sim_worker_script(self) -> Path:
+        return self.repo_root / "scripts" / "motrixsim_slam_sim_worker.py"
+
+    def _sim_profile_path(self) -> str:
+        p = self.repo_root / "config" / "slam_profiles" / "motrixsim_r1pro_mid360.yaml"
+        return str(p.resolve()) if p.is_file() else ""
+
+    def list_sim_scenes(self, force: bool = False) -> dict[str, Any]:
+        """List MotrixSim 1.0 scenes + environment readiness (python env, LIO runner, worker script)."""
+        now = time.monotonic()
+        if not force and self._sim_scenes_cache and now - self._sim_scenes_cache[0] < 60.0:
+            return dict(self._sim_scenes_cache[1])
+        script = self._sim_worker_script()
+        sim_py = self._find_sim_python()
+        runner = self._find_lio_runner_bin()
+        lab_root = self._sim_lab_root()
+        scenes: list[dict[str, Any]] = []
+        reason = ""
+        if script.is_file():
+            try:
+                import sys as _sys
+
+                out = subprocess.run(
+                    [_sys.executable, str(script), "--list-scenes", "--lab-root", str(lab_root)],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                scenes = list(json.loads(out.stdout.decode("utf-8", errors="ignore") or "{}").get("scenes") or [])
+            except Exception as exc:  # pragma: no cover - defensive
+                reason = f"场景列表获取失败: {exc}"
+        else:
+            reason = "缺少 scripts/motrixsim_slam_sim_worker.py"
+        if not reason:
+            if sim_py is None:
+                reason = f"未找到 MotrixSim 1.0 Python 环境 ({os.environ.get('MOTRIXSIM_PYTHON') or DEFAULT_MOTRIXSIM_PYTHON})"
+            elif runner is None:
+                reason = "未找到 robust_lio_bag_runner 可执行文件 (bin/robust_lio_bag_runner)"
+            elif not any(s.get("available") for s in scenes):
+                reason = f"MotrixSim 实验室场景资源不可用 ({lab_root})"
+        res = {
+            "ok": True,
+            "available": not reason,
+            "reason": reason,
+            "lab_root": str(lab_root),
+            "python": str(sim_py) if sim_py else "",
+            "profile": self._sim_profile_path(),
+            "scenes": scenes,
+        }
+        self._sim_scenes_cache = (now, res)
+        return dict(res)
+
     def list_profiles(self) -> list[dict[str, Any]]:
         """Discover external Robust-SLAM hardware YAML profiles (zero hardcoded robot params in C++)."""
         dirs = []
@@ -433,6 +519,7 @@ class BagSlamEngine:
             dirs.append(Path(env_dir))
         dirs.extend([
             self.data_dir / "slam_profiles",
+            self.repo_root / "config" / "slam_profiles",
             Path("/home/omah/Work/robust_slam/bringup/config"),
         ])
         profiles: list[dict[str, Any]] = []
@@ -478,6 +565,7 @@ class BagSlamEngine:
             cand = Path(requested_profile).expanduser().resolve()
             allowed_cfg_roots = [
                 (self.data_dir / "slam_profiles").resolve(),
+                (self.repo_root / "config" / "slam_profiles").resolve(),
                 Path("/home/omah/Work/robust_slam/bringup/config").resolve(),
             ]
             if cand.is_file() and any(str(cand).startswith(str(r)) for r in allowed_cfg_roots):
@@ -548,6 +636,8 @@ class BagSlamEngine:
                 "paused": bool(paused if paused is not None else (self._state == "paused")),
                 "stop": bool(stop),
             }
+            if self._engine_mode == "motrixsim_lio":
+                payload.update(self._sim_ctrl)
         try:
             tmp = out_dir / "control.json.tmp"
             tmp.write_text(json.dumps(payload), encoding="utf-8")
@@ -833,36 +923,10 @@ class BagSlamEngine:
         if not any(str(src).startswith(str(root)) for root in allowed_roots):
             raise ValueError("安全限制：仅允许加载工作区、data/bags 或实验室地图目录下的 Bag/PCD 文件")
 
-        self.stop()
+        self.stop(hard=True)
         self._stop_evt.clear()
         self._pause_evt.clear()
-        with self._lock:
-            self._state = "loading"
-            self._source_path = str(src)
-            self._source_name = src.name
-            self._source_format = src.suffix.lower().lstrip(".") or "dir"
-            self._speed = max(0.25, min(10.0, float(speed)))
-            self._resolution = max(0.02, min(0.5, float(resolution)))
-            self._z_min = float(z_min)
-            self._z_max = float(z_max)
-            self._frames_done = 0
-            self._frames_total = 0
-            self._sim_time_s = 0.0
-            self._sim_duration_s = 0.0
-            self._points_accumulated = 0
-            self._trajectory = []
-            self._accum_pts = []
-            self._last_error = ""
-            self._preview_png = b""
-            self._engine_mode = "python_raycast"
-            self._lio_meta = {}
-            self._lio_live_xyz = bytearray()
-            self._lio_live_labels = bytearray()
-            self._lio_live_traj = []
-            self._lio_live_count = 0
-            self._lio_live_rev = 0
-            self._lio_last_png_ts = 0.0
-            self._lio_live_bounds = {}
+        self._reset_run_state(str(src), src.name, src.suffix.lower().lstrip(".") or "dir", speed, resolution, z_min, z_max)
 
         # Scheme 2: Auto-dispatch LiDAR+IMU ROS 2 .db3 bags to native Robust-SLAM C++ LIO!
         runner_bin = self._find_lio_runner_bin()
@@ -890,10 +954,267 @@ class BagSlamEngine:
         t.start()
         return self.status()
 
+    def _reset_run_state(
+        self,
+        source_path: str,
+        source_name: str,
+        source_format: str,
+        speed: float,
+        resolution: float,
+        z_min: float = 0.15,
+        z_max: float = 2.10,
+    ) -> None:
+        with self._lock:
+            self._state = "loading"
+            self._source_path = source_path
+            self._source_name = source_name
+            self._source_format = source_format
+            self._speed = max(0.25, min(16.0, float(speed)))
+            self._resolution = max(0.02, min(0.5, float(resolution)))
+            self._z_min = float(z_min)
+            self._z_max = float(z_max)
+            self._frames_done = 0
+            self._frames_total = 0
+            self._sim_time_s = 0.0
+            self._sim_duration_s = 0.0
+            self._points_accumulated = 0
+            self._trajectory = []
+            self._accum_pts = []
+            self._last_error = ""
+            self._preview_png = b""
+            self._engine_mode = "python_raycast"
+            self._lio_meta = {}
+            self._lio_live_xyz = bytearray()
+            self._lio_live_labels = bytearray()
+            self._lio_live_traj = []
+            self._lio_live_count = 0
+            self._lio_live_rev = 0
+            self._lio_last_png_ts = 0.0
+            self._lio_live_bounds = {}
+            self._sim_meta = {}
+            self._sim_gt_traj = []
+            self._sim_plan_path = None
+            self._sim_ctrl = {}
+            self._sim_db3_path = ""
+            self._sim_scene = ""
+            self._hard_stop = False
+
+    # ---- Mode A + B: MotrixSim 1.0 live simulated mapping ----
+
+    def start_sim(
+        self,
+        scene: str,
+        drive_mode: str = "auto",
+        speed: float = 2.0,
+        resolution: float = 0.05,
+        max_time_s: float = 900.0,
+        record_db3: bool = True,
+        auto_finish: bool = True,
+        profile_path: str = "auto",
+    ) -> dict[str, Any]:
+        info = self.list_sim_scenes()
+        if not info.get("available"):
+            raise ValueError(f"MotrixSim 1.0 仿真建图不可用: {info.get('reason') or '环境未就绪'}")
+        scenes = {s.get("id"): s for s in info.get("scenes") or []}
+        sc = scenes.get(scene)
+        if sc is None or not sc.get("available"):
+            raise ValueError(f"未知或不可用的 MotrixSim 场景: {scene}")
+        drive = drive_mode if drive_mode in ("auto", "manual") else "auto"
+        sim_py = self._find_sim_python()
+        runner = self._find_lio_runner_bin()
+        if sim_py is None or runner is None:
+            raise ValueError("MotrixSim Python 环境或 robust_lio_bag_runner 缺失")
+        cfg = ""
+        if profile_path and profile_path not in ("auto", "default", "generic"):
+            cfg = self._auto_select_profile_for_db3(Path("/nonexistent.db3"), profile_path)
+        cfg = cfg or self._sim_profile_path()
+        if not cfg:
+            raise ValueError("缺少仿真 SLAM 配置 config/slam_profiles/motrixsim_r1pro_mid360.yaml")
+
+        self.stop(hard=True)
+        self._stop_evt.clear()
+        self._pause_evt.clear()
+        max_t = max(20.0, min(3600.0, float(max_time_s)))
+        self._reset_run_state(f"motrixsim://{scene}", f"motrixsim_{scene}", "motrixsim", speed, resolution)
+        ts_tag = time.strftime("%Y%m%d_%H%M%S")
+        run_dir = self.data_dir / "bag_slam_runs" / f"sim_{scene}_{int(time.time() * 1000)}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        db3_path = self.bags_dir / f"motrixsim_{scene}_{ts_tag}.db3" if record_db3 else None
+        with self._lock:
+            self._engine_mode = "motrixsim_lio"
+            self._lio_out_dir = run_dir
+            self._lio_config_path = cfg
+            self._sim_scene = scene
+            self._sim_db3_path = str(db3_path) if db3_path else ""
+            self._sim_ctrl = {"drive_mode": drive, "teleop": {}, "auto_finish": bool(auto_finish)}
+            self._frames_total = int(max_t * 10)
+            self._sim_duration_s = max_t
+            self._sim_meta = {"scene": scene, "scene_label": sc.get("label", scene), "drive_mode": drive, "phase": "loading"}
+        self._write_lio_control(speed=self._speed, paused=False, stop=False)
+
+        worker_cmd = [
+            str(sim_py), "-u", str(self._sim_worker_script()),
+            "--scene", scene,
+            "--lab-root", str(self._sim_lab_root()),
+            "--out-dir", str(run_dir),
+            "--control-file", str(run_dir / "control.json"),
+            "--drive", drive,
+            "--speed", f"{self._speed:.2f}",
+            "--max-time", f"{max_t:.1f}",
+            "--backend-dir", str(self.repo_root / "backend"),
+        ]
+        if db3_path is not None:
+            worker_cmd.extend(["--record-db3", str(db3_path)])
+        if not auto_finish:
+            worker_cmd.append("--no-auto-finish")
+        runner_cmd = [
+            str(runner), "-", str(run_dir),
+            "--config", cfg,
+            "--voxel", f"{max(0.05, self._resolution):.3f}",
+            "--loop", "1",
+            "--duration", f"{max_t:.1f}",
+            "--control-file", str(run_dir / "control.json"),
+        ]
+        t = threading.Thread(
+            target=self._run_sim_pipeline_worker,
+            args=(worker_cmd, runner_cmd, run_dir),
+            name="motrixsim-slam-worker",
+            daemon=True,
+        )
+        self._worker = t
+        t.start()
+        return self.status()
+
+    def sim_set_drive_mode(self, mode: str) -> dict[str, Any]:
+        if mode not in ("auto", "manual"):
+            raise ValueError("drive_mode 仅支持 auto / manual")
+        with self._lock:
+            if self._engine_mode != "motrixsim_lio":
+                raise ValueError("当前未运行 MotrixSim 仿真建图")
+            self._sim_ctrl["drive_mode"] = mode
+            self._sim_ctrl["teleop"] = {}
+        self._write_lio_control()
+        return self.status()
+
+    def sim_teleop(self, vx: float, vy: float, wz: float) -> dict[str, Any]:
+        """Dead-man teleop for the simulated R1 Pro (expires after 0.6 s inside the worker)."""
+        with self._lock:
+            if self._engine_mode != "motrixsim_lio" or self._state not in ("loading", "running", "paused"):
+                raise ValueError("当前未运行 MotrixSim 仿真建图")
+            moving = abs(vx) > 1e-3 or abs(vy) > 1e-3 or abs(wz) > 1e-3
+            takeover = moving and self._sim_ctrl.get("drive_mode") != "manual"
+            if takeover:
+                self._sim_ctrl["drive_mode"] = "manual"  # human takeover from the autopilot
+            self._sim_ctrl["teleop"] = {
+                "vx": max(-0.6, min(0.8, float(vx))),
+                "vy": max(-0.5, min(0.5, float(vy))),
+                "wz": max(-1.0, min(1.0, float(wz))),
+                "ts": time.time(),
+            }
+            mode_now = self._sim_ctrl.get("drive_mode")
+        self._write_lio_control()
+        return {"ok": True, "drive_mode": mode_now, "takeover": takeover}
+
+    def _ingest_sim_status(self, out_dir: Path) -> None:
+        p = out_dir / "sim_status.json"
+        if not p.is_file():
+            return
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(d, dict):
+            return
+        traj = d.pop("gt_trajectory", None)
+        plan = d.pop("plan_path", None)
+        with self._lock:
+            self._sim_meta.update(d)
+            if isinstance(traj, list):
+                self._sim_gt_traj = traj
+            self._sim_plan_path = plan if isinstance(plan, list) else None
+            err = str(d.get("error") or "")
+            if err and not self._last_error:
+                self._last_error = err
+
+    def _run_sim_pipeline_worker(self, worker_cmd: list[str], runner_cmd: list[str], out_dir: Path) -> None:
+        wlog = open(out_dir / "worker.log", "wb")
+        rlog = open(out_dir / "runner.log", "wb")
+        try:
+            p_worker = subprocess.Popen(worker_cmd, stdout=subprocess.PIPE, stderr=wlog, stdin=subprocess.DEVNULL)
+            p_runner = subprocess.Popen(runner_cmd, stdin=p_worker.stdout, stdout=rlog, stderr=subprocess.STDOUT)
+            if p_worker.stdout is not None:
+                p_worker.stdout.close()  # runner owns the read end; worker gets EPIPE if the runner exits
+        except Exception as exc:
+            with self._lock:
+                self._state = "error"
+                self._last_error = f"启动 MotrixSim 仿真建图失败: {exc}"
+            wlog.close()
+            rlog.close()
+            return
+        self._sim_proc = p_worker
+        self._lio_proc = p_runner
+
+        while p_runner.poll() is None:
+            if self._hard_stop:
+                break
+            self._ingest_sim_status(out_dir)
+            self._ingest_lio_artifacts(out_dir)
+            time.sleep(0.22)
+
+        if self._hard_stop:
+            for p in (p_worker, p_runner):
+                if p.poll() is None:
+                    p.terminate()
+            for p in (p_worker, p_runner):
+                try:
+                    p.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        else:
+            try:
+                p_worker.wait(timeout=8.0)
+            except subprocess.TimeoutExpired:
+                p_worker.terminate()
+                try:
+                    p_worker.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    p_worker.kill()
+        wlog.close()
+        rlog.close()
+        self._ingest_sim_status(out_dir)
+        self._ingest_lio_artifacts(out_dir)
+        rc = p_runner.returncode
+        self._sim_proc = None
+        self._lio_proc = None
+        with self._lock:
+            final_pcd = str(self._lio_meta.get("final_pcd_path") or "")
+            if self._hard_stop:
+                if self._state not in ("completed", "error"):
+                    self._state = "idle"
+            elif final_pcd and Path(final_pcd).is_file():
+                self._state = "completed"
+            elif rc == 0 and self._lio_live_count > 0:
+                self._state = "completed"
+            else:
+                self._state = "error"
+                if not self._last_error:
+                    try:
+                        tail = (out_dir / "worker.log").read_text(encoding="utf-8", errors="ignore").strip().splitlines()[-3:]
+                    except OSError:
+                        tail = []
+                    self._last_error = f"MotrixSim 仿真建图异常退出 (runner code={rc}) {' | '.join(tail)}"[:400]
+            if self._sim_db3_path and Path(self._sim_db3_path).is_file():
+                db3 = dict(self._sim_meta.get("db3") or {})
+                db3["path"] = self._sim_db3_path
+                db3["name"] = Path(self._sim_db3_path).name
+                db3["size_mb"] = round(Path(self._sim_db3_path).stat().st_size / 1048576.0, 1)
+                db3["ready"] = True
+                self._sim_meta["db3"] = db3
+
     def set_speed(self, speed: float) -> dict[str, Any]:
         with self._lock:
             self._speed = max(0.25, min(16.0, float(speed)))
-            is_lio = self._engine_mode == "robust_slam_lio"
+            is_lio = self._engine_mode in LIO_ENGINES
             spd = self._speed
         if is_lio:
             self._write_lio_control(speed=spd)
@@ -901,7 +1222,7 @@ class BagSlamEngine:
 
     def pause(self) -> dict[str, Any]:
         with self._lock:
-            is_lio = self._engine_mode == "robust_slam_lio"
+            is_lio = self._engine_mode in LIO_ENGINES
             if self._state == "running":
                 self._pause_evt.set()
                 self._state = "paused"
@@ -911,7 +1232,7 @@ class BagSlamEngine:
 
     def resume(self) -> dict[str, Any]:
         with self._lock:
-            is_lio = self._engine_mode == "robust_slam_lio"
+            is_lio = self._engine_mode in LIO_ENGINES
             if self._state == "paused":
                 self._pause_evt.clear()
                 self._state = "running"
@@ -919,11 +1240,26 @@ class BagSlamEngine:
             self._write_lio_control(paused=False)
         return self.status()
 
-    def stop(self) -> dict[str, Any]:
+    def stop(self, hard: bool = False) -> dict[str, Any]:
+        # MotrixSim mode: a normal stop means "finish mapping" -> worker ends the stream, the LIO runner
+        # runs final PGO + HD map export in the background (state=finalizing -> completed).
+        if self._engine_mode == "motrixsim_lio" and not hard:
+            with self._lock:
+                active = self._state in ("loading", "running", "paused")
+                if active:
+                    self._state = "finalizing"
+            if active:
+                self._write_lio_control(paused=False, stop=True)
+            return self.status()
         self._stop_evt.set()
         self._pause_evt.clear()
-        if self._engine_mode == "robust_slam_lio":
+        if self._engine_mode in LIO_ENGINES:
             self._write_lio_control(paused=False, stop=True)
+        if self._engine_mode == "motrixsim_lio":
+            self._hard_stop = True
+            sp = self._sim_proc
+            if sp is not None and sp.poll() is None:
+                sp.terminate()
         proc = self._lio_proc
         if proc is not None and proc.poll() is None:
             try:
@@ -934,13 +1270,14 @@ class BagSlamEngine:
                     proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+        self._sim_proc = None
         self._lio_proc = None
         w = self._worker
         if w is not None and w.is_alive():
             w.join(timeout=2.5)
         self._worker = None
         with self._lock:
-            if self._state in ("loading", "running", "paused"):
+            if self._state in ("loading", "running", "paused", "finalizing"):
                 self._state = "idle"
         return self.status()
 
@@ -981,6 +1318,18 @@ class BagSlamEngine:
                 "lidar_topic": str(meta.get("lidar_topic", "")),
                 "imu_topic": str(meta.get("imu_topic", "")),
                 "last_error": self._last_error,
+                "source_kind": str(meta.get("source_kind", "")),
+                "gt_ate": {
+                    "samples": int(meta.get("gt_samples", 0) or 0),
+                    "mean_m": meta.get("gt_ate_mean_m"),
+                    "rmse_m": meta.get("gt_ate_rmse_m"),
+                    "max_m": meta.get("gt_ate_max_m"),
+                    "cur_m": meta.get("gt_err_cur_m"),
+                    "final_rmse_m": meta.get("gt_final_rmse_m"),
+                    "final_max_m": meta.get("gt_final_max_m"),
+                } if int(meta.get("gt_samples", 0) or 0) > 0 else None,
+                "sim": ({**self._sim_meta, "drive_mode": self._sim_ctrl.get("drive_mode", self._sim_meta.get("drive_mode"))}
+                        if self._engine_mode == "motrixsim_lio" else None),
             }
 
     def get_preview_png(self) -> bytes:
@@ -1014,7 +1363,16 @@ class BagSlamEngine:
         req_rev = int(rev)
         with self._lock:
             st = self.status()
-            if self._engine_mode == "robust_slam_lio" and self._lio_live_count > 0:
+            sim_extra: dict[str, Any] = {}
+            if self._engine_mode == "motrixsim_lio":
+                sim_extra = {
+                    "gt_trajectory": [[p[0], p[1], 0.0] for p in self._sim_gt_traj[-4000:] if isinstance(p, list) and len(p) >= 2],
+                    "plan_path": self._sim_plan_path,
+                    "sim_goal": self._sim_meta.get("goal"),
+                    "sim": st.get("sim"),
+                    "gt_ate": st.get("gt_ate"),
+                }
+            if self._engine_mode in LIO_ENGINES and self._lio_live_count > 0:
                 n = min(self._lio_live_count, cap)
                 cur_rev = self._lio_live_rev
                 traj = list(self._lio_live_traj)
@@ -1031,7 +1389,7 @@ class BagSlamEngine:
                         "count": delta_n,
                         "total_count": n,
                         "total_accumulated": st["points_accumulated"],
-                        "engine": "robust_slam_lio",
+                        "engine": self._engine_mode,
                         "state": st["state"],
                         "progress_pct": st["progress_pct"],
                         "xyz_b64": base64.b64encode(xyz_slice).decode("ascii") if delta_n > 0 else "",
@@ -1043,6 +1401,7 @@ class BagSlamEngine:
                         "loops": st["loops"],
                         "median_ms": st["median_ms"],
                         "path_m": st["path_m"],
+                        **sim_extra,
                     }
                 xyz_raw = bytes(self._lio_live_xyz[: n * 12])
                 lbl_raw = bytes(self._lio_live_labels[: n])
@@ -1054,7 +1413,7 @@ class BagSlamEngine:
                     "count": n,
                     "total_count": n,
                     "total_accumulated": st["points_accumulated"],
-                    "engine": "robust_slam_lio",
+                    "engine": self._engine_mode,
                     "state": st["state"],
                     "progress_pct": st["progress_pct"],
                     "xyz_b64": base64.b64encode(xyz_raw).decode("ascii"),
@@ -1066,6 +1425,7 @@ class BagSlamEngine:
                     "loops": st["loops"],
                     "median_ms": st["median_ms"],
                     "path_m": st["path_m"],
+                    **sim_extra,
                 }
 
             pts = list(self._accum_pts)
@@ -1092,6 +1452,7 @@ class BagSlamEngine:
                 "loops": st["loops"],
                 "median_ms": st["median_ms"],
                 "path_m": st["path_m"],
+                **sim_extra,
             }
 
         stride = max(1, len(pts) // cap)
@@ -1140,14 +1501,17 @@ class BagSlamEngine:
             engine_mode = self._engine_mode
             stem = Path(self._source_name or "bag_slam").stem
             res = self._resolution
-            display_name = (map_name or f"Bag-SLAM: {stem} ({res}m)").strip()[:80]
+            is_sim = engine_mode == "motrixsim_lio"
+            default_name = f"MotrixSim 仿真建图: {self._sim_scene} ({res}m)" if is_sim else f"Bag-SLAM: {stem} ({res}m)"
+            display_name = (map_name or default_name).strip()[:80]
             final_pcd_str = str(self._lio_meta.get("final_pcd_path") or "")
             lio_xyz = self._lio_live_xyz
             lio_cnt = self._lio_live_count
             ox, oy = self._origin_x, self._origin_y
             z_min, z_max = self._z_min, self._z_max
 
-        if engine_mode == "robust_slam_lio":
+        if engine_mode in LIO_ENGINES:
+            tags = ["r1pro", "motrixsim"] if is_sim else ["r1pro"]
             final_pcd = Path(final_pcd_str) if final_pcd_str else None
             if final_pcd is not None and final_pcd.is_file() and final_pcd.stat().st_size > 128:
                 return self.maps.import_upload(
@@ -1158,7 +1522,7 @@ class BagSlamEngine:
                     resolution=res,
                     z_min=z_min,
                     z_max=z_max,
-                    robot_tags=["r1pro"],
+                    robot_tags=tags,
                 )
             if lio_cnt >= 32 and len(lio_xyz) >= lio_cnt * 12:
                 pts_live: list[tuple[float, float, float]] = []
@@ -1173,7 +1537,7 @@ class BagSlamEngine:
                     resolution=res,
                     z_min=z_min,
                     z_max=z_max,
-                    robot_tags=["r1pro"],
+                    robot_tags=tags,
                 )
             raise ValueError("Robust-SLAM LIO 尚未累积足够 3D 点云，请等待建图推进几秒后再固化")
 
@@ -1244,12 +1608,27 @@ class BagSlamEngine:
                         "lidar_topic": str(st_data.get("lidar_topic") or ""),
                         "imu_topic": str(st_data.get("imu_topic") or ""),
                         "final_pcd_path": str(st_data.get("final_pcd_path") or ""),
+                        "source_kind": str(st_data.get("source_kind") or ""),
+                        "gt_samples": int(st_data.get("gt_samples") or 0),
+                        "gt_ate_mean_m": st_data.get("gt_ate_mean_m"),
+                        "gt_ate_rmse_m": st_data.get("gt_ate_rmse_m"),
+                        "gt_ate_max_m": st_data.get("gt_ate_max_m"),
+                        "gt_err_cur_m": st_data.get("gt_err_cur_m"),
+                        "gt_final_rmse_m": st_data.get("gt_final_rmse_m") if (st_data.get("gt_final_rmse_m") or -1) >= 0 else None,
+                        "gt_final_max_m": st_data.get("gt_final_max_m") if (st_data.get("gt_final_max_m") or -1) >= 0 else None,
                     }
                     err = str(st_data.get("error") or "")
                     if err:
                         self._last_error = err
                     raw_state = str(st_data.get("state") or "")
-                    if raw_state in ("loading", "running", "paused", "completed", "error"):
+                    if self._engine_mode == "motrixsim_lio":
+                        # The live simulator owns pause/finalize semantics; completion is decided after the
+                        # runner exits (it reports `stopped` when the user finishes the run early).
+                        if raw_state == "error":
+                            self._state = "error"
+                        elif raw_state == "running" and self._state == "loading":
+                            self._state = "running"
+                    elif raw_state in ("loading", "running", "paused", "completed", "error"):
                         self._state = raw_state
             except Exception:
                 pass
