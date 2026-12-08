@@ -1249,6 +1249,10 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             raise HTTPException(status_code=404, detail="尚未生成 Bag-SLAM 实时建图预览")
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/navigation/bag-slam/cloud")
+    def get_bag_slam_live_cloud(max_points: int = Query(45000, ge=1000, le=90000)) -> dict[str, Any]:
+        return ctx.bag_slam.get_live_cloud(max_points=max_points)
+
     @app.post("/api/navigation/bag-slam/save")
     def save_bag_slam_to_registry(body: dict[str, Any] | None = None) -> dict[str, Any]:
         body = body or {}

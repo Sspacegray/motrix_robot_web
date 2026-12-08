@@ -29,6 +29,8 @@ import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
   let mapImage = null;
+  let bagSlamLive3DActive = false;
+  let pullBagSlamLive3DCloud = async () => {};
   let mapCatalog = [];
   let activeMap = {
     id: "fast_slam_20260914",
@@ -260,6 +262,7 @@ export function initNavigationTab(container) {
             <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamStart">▶ 开始建图</button>
             <button type="button" class="btn btn-sm" id="btnBagSlamPause">⏸ 暂停</button>
             <button type="button" class="btn btn-sm btn-danger" id="btnBagSlamStop">■ 停止</button>
+            <button type="button" class="btn btn-sm" id="btnBagSlamView3D" title="将上方地图区切换到 3D 视口实时观看点云生长与 LIO 轨迹">🧊 3D 实时建图</button>
             <input type="text" id="bagSlamSaveName" class="form-input" placeholder="保存地图名（可选）" style="width:180px; padding:3px 8px; font-size:11px; font-family:var(--font-mono); margin-left:auto;">
             <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamSave" title="将当前建图结果固化到地图库并立即在顶部自选地图切换">固化至自选地图</button>
           </div>
@@ -1425,10 +1428,14 @@ export function initNavigationTab(container) {
     updateCloudPlanUi();
     if (threeD) {
       stopAnimLoop();
-      ensureActiveCloud(false);
+      if (bagSlamLive3DActive) {
+        pullBagSlamLive3DCloud(true);
+      } else {
+        ensureActiveCloud(false);
+        syncCloudOverlays();
+      }
       cloudViewer.resize();
       cloudViewer.setActive(true);
-      syncCloudOverlays();
     } else {
       cloudViewer.setActive(false);
       syncCanvasSize(false);
@@ -1442,6 +1449,7 @@ export function initNavigationTab(container) {
   const mapSelect = container.querySelector("#navMapSelect");
   const saveLiveMapBtn = container.querySelector("#navSaveLiveMapBtn");
   mapSelect.addEventListener("change", () => {
+    bagSlamLive3DActive = false;
     const found = mapCatalog.find(m => m.id === mapSelect.value);
     if (found) {
       applySelectedMap(found);
@@ -4213,9 +4221,81 @@ export function initNavigationTab(container) {
   const bagProgressBar = container.querySelector("#bagSlamProgressBar");
   const bagStatsText = container.querySelector("#bagSlamStatsText");
   const bagSpeedBtns = container.querySelectorAll(".bag-speed-btn");
-  let bagSelectedSpeed = 1.0;
+  let bagSelectedSpeed = 2.0;
   let bagSlamPollTimer = null;
   let bagSourcesLoaded = false;
+  let bagSlamCameraSeeded = false;
+  let bagSlamLastCloudPoll = 0;
+
+  function decodeB64ToUint8(b64) {
+    if (!b64) return new Uint8Array(0);
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  pullBagSlamLive3DCloud = async (force = false) => {
+    if (!bagSlamLive3DActive || mapView !== "cloud3d") return;
+    const now = performance.now();
+    if (!force && now - bagSlamLastCloudPoll < 450) return;
+    bagSlamLastCloudPoll = now;
+    try {
+      const data = await api.getBagSlamCloud(45000);
+      if (!data || !data.count || !data.xyz_b64) return;
+      const xyzBytes = decodeB64ToUint8(data.xyz_b64);
+      const lblBytes = decodeB64ToUint8(data.labels_b64);
+      const positions = new Float32Array(xyzBytes.buffer, xyzBytes.byteOffset, data.count * 3);
+      const colors = new Float32Array(data.count * 3);
+      const minZ = Number.isFinite(data.bounds?.minZ) ? data.bounds.minZ : -0.5;
+      const maxZ = Math.max(minZ + 0.5, Number.isFinite(data.bounds?.maxZ) ? data.bounds.maxZ : 3.0);
+      const zSpan = maxZ - minZ;
+
+      for (let i = 0; i < data.count; i++) {
+        const z = positions[i * 3 + 2];
+        const lbl = lblBytes[i] ?? 1;
+        if (lbl === 0) {
+          // Ground: crisp muted slate-teal
+          colors[i * 3] = 0.24;
+          colors[i * 3 + 1] = 0.52;
+          colors[i * 3 + 2] = 0.62;
+        } else if (lbl === 2) {
+          // Ceiling: subtle dim indigo so indoor walls stay unobstructed
+          colors[i * 3] = 0.36;
+          colors[i * 3 + 1] = 0.38;
+          colors[i * 3 + 2] = 0.68;
+        } else {
+          // Obstacles / walls: vivid height gradient cyan -> emerald -> amber
+          const t = Math.max(0, Math.min(1, (z - minZ) / zSpan));
+          colors[i * 3] = 0.14 + 0.84 * t;
+          colors[i * 3 + 1] = 0.78 + 0.16 * Math.sin(t * Math.PI);
+          colors[i * 3 + 2] = 0.96 - 0.72 * t;
+        }
+      }
+
+      cloudViewer.setCloud(
+        {
+          positions,
+          colors,
+          count: data.count,
+          totalCount: data.total_accumulated || data.count,
+          bounds: data.bounds,
+        },
+        { preserveCamera: bagSlamCameraSeeded }
+      );
+      bagSlamCameraSeeded = true;
+
+      const traj = Array.isArray(data.trajectory) ? data.trajectory : [];
+      cloudViewer.setOverlays({
+        pose: data.current_pose || null,
+        goal: null,
+        path: traj,
+        waypoints: [],
+        virtualWalls: [],
+        activeNav: true,
+      });
+    } catch (_) {}
+  }
 
   function stopBagSlamPoll() {
     if (bagSlamPollTimer) {
@@ -4270,6 +4350,12 @@ export function initNavigationTab(container) {
     if (bagStatsText) {
       if (s === "error") {
         bagStatsText.textContent = `建图报错: ${st.last_error || "未知错误"}`;
+      } else if (st.engine === "robust_slam_lio") {
+        bagStatsText.textContent =
+          `引擎=Robust-SLAM C++ LIO (${st.imu_unit || "auto"}) | 源=${st.source_name || "--"} | ` +
+          `进度=${st.frames_done}/${st.frames_total} (${st.progress_pct}%) | 倍速=${st.speed}x | ` +
+          `关键帧=${st.keyframes || 0} | 回环=${st.loops || 0} | 耗时=${Number(st.median_ms || 0).toFixed(1)}ms/帧 | ` +
+          `里程=${Number(st.path_m || 0).toFixed(1)}m | 3D点=${st.points_accumulated}`;
       } else {
         bagStatsText.textContent =
           `源=${st.source_name || "--"} (${st.source_format || "--"}) | 进度=${st.frames_done}/${st.frames_total} (${st.progress_pct}%) | ` +
@@ -4278,6 +4364,9 @@ export function initNavigationTab(container) {
     }
     const pauseBtn = container.querySelector("#btnBagSlamPause");
     if (pauseBtn) pauseBtn.textContent = s === "paused" ? "▶ 继续" : "⏸ 暂停";
+    if (st.has_live_cloud && bagSlamLive3DActive) {
+      pullBagSlamLive3DCloud(s === "completed");
+    }
     if (s === "completed" || s === "error" || s === "idle") {
       stopBagSlamPoll();
     }
@@ -4332,12 +4421,23 @@ export function initNavigationTab(container) {
     const res = parseFloat(container.querySelector("#bagSlamResInput")?.value || "0.05") || 0.05;
     try {
       const st = await api.startBagSlam({ source_path: srcPath, speed: bagSelectedSpeed, resolution: res });
+      bagSlamLive3DActive = true;
+      bagSlamCameraSeeded = false;
+      setMapView("cloud3d");
       renderBagSlamStatus(st);
       startBagSlamPoll();
-      notify(`已启动 Bag 建图（${bagSelectedSpeed}x 倍速，${res}m/pix）`, "success");
+      const engTag = st.engine === "robust_slam_lio" ? "Robust-SLAM C++ 3D LIO" : "渐进 SLAM";
+      notify(`已启动 ${engTag}（${bagSelectedSpeed}x 倍速，${res}m）— 上方 3D 视口将实时生长点云`, "success");
     } catch (err) {
       notify(`启动建图失败: ${err.message}`, "error");
     }
+  });
+
+  container.querySelector("#btnBagSlamView3D")?.addEventListener("click", () => {
+    bagSlamLive3DActive = true;
+    setMapView("cloud3d");
+    pullBagSlamLive3DCloud(true);
+    notify("已切换至 3D 实时建图视口（可拖拽旋转观察点云生长与 LIO 轨迹）", "info");
   });
 
   container.querySelector("#btnBagSlamPause")?.addEventListener("click", async () => {
@@ -4366,13 +4466,15 @@ export function initNavigationTab(container) {
     try {
       const res = await api.saveBagSlamMap({ name: customName });
       const mid = res?.map?.id;
-      notify(`已固化建图结果到地图库 (${mid || "custom"})`, "success");
+      bagSlamLive3DActive = false;
+      notify(`已固化 3D+2D 建图结果到地图库 (${mid || "custom"})`, "success");
       await refreshMapCatalog(api.currentRobotId, mid || null);
     } catch (err) {
       notify(`固化地图失败: ${err.message}`, "error");
     }
   });
 
+  highlightBagSpeed(bagSelectedSpeed);
   refreshBagSources();
 
   return {

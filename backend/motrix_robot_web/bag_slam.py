@@ -13,9 +13,13 @@ Zero-external-ROS-dependency progressive SLAM mapper for `motrix_robot_web`:
 
 from __future__ import annotations
 
+import base64
+import json
 import math
+import os
 import sqlite3
 import struct
+import subprocess
 import threading
 import time
 import zlib
@@ -407,6 +411,66 @@ class BagSlamEngine:
         self._preview_png = b""
         self._accum_pts: list[tuple[float, float, float]] = []
 
+        # Scheme 2: Real Robust-SLAM C++17 15D ESKF LIO subprocess state
+        self._engine_mode = "python_raycast"  # python_raycast | robust_slam_lio
+        self._lio_proc: subprocess.Popen[bytes] | None = None
+        self._lio_out_dir: Path | None = None
+        self._lio_meta: dict[str, Any] = {}
+        self._lio_live_xyz: bytes = b""
+        self._lio_live_labels: bytes = b""
+        self._lio_live_traj: list[list[float]] = []
+        self._lio_live_count: int = 0
+        self._lio_live_bounds: dict[str, float] = {}
+
+    def _find_lio_runner_bin(self) -> Path | None:
+        env_bin = os.environ.get("ROBUST_LIO_RUNNER_BIN", "").strip()
+        candidates = []
+        if env_bin:
+            candidates.append(Path(env_bin))
+        repo_root = self.frontend_dir.parent
+        candidates.append(repo_root / "bin" / "robust_lio_bag_runner")
+        candidates.append(Path("/home/omah/Work/motrix_robot_web/bin/robust_lio_bag_runner"))
+        for cand in candidates:
+            try:
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return cand
+            except OSError:
+                continue
+        return None
+
+    @staticmethod
+    def _db3_has_lidar_and_imu(src: Path) -> bool:
+        if src.suffix.lower() != ".db3" or not src.is_file():
+            return False
+        try:
+            con = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+            rows = con.execute("SELECT type FROM topics").fetchall()
+            con.close()
+            types = [str(r[0] or "") for r in rows]
+            has_pc2 = any("PointCloud2" in t for t in types)
+            has_imu = any("Imu" in t for t in types)
+            return has_pc2 and has_imu
+        except Exception:
+            return False
+
+    def _write_lio_control(self, *, speed: float | None = None, paused: bool | None = None, stop: bool = False) -> None:
+        out_dir = self._lio_out_dir
+        if not out_dir:
+            return
+        ctrl_path = out_dir / "control.json"
+        with self._lock:
+            payload = {
+                "speed": float(speed if speed is not None else self._speed),
+                "paused": bool(paused if paused is not None else (self._state == "paused")),
+                "stop": bool(stop),
+            }
+        try:
+            tmp = out_dir / "control.json.tmp"
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            tmp.replace(ctrl_path)
+        except OSError:
+            pass
+
     def list_sources(self) -> list[dict[str, Any]]:
         """Discover available ROS 2 bags (.db3/.mcap) and LiDAR .pcd datasets on host."""
         items: list[dict[str, Any]] = []
@@ -515,6 +579,32 @@ class BagSlamEngine:
             self._accum_pts = []
             self._last_error = ""
             self._preview_png = b""
+            self._engine_mode = "python_raycast"
+            self._lio_meta = {}
+            self._lio_live_xyz = b""
+            self._lio_live_labels = b""
+            self._lio_live_traj = []
+            self._lio_live_count = 0
+            self._lio_live_bounds = {}
+
+        # Scheme 2: Auto-dispatch LiDAR+IMU ROS 2 .db3 bags to native Robust-SLAM C++ LIO!
+        runner_bin = self._find_lio_runner_bin()
+        if runner_bin is not None and self._db3_has_lidar_and_imu(src):
+            run_dir = self.data_dir / "bag_slam_runs" / f"lio_{int(time.time() * 1000)}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                self._engine_mode = "robust_slam_lio"
+                self._lio_out_dir = run_dir
+            self._write_lio_control(speed=self._speed, paused=False, stop=False)
+            t = threading.Thread(
+                target=self._run_lio_subprocess_worker,
+                args=(runner_bin, src, run_dir),
+                name="bag-slam-lio-worker",
+                daemon=True,
+            )
+            self._worker = t
+            t.start()
+            return self.status()
 
         t = threading.Thread(target=self._run_worker, args=(src,), name="bag-slam-worker", daemon=True)
         self._worker = t
@@ -523,29 +613,52 @@ class BagSlamEngine:
 
     def set_speed(self, speed: float) -> dict[str, Any]:
         with self._lock:
-            self._speed = max(0.25, min(10.0, float(speed)))
+            self._speed = max(0.25, min(16.0, float(speed)))
+            is_lio = self._engine_mode == "robust_slam_lio"
+            spd = self._speed
+        if is_lio:
+            self._write_lio_control(speed=spd)
         return self.status()
 
     def pause(self) -> dict[str, Any]:
         with self._lock:
+            is_lio = self._engine_mode == "robust_slam_lio"
             if self._state == "running":
                 self._pause_evt.set()
                 self._state = "paused"
+        if is_lio:
+            self._write_lio_control(paused=True)
         return self.status()
 
     def resume(self) -> dict[str, Any]:
         with self._lock:
+            is_lio = self._engine_mode == "robust_slam_lio"
             if self._state == "paused":
                 self._pause_evt.clear()
                 self._state = "running"
+        if is_lio:
+            self._write_lio_control(paused=False)
         return self.status()
 
     def stop(self) -> dict[str, Any]:
         self._stop_evt.set()
         self._pause_evt.clear()
+        if self._engine_mode == "robust_slam_lio":
+            self._write_lio_control(paused=False, stop=True)
+        proc = self._lio_proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=2.5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        self._lio_proc = None
         w = self._worker
         if w is not None and w.is_alive():
-            w.join(timeout=2.0)
+            w.join(timeout=2.5)
         self._worker = None
         with self._lock:
             if self._state in ("loading", "running", "paused"):
@@ -555,9 +668,12 @@ class BagSlamEngine:
     def status(self) -> dict[str, Any]:
         with self._lock:
             pct = round((self._frames_done / max(1, self._frames_total)) * 100.0, 1) if self._frames_total else 0.0
+            meta = dict(self._lio_meta)
+            has_cloud = bool(self._lio_live_count > 0 or len(self._accum_pts) > 0)
             return {
                 "ok": True,
                 "state": self._state,
+                "engine": self._engine_mode,
                 "source_name": self._source_name,
                 "source_path": self._source_path,
                 "source_format": self._source_format,
@@ -576,6 +692,14 @@ class BagSlamEngine:
                 "origin": [round(self._origin_x, 3), round(self._origin_y, 3), 0.0],
                 "current_pose": dict(self._current_pose),
                 "has_preview": bool(self._preview_png),
+                "has_live_cloud": has_cloud,
+                "keyframes": int(meta.get("keyframes", 0)),
+                "loops": int(meta.get("loops", 0)),
+                "median_ms": float(meta.get("median_ms", 0.0)),
+                "path_m": float(meta.get("path_m", 0.0)),
+                "imu_unit": str(meta.get("imu_unit", "")),
+                "lidar_topic": str(meta.get("lidar_topic", "")),
+                "imu_topic": str(meta.get("imu_topic", "")),
                 "last_error": self._last_error,
             }
 
@@ -583,16 +707,154 @@ class BagSlamEngine:
         with self._lock:
             return self._preview_png
 
+    def get_live_cloud(self, max_points: int = 45000) -> dict[str, Any]:
+        """Return compact base64 Float32 3D point cloud + 3D trajectory for live Three.js visualization."""
+        cap = max(1000, min(90000, int(max_points)))
+        with self._lock:
+            st = self.status()
+            if self._engine_mode == "robust_slam_lio" and self._lio_live_count > 0:
+                n = self._lio_live_count
+                xyz_raw = self._lio_live_xyz
+                lbl_raw = self._lio_live_labels
+                traj = list(self._lio_live_traj)
+                bounds = dict(self._lio_live_bounds)
+                if n > cap:
+                    stride = max(1, n // cap)
+                    out_xyz = bytearray()
+                    out_lbl = bytearray()
+                    mv_x = memoryview(xyz_raw)
+                    mv_l = memoryview(lbl_raw)
+                    cnt = 0
+                    for i in range(0, n, stride):
+                        out_xyz.extend(mv_x[i * 12 : (i + 1) * 12])
+                        out_lbl.append(mv_l[i])
+                        cnt += 1
+                    xyz_raw = bytes(out_xyz)
+                    lbl_raw = bytes(out_lbl)
+                    n = cnt
+                return {
+                    "ok": True,
+                    "engine": "robust_slam_lio",
+                    "state": st["state"],
+                    "progress_pct": st["progress_pct"],
+                    "count": n,
+                    "total_accumulated": st["points_accumulated"],
+                    "xyz_b64": base64.b64encode(xyz_raw).decode("ascii"),
+                    "labels_b64": base64.b64encode(lbl_raw).decode("ascii"),
+                    "trajectory": traj,
+                    "current_pose": st["current_pose"],
+                    "bounds": bounds,
+                    "keyframes": st["keyframes"],
+                    "loops": st["loops"],
+                    "median_ms": st["median_ms"],
+                    "path_m": st["path_m"],
+                }
+
+            pts = list(self._accum_pts)
+            traj2d = list(self._trajectory)
+
+        if not pts:
+            return {
+                "ok": True,
+                "engine": st["engine"],
+                "state": st["state"],
+                "progress_pct": st["progress_pct"],
+                "count": 0,
+                "total_accumulated": 0,
+                "xyz_b64": "",
+                "labels_b64": "",
+                "trajectory": [[x, y, 0.25] for (x, y) in traj2d],
+                "current_pose": st["current_pose"],
+                "bounds": {"minX": -5.0, "maxX": 5.0, "minY": -5.0, "maxY": 5.0, "minZ": -0.5, "maxZ": 2.5},
+                "keyframes": st["keyframes"],
+                "loops": st["loops"],
+                "median_ms": st["median_ms"],
+                "path_m": st["path_m"],
+            }
+
+        stride = max(1, len(pts) // cap)
+        sampled = pts[::stride]
+        xyz_buf = bytearray(len(sampled) * 12)
+        lbl_buf = bytearray(len(sampled))
+        min_x = min_y = min_z = 1e9
+        max_x = max_y = max_z = -1e9
+        for i, (px, py, pz) in enumerate(sampled):
+            struct.pack_into("<3f", xyz_buf, i * 12, px, py, pz)
+            lbl_buf[i] = 0 if pz < 0.15 else (2 if pz > 2.2 else 1)
+            if px < min_x: min_x = px
+            if px > max_x: max_x = px
+            if py < min_y: min_y = py
+            if py > max_y: max_y = py
+            if pz < min_z: min_z = pz
+            if pz > max_z: max_z = pz
+        return {
+            "ok": True,
+            "engine": st["engine"],
+            "state": st["state"],
+            "progress_pct": st["progress_pct"],
+            "count": len(sampled),
+            "total_accumulated": len(pts),
+            "xyz_b64": base64.b64encode(bytes(xyz_buf)).decode("ascii"),
+            "labels_b64": base64.b64encode(bytes(lbl_buf)).decode("ascii"),
+            "trajectory": [[x, y, 0.25] for (x, y) in traj2d],
+            "current_pose": st["current_pose"],
+            "bounds": {
+                "minX": round(min_x, 3), "maxX": round(max_x, 3),
+                "minY": round(min_y, 3), "maxY": round(max_y, 3),
+                "minZ": round(min_z, 3), "maxZ": round(max_z, 3),
+            },
+            "keyframes": st["keyframes"],
+            "loops": st["loops"],
+            "median_ms": st["median_ms"],
+            "path_m": st["path_m"],
+        }
+
     def save_to_registry(self, map_name: str = "", map_id: str = "") -> dict[str, Any]:
+        with self._lock:
+            engine_mode = self._engine_mode
+            stem = Path(self._source_name or "bag_slam").stem
+            res = self._resolution
+            display_name = (map_name or f"Bag-SLAM: {stem} ({res}m)").strip()[:80]
+            final_pcd_str = str(self._lio_meta.get("final_pcd_path") or "")
+            lio_xyz = self._lio_live_xyz
+            lio_cnt = self._lio_live_count
+            ox, oy = self._origin_x, self._origin_y
+            z_min, z_max = self._z_min, self._z_max
+
+        if engine_mode == "robust_slam_lio":
+            final_pcd = Path(final_pcd_str) if final_pcd_str else None
+            if final_pcd is not None and final_pcd.is_file() and final_pcd.stat().st_size > 128:
+                return self.maps.import_upload(
+                    raw_bytes=final_pcd.read_bytes(),
+                    filename=f"{stem}_lio_hd.pcd",
+                    name=display_name,
+                    map_id=map_id,
+                    resolution=res,
+                    z_min=z_min,
+                    z_max=z_max,
+                    robot_tags=["r1pro"],
+                )
+            if lio_cnt >= 32 and len(lio_xyz) >= lio_cnt * 12:
+                pts_live: list[tuple[float, float, float]] = []
+                for i in range(lio_cnt):
+                    pts_live.append(struct.unpack_from("<3f", lio_xyz, i * 12))
+                pcd_bytes = encode_binary_pcd_xyz(pts_live)
+                return self.maps.import_upload(
+                    raw_bytes=pcd_bytes,
+                    filename=f"{stem}_lio_live.pcd",
+                    name=display_name,
+                    map_id=map_id,
+                    resolution=res,
+                    z_min=z_min,
+                    z_max=z_max,
+                    robot_tags=["r1pro"],
+                )
+            raise ValueError("Robust-SLAM LIO 尚未累积足够 3D 点云，请等待建图推进几秒后再固化")
+
         with self._lock:
             if not self._grid_gray or self._grid_w <= 0 or self._grid_h <= 0:
                 raise ValueError("尚未生成有效 SLAM 栅格地图，请先运行 Bag 建图")
             pts = list(self._accum_pts)
-            res = self._resolution
-            ox, oy = self._origin_x, self._origin_y
-            stem = Path(self._source_name or "bag_slam").stem
-            display_name = (map_name or f"Bag-SLAM: {stem} ({self._resolution}m)").strip()[:80]
-            # Keep raw occupancy grayscale (205 unknown, 254 free, 0 occupied) cleanly for Nav2
             gray_png = encode_png_gray(self._grid_w, self._grid_h, self._grid_gray)
 
         # If we have accumulated 3D points, import as `.pcd` so MapRegistry stores BOTH 3D cloud + sliced 2D map!
@@ -608,8 +870,8 @@ class BagSlamEngine:
                 resolution=res,
                 origin_x=ox,
                 origin_y=oy,
-                z_min=self._z_min,
-                z_max=self._z_max,
+                z_min=z_min,
+                z_max=z_max,
                 robot_tags=["r1pro"],
             )
         return self.maps.import_upload(
@@ -622,6 +884,212 @@ class BagSlamEngine:
             origin_y=oy,
             robot_tags=["r1pro"],
         )
+
+    # ---- Scheme 2: Real Robust-SLAM C++ LIO Subprocess Worker ----
+
+    def _ingest_lio_artifacts(self, out_dir: Path) -> None:
+        status_path = out_dir / "live_status.json"
+        cloud_path = out_dir / "live_cloud.bin"
+
+        if status_path.is_file():
+            try:
+                st_data = json.loads(status_path.read_text(encoding="utf-8"))
+                with self._lock:
+                    self._frames_done = int(st_data.get("frames_done") or 0)
+                    self._frames_total = int(st_data.get("frames_total") or 0)
+                    self._sim_time_s = float(st_data.get("sim_time_s") or 0.0)
+                    self._sim_duration_s = float(st_data.get("sim_duration_s") or 0.0)
+                    self._points_accumulated = int(st_data.get("points_accumulated") or 0)
+                    cp = st_data.get("current_pose")
+                    if isinstance(cp, dict):
+                        self._current_pose = {
+                            "x": round(float(cp.get("x") or 0.0), 4),
+                            "y": round(float(cp.get("y") or 0.0), 4),
+                            "z": round(float(cp.get("z") or 0.0), 4),
+                            "yaw": round(float(cp.get("yaw") or 0.0), 4),
+                        }
+                    self._lio_meta = {
+                        "keyframes": int(st_data.get("keyframes") or 0),
+                        "loops": int(st_data.get("loops") or 0),
+                        "median_ms": float(st_data.get("median_ms") or 0.0),
+                        "path_m": float(st_data.get("path_m") or 0.0),
+                        "imu_unit": str(st_data.get("imu_unit") or ""),
+                        "lidar_topic": str(st_data.get("lidar_topic") or ""),
+                        "imu_topic": str(st_data.get("imu_topic") or ""),
+                        "final_pcd_path": str(st_data.get("final_pcd_path") or ""),
+                    }
+                    err = str(st_data.get("error") or "")
+                    if err:
+                        self._last_error = err
+                    raw_state = str(st_data.get("state") or "")
+                    if raw_state in ("loading", "running", "paused", "completed", "error"):
+                        self._state = raw_state
+            except Exception:
+                pass
+
+        if cloud_path.is_file():
+            try:
+                raw = cloud_path.read_bytes()
+                if len(raw) >= 8:
+                    n_pts, n_traj = struct.unpack_from("<II", raw, 0)
+                    expected = 8 + n_pts * 16 + n_traj * 16
+                    if len(raw) >= expected and n_pts > 0:
+                        xyz_buf = bytearray(n_pts * 12)
+                        lbl_buf = bytearray(n_pts)
+                        min_x = min_y = min_z = 1e9
+                        max_x = max_y = max_z = -1e9
+                        off = 8
+                        for i in range(n_pts):
+                            px, py, pz, lbl = struct.unpack_from("<4f", raw, off)
+                            off += 16
+                            struct.pack_into("<3f", xyz_buf, i * 12, px, py, pz)
+                            lbl_buf[i] = 0 if lbl < 0.5 else (2 if lbl > 1.5 else 1)
+                            if px < min_x: min_x = px
+                            if px > max_x: max_x = px
+                            if py < min_y: min_y = py
+                            if py > max_y: max_y = py
+                            if pz < min_z: min_z = pz
+                            if pz > max_z: max_z = pz
+                        traj: list[list[float]] = []
+                        for _ in range(n_traj):
+                            tx, ty, tz, _tyaw = struct.unpack_from("<4f", raw, off)
+                            off += 16
+                            traj.append([round(tx, 3), round(ty, 3), round(tz, 3)])
+
+                        # Also render crisp 2D top-down preview PNG for the Bag-SLAM card
+                        preview_png, gw, gh, ox, oy = self._render_lio_topdown_png(
+                            xyz_buf, lbl_buf, n_pts, traj, min_x, max_x, min_y, max_y
+                        )
+                        with self._lock:
+                            self._lio_live_xyz = bytes(xyz_buf)
+                            self._lio_live_labels = bytes(lbl_buf)
+                            self._lio_live_count = n_pts
+                            self._lio_live_traj = traj
+                            self._lio_live_bounds = {
+                                "minX": round(min_x, 3), "maxX": round(max_x, 3),
+                                "minY": round(min_y, 3), "maxY": round(max_y, 3),
+                                "minZ": round(min_z, 3), "maxZ": round(max_z, 3),
+                            }
+                            if preview_png:
+                                self._preview_png = preview_png
+                                self._grid_w = gw
+                                self._grid_h = gh
+                                self._origin_x = ox
+                                self._origin_y = oy
+            except Exception:
+                pass
+
+    @staticmethod
+    def _render_lio_topdown_png(
+        xyz_buf: bytearray,
+        lbl_buf: bytearray,
+        n_pts: int,
+        traj: list[list[float]],
+        min_x: float,
+        max_x: float,
+        min_y: float,
+        max_y: float,
+    ) -> tuple[bytes, int, int, float, float]:
+        span_x = max(4.0, (max_x - min_x) + 2.0)
+        span_y = max(4.0, (max_y - min_y) + 2.0)
+        ox = min_x - 1.0
+        oy = min_y - 1.0
+        max_dim = 420
+        res = max(0.05, max(span_x, span_y) / max_dim)
+        w = max(64, min(max_dim, int(math.ceil(span_x / res))))
+        h = max(64, min(max_dim, int(math.ceil(span_y / res))))
+        rgb = bytearray(w * h * 3)
+        # Dark studio slate background
+        for i in range(0, len(rgb), 3):
+            rgb[i] = 15
+            rgb[i + 1] = 23
+            rgb[i + 2] = 42
+
+        inv_res = 1.0 / res
+        step = max(1, n_pts // 28000)
+        for i in range(0, n_pts, step):
+            px, py, _pz = struct.unpack_from("<3f", xyz_buf, i * 12)
+            gx = int((px - ox) * inv_res)
+            gy = int((py - oy) * inv_res)
+            if 0 <= gx < w and 0 <= gy < h:
+                ry = h - 1 - gy
+                off = (ry * w + gx) * 3
+                lbl = lbl_buf[i]
+                if lbl == 1:  # obstacle wall -> bright cyan/white
+                    rgb[off] = 56
+                    rgb[off + 1] = 220
+                    rgb[off + 2] = 248
+                elif lbl == 0:  # ground -> muted teal-slate
+                    if rgb[off] < 45:
+                        rgb[off] = 36
+                        rgb[off + 1] = 74
+                        rgb[off + 2] = 92
+
+        # Draw LIO trajectory in warm amber-red + current robot dot in bright green
+        for idx, pt in enumerate(traj):
+            gx = int((pt[0] - ox) * inv_res)
+            gy = int((pt[1] - oy) * inv_res)
+            if 1 <= gx < w - 1 and 1 <= gy < h - 1:
+                ry = h - 1 - gy
+                is_last = idx == len(traj) - 1
+                col = (52, 211, 153) if is_last else (251, 146, 60)
+                r = 3 if is_last else 1
+                for dy in range(-r, r + 1):
+                    for dx in range(-r, r + 1):
+                        nx, ny = gx + dx, ry + dy
+                        if 0 <= nx < w and 0 <= ny < h:
+                            o = (ny * w + nx) * 3
+                            rgb[o], rgb[o + 1], rgb[o + 2] = col
+
+        return encode_png_rgb(w, h, rgb), w, h, ox, oy
+
+    def _run_lio_subprocess_worker(self, runner_bin: Path, src: Path, out_dir: Path) -> None:
+        cmd = [
+            str(runner_bin),
+            str(src),
+            str(out_dir),
+            "--speed",
+            f"{self._speed:.2f}",
+            "--voxel",
+            f"{max(0.05, self._resolution):.3f}",
+            "--loop",
+            "1",
+            "--control-file",
+            str(out_dir / "control.json"),
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self._lio_proc = proc
+        except Exception as exc:
+            with self._lock:
+                self._state = "error"
+                self._last_error = f"启动 Robust-SLAM LIO 失败: {exc}"
+            return
+
+        while proc.poll() is None:
+            if self._stop_evt.is_set():
+                self._write_lio_control(paused=False, stop=True)
+            self._ingest_lio_artifacts(out_dir)
+            time.sleep(0.22)
+
+        # Final ingest after exit
+        self._ingest_lio_artifacts(out_dir)
+        rc = proc.returncode
+        self._lio_proc = None
+        with self._lock:
+            if self._stop_evt.is_set():
+                if self._state not in ("completed", "error"):
+                    self._state = "idle"
+            elif rc != 0 and self._state != "error":
+                self._state = "error"
+                if not self._last_error:
+                    self._last_error = f"Robust-SLAM LIO 进程异常退出 (code={rc})"
+            elif self._state in ("loading", "running", "paused"):
+                self._state = "completed"
 
     # ---- Worker Implementation ----
 

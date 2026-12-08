@@ -453,6 +453,10 @@ export class RobotApi {
     return this.get("/api/navigation/bag-slam/status");
   }
 
+  getBagSlamCloud(maxPoints = 45000) {
+    return this.get(`/api/navigation/bag-slam/cloud?max_points=${encodeURIComponent(maxPoints)}`);
+  }
+
   saveBagSlamMap(payload = {}) {
     return this.post("/api/navigation/bag-slam/save", payload);
   }
