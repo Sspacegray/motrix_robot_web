@@ -200,6 +200,11 @@ def test_sim_slam_render_control_and_frame_serving(tmp_path: Path) -> None:
 
     st = eng.sim_set_render(enabled=False, camera="front")
     assert st["sim"]["render_enabled"] is False and st["sim"]["render_cam"] == "front"
+    st = eng.sim_set_render(fps=99)
+    assert st["sim"]["render_fps"] == 30.0
+    assert json.loads((run_dir / "control.json").read_text())["render_fps"] == 30.0
+    st = eng.sim_set_render(fps=0.5)
+    assert st["sim"]["render_fps"] == 2.0
     ctrl = json.loads((run_dir / "control.json").read_text())
     assert ctrl["render_enabled"] is False and ctrl["render_cam"] == "front"
 

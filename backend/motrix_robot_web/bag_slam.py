@@ -1013,6 +1013,7 @@ class BagSlamEngine:
         profile_path: str = "auto",
         render: bool = True,
         render_camera: str = "follow",
+        render_fps: float = 30.0,
     ) -> dict[str, Any]:
         info = self.list_sim_scenes()
         if not info.get("available"):
@@ -1061,6 +1062,7 @@ class BagSlamEngine:
                 "auto_finish": bool(auto_finish),
                 "render_enabled": bool(render),
                 "render_cam": cam_mode,
+                "render_fps": max(2.0, min(30.0, float(render_fps or 30.0))),
             }
             self._frames_total = int(max_t * 10)
             self._sim_duration_s = max_t
@@ -1097,7 +1099,7 @@ class BagSlamEngine:
         if not auto_finish:
             worker_cmd.append("--no-auto-finish")
         if render:
-            worker_cmd.extend(["--render", "--render-camera", cam_mode])
+            worker_cmd.extend(["--render", "--render-camera", cam_mode, "--render-fps", f"{self._sim_ctrl['render_fps']:.1f}"])
         runner_cmd = [
             str(runner), "-", str(run_dir),
             "--config", cfg,
@@ -1130,7 +1132,7 @@ class BagSlamEngine:
         except Exception:
             return None
 
-    def sim_set_render(self, enabled: bool | None = None, camera: str | None = None) -> dict[str, Any]:
+    def sim_set_render(self, enabled: bool | None = None, camera: str | None = None, fps: float | None = None) -> dict[str, Any]:
         with self._lock:
             if self._engine_mode != "motrixsim_lio":
                 raise ValueError("当前未运行 MotrixSim 仿真建图")
@@ -1138,6 +1140,8 @@ class BagSlamEngine:
                 self._sim_ctrl["render_enabled"] = bool(enabled)
             if camera in ("follow", "front", "top", "side"):
                 self._sim_ctrl["render_cam"] = camera
+            if fps is not None:
+                self._sim_ctrl["render_fps"] = max(2.0, min(30.0, float(fps)))
         self._write_lio_control()
         return self.status()
 
@@ -1408,6 +1412,7 @@ class BagSlamEngine:
                     **self._sim_meta,
                     "drive_mode": self._sim_ctrl.get("drive_mode", self._sim_meta.get("drive_mode")),
                     "render_cam": self._sim_ctrl.get("render_cam"),
+                    "render_fps": self._sim_ctrl.get("render_fps"),
                     "render_enabled": self._sim_ctrl.get("render_enabled"),
                 } if self._engine_mode == "motrixsim_lio" else None),
             }

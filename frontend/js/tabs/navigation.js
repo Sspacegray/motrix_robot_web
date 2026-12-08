@@ -381,6 +381,11 @@ export function initNavigationTab(container) {
                 <button type="button" class="btn btn-sm sim-cam-btn" data-cam="top" style="padding:1px 6px; font-size:10px;" title="高空俯视视角">俯视</button>
                 <button type="button" class="btn btn-sm sim-cam-btn" data-cam="side" style="padding:1px 6px; font-size:10px;" title="侧面视角">侧视</button>
                 <button type="button" class="btn btn-sm" id="btnSimRenderToggle" style="padding:1px 6px; font-size:10px;" title="运行中随时暂停/恢复 PBR 画面抓取以提速">暂停画面</button>
+                <select id="simRenderFpsSel" class="select-clean" title="MotrixSim 渲染目标帧率（越高越流畅，GPU/带宽占用越高）" style="font-size:10px; padding:0 4px; height:20px;">
+                  <option value="10">10 FPS</option>
+                  <option value="20">20 FPS</option>
+                  <option value="30" selected>30 FPS</option>
+                </select>
               </div>
             </div>
             <div id="bagSlam2DBox" style="flex:1 1 240px; display:flex; align-items:center; justify-content:center; position:relative; min-height:190px;">
@@ -4405,6 +4410,66 @@ export function initNavigationTab(container) {
   let simRenderInFlight = false;
   let simRenderEtag = "";
   let simRenderObjUrl = "";
+  let simRenderWs = null;
+  let simRenderWsFailed = false;
+  const simRenderShownTimes = [];
+  let simRenderClientFps = 0;
+  const simRenderFpsSel = container.querySelector("#simRenderFpsSel");
+
+  function showSimRenderBlob(blob) {
+    if (!simRenderImg || !blob || blob.size < 64) return;
+    const nextUrl = URL.createObjectURL(blob);
+    const prevUrl = simRenderObjUrl;
+    simRenderObjUrl = nextUrl;
+    simRenderImg.src = nextUrl;
+    if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 300);
+    const now = performance.now();
+    simRenderShownTimes.push(now);
+    while (simRenderShownTimes.length && now - simRenderShownTimes[0] > 2000) simRenderShownTimes.shift();
+    if (simRenderShownTimes.length >= 2) {
+      simRenderClientFps = (simRenderShownTimes.length - 1) / ((now - simRenderShownTimes[0]) / 1000);
+    }
+  }
+
+  function openSimRenderWs() {
+    if (simRenderWs || simRenderWsFailed || typeof WebSocket === "undefined") return false;
+    try {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const ws = new WebSocket(`${proto}://${location.host}/ws/sim-slam/render`);
+      ws.binaryType = "blob";
+      let gotFrame = false;
+      ws.onmessage = (ev) => {
+        gotFrame = true;
+        if (simRenderStreamLive) showSimRenderBlob(ev.data);
+      };
+      ws.onerror = () => {
+        if (!gotFrame) simRenderWsFailed = true;
+      };
+      ws.onclose = () => {
+        if (simRenderWs === ws) simRenderWs = null;
+        // Fall back to the ETag pump if the socket dropped while the run is still live
+        if (simRenderStreamLive && !simRenderTimer) {
+          simRenderTimer = setInterval(() => pullSimRenderFrame(false), 60);
+        }
+      };
+      simRenderWs = ws;
+      return true;
+    } catch (_) {
+      simRenderWsFailed = true;
+      return false;
+    }
+  }
+
+  function closeSimRenderWs() {
+    const ws = simRenderWs;
+    simRenderWs = null;
+    if (ws) {
+      try {
+        ws.onclose = null;
+        ws.close();
+      } catch (_) {}
+    }
+  }
   const simHeld = new Set();
   let simTeleopTimer = null;
 
@@ -4431,12 +4496,8 @@ export function initNavigationTab(container) {
       const nextEtag = res.headers.get("ETag") || "";
       const blob = await res.blob();
       if (!blob || blob.size < 64) return;
-      const nextUrl = URL.createObjectURL(blob);
-      const prevUrl = simRenderObjUrl;
-      simRenderObjUrl = nextUrl;
       simRenderEtag = nextEtag;
-      simRenderImg.src = nextUrl;
-      if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 400);
+      showSimRenderBlob(blob);
     } catch (_) {
     } finally {
       simRenderInFlight = false;
@@ -4446,6 +4507,9 @@ export function initNavigationTab(container) {
   function stopSimRenderStream(keepSnapshot = false) {
     const wasLive = simRenderStreamLive;
     simRenderStreamLive = false;
+    closeSimRenderWs();
+    simRenderShownTimes.length = 0;
+    simRenderClientFps = 0;
     if (simRenderTimer) {
       clearInterval(simRenderTimer);
       simRenderTimer = null;
@@ -4477,10 +4541,27 @@ export function initNavigationTab(container) {
       simRenderStreamLive = true;
       simRenderEtag = "";
       pullSimRenderFrame(true);
-      if (simRenderTimer) clearInterval(simRenderTimer);
-      simRenderTimer = setInterval(() => pullSimRenderFrame(false), 120);
+      if (simRenderTimer) {
+        clearInterval(simRenderTimer);
+        simRenderTimer = null;
+      }
+      // Prefer server-push WebSocket (frame lands -> pushed instantly); fall back to a 60 ms ETag pump
+      if (!openSimRenderWs()) {
+        simRenderTimer = setInterval(() => pullSimRenderFrame(false), 60);
+      }
     }
   }
+
+  simRenderFpsSel?.addEventListener("change", async () => {
+    const fps = Number(simRenderFpsSel.value) || 20;
+    if (!simIsRunning()) return;
+    try {
+      await api.setSimSlamRender({ fps });
+      notify(`MotrixSim 渲染目标帧率已设为 ${fps} FPS`, "info");
+    } catch (err) {
+      notify(`设置帧率失败: ${err.message}`, "error");
+    }
+  });
 
   const fmtCm = (m) => (m !== null && m !== undefined && m !== "" && Number.isFinite(Number(m)) && Number(m) >= 0 ? `${(Number(m) * 100).toFixed(1)}cm` : "--");
   const hasMetric = (m) => m !== null && m !== undefined && m !== "" && Number.isFinite(Number(m)) && Number(m) >= 0;
@@ -4695,6 +4776,10 @@ export function initNavigationTab(container) {
     if (rnd && (rnd.requested || rnd.ok || Number(rnd.frames || 0) > 0)) {
       const camNow = sim.render_cam || rnd.camera || simRenderCam;
       highlightSimCam(camNow);
+      if (simRenderFpsSel && sim.render_fps && document.activeElement !== simRenderFpsSel) {
+        const fv = String(Math.round(Number(sim.render_fps)));
+        if ([...simRenderFpsSel.options].some((o) => o.value === fv)) simRenderFpsSel.value = fv;
+      }
       simRenderEnabledNow = sim.render_enabled !== undefined ? Boolean(sim.render_enabled) : Boolean(rnd.enabled);
       if (simRenderToggleBtn) simRenderToggleBtn.textContent = simRenderEnabledNow ? "暂停画面" : "恢复画面";
       const camNames = { follow: "追尾", front: "正面", top: "俯视", side: "侧视" };
@@ -4702,8 +4787,10 @@ export function initNavigationTab(container) {
         if (rnd.error) {
           simRenderBadge.textContent = `🎥 MotrixSim PBR 异常: ${rnd.error}`;
         } else if (Number(rnd.frames || 0) > 0) {
+          const via = simRenderWs ? "WS 推流" : "轮询";
+          const shown = simRenderClientFps > 0 ? ` · 显示 ${simRenderClientFps.toFixed(1)} FPS (${via})` : "";
           simRenderBadge.textContent =
-            `🎥 MotrixSim 1.0 Vulkan PBR · ${camNames[camNow] || camNow} · ${simRenderEnabledNow ? `${Number(rnd.fps || 0).toFixed(1)} FPS (${rnd.frame_ms ?? "--"}ms)` : "画面已暂停"} · #${rnd.frames}`;
+            `🎥 MotrixSim 1.0 Vulkan PBR · ${camNames[camNow] || camNow} · ${simRenderEnabledNow ? `渲染 ${Number(rnd.fps || 0).toFixed(1)} FPS${shown}` : "画面已暂停"} · #${rnd.frames}`;
         } else {
           simRenderBadge.textContent = `🎥 MotrixSim 1.0 Vulkan PBR · 启动渲染引擎中…`;
         }
@@ -5072,6 +5159,7 @@ export function initNavigationTab(container) {
           auto_finish: Boolean(container.querySelector("#simSlamAutoFinish")?.checked),
           render: wantRender,
           render_camera: simRenderCam,
+          render_fps: Number(simRenderFpsSel?.value) || 30,
         });
         resetLiveView();
         simDb3Path = "";

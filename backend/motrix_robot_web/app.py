@@ -1275,6 +1275,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 profile_path=str(body.get("profile_path") or "auto"),
                 render=bool(body.get("render", True)),
                 render_camera=str(body.get("render_camera") or "follow"),
+                render_fps=float(body.get("render_fps") or 30.0),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1283,9 +1284,11 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     def set_sim_slam_render(body: dict[str, Any]) -> dict[str, Any]:
         try:
             en = body.get("enabled")
+            fps = body.get("fps")
             return ctx.bag_slam.sim_set_render(
                 enabled=None if en is None else bool(en),
                 camera=str(body.get("camera") or "") or None,
+                fps=None if fps is None else float(fps),
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -2032,6 +2035,33 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     @app.get("/api/motrix/state")
     def motrix_state() -> dict[str, Any]:
         return ctx.motrix_bridge.assert_driver_isolation()
+
+    @app.websocket("/ws/sim-slam/render")
+    async def ws_sim_slam_render(ws: WebSocket):
+        """Push each new MotrixSim 1.0 PBR JPEG frame as a binary message the moment it lands (no polling)."""
+        await ws.accept()
+        last_etag = ""
+        idle = 0
+        try:
+            while True:
+                jpg, etag, not_mod = ctx.bag_slam.get_sim_render_frame(last_etag)
+                if jpg and not not_mod:
+                    last_etag = etag
+                    idle = 0
+                    await ws.send_bytes(jpg)
+                else:
+                    idle += 1
+                    if idle >= 200 and ctx.bag_slam.status().get("state") not in ("loading", "running", "paused"):
+                        break
+                await asyncio.sleep(0.012)
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            pass
+        try:
+            await ws.close()
+        except Exception:
+            pass
 
     @app.websocket("/ws/motrix")
     async def ws_motrix(ws: WebSocket, robot_id: str | None = Query(None)):

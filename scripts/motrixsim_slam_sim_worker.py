@@ -170,7 +170,7 @@ def main() -> int:
     ap.add_argument("--render-camera", choices=("follow", "front", "top", "side"), default="follow")
     ap.add_argument("--render-width", type=int, default=960)
     ap.add_argument("--render-height", type=int, default=540)
-    ap.add_argument("--render-fps", type=float, default=8.0)
+    ap.add_argument("--render-fps", type=float, default=20.0)
     ap.add_argument("--backend-dir", default=str(Path(__file__).resolve().parent.parent / "backend"))
     args = ap.parse_args()
 
@@ -424,13 +424,79 @@ def main() -> int:
     render_last_wall = 0.0
     render_fps_ema = 0.0
     gt_world_traj: list[tuple[float, float]] = []
+    render_info["target_fps"] = float(args.render_fps)
+
+    # ---- Off-loop JPEG encoder (latest-frame-wins): keeps PIL encode + file IO out of the physics loop ----
+    import queue as _queue
+    import threading as _threading
+
+    enc_q: "_queue.Queue" = _queue.Queue(maxsize=1)
+    enc_stop = _threading.Event()
+    enc_times: list[float] = []
+
+    def _encoder_loop() -> None:
+        from PIL import Image as _Img, ImageDraw as _Draw
+        import io as _io
+
+        while not enc_stop.is_set():
+            try:
+                item = enc_q.get(timeout=0.2)
+            except _queue.Empty:
+                continue
+            if item is None:
+                break
+            rgb, hud = item
+            try:
+                im = _Img.fromarray(rgb, mode="RGB")
+                dr = _Draw.Draw(im)
+                # Bottom HUD strip so Web UI's top badges & camera switcher never overlap
+                dr.rectangle([0, im.height - 22, im.width, im.height], fill=(8, 13, 26))
+                dr.text((8, im.height - 17), hud, fill=(167, 243, 208))
+                buf = _io.BytesIO()
+                im.save(buf, format="JPEG", quality=80)
+                tmp = render_path.with_suffix(".jpg.tmp")
+                tmp.write_bytes(buf.getvalue())
+                tmp.replace(render_path)
+                now_e = time.monotonic()
+                enc_times.append(now_e)
+                while enc_times and now_e - enc_times[0] > 2.0:
+                    enc_times.pop(0)
+                render_info["frames"] += 1
+                if len(enc_times) >= 2:
+                    render_info["fps"] = round((len(enc_times) - 1) / max(1e-3, enc_times[-1] - enc_times[0]), 1)
+            except Exception as exc:  # pragma: no cover - defensive
+                render_info["error"] = f"编码异常: {exc}"
+
+    enc_thread = _threading.Thread(target=_encoder_loop, name="render-jpeg-encoder", daemon=True)
+    if rapp is not None:
+        enc_thread.start()
+
+    render_pending: list[tuple[object, str, float]] = []  # in-flight (task, hud, t_req), oldest first
+    render_req_wall = [0.0]
+
+    def _submit_frame(img_obj, hud: str) -> None:
+        rgb = np.array(np.asarray(img_obj.pixels)[..., :3], dtype=np.uint8, copy=True, order="C")
+        try:
+            enc_q.put_nowait((rgb, hud))
+        except _queue.Full:
+            try:
+                enc_q.get_nowait()  # drop the stale frame, keep the newest
+            except _queue.Empty:
+                pass
+            try:
+                enc_q.put_nowait((rgb, hud))
+            except _queue.Full:
+                pass
 
     def render_frame(rx: float, ry: float, ryaw: float, hud: str, cur_path=None, cur_goal=None, force: bool = False) -> None:
-        nonlocal render_last_wall, render_fps_ema
+        """Pipelined capture: collect the previous frame if ready, then request the next one (non-blocking)."""
+        nonlocal render_last_wall
         if rapp is None or (not force and not render_info["enabled"]):
             return
         now = time.monotonic()
-        if not force and now - render_last_wall < 1.0 / max(1.0, float(args.render_fps)):
+        tgt = max(2.0, min(30.0, float(render_info.get("target_fps", args.render_fps))))
+        # Sync cadence runs at 2x the target FPS (drives GPU readback); captures are requested at the target FPS
+        if not force and now - render_last_wall < 0.5 / tgt:
             return
         t0 = now
         cam = render_info.get("camera", "follow")
@@ -444,23 +510,22 @@ def main() -> int:
             else:
                 # Chase camera behind robot looking forward along travel heading
                 rapp.system_camera.set_view(lookat=[rx, ry, 0.90], distance=5.0, elevation=-28.0, azimuth=math.degrees(ryaw))
-            # Immediate-mode gizmos: draw right before the capture sync so they appear in the captured frame
-            def _draw_gizmos() -> None:
-                if _MxColor is None or not hasattr(rapp, "gizmos"):
-                    return
+
+            # Immediate-mode gizmos are re-submitted every render tick so they appear in captured frames
+            if _MxColor is not None and hasattr(rapp, "gizmos"):
                 try:
                     g = rapp.gizmos
                     if hasattr(g, "line_width"):
                         g.line_width = 3.0
                     if cur_path is not None and len(cur_path) >= 2:
                         c_plan = _MxColor.rgb(0.15, 0.92, 0.42)
-                        step_p = max(1, len(cur_path) // 60)
+                        step_p = max(1, len(cur_path) // 40)
                         for pi in range(0, len(cur_path) - step_p, step_p):
                             g.draw_line([float(cur_path[pi][0]), float(cur_path[pi][1]), 0.08],
                                         [float(cur_path[pi + step_p][0]), float(cur_path[pi + step_p][1]), 0.08], c_plan)
                     if len(gt_world_traj) >= 2:
                         c_gt = _MxColor.rgb(0.05, 0.82, 1.0)
-                        step_g = max(1, len(gt_world_traj) // 180)
+                        step_g = max(1, len(gt_world_traj) // 120)
                         for gi in range(0, len(gt_world_traj) - step_g, step_g):
                             g.draw_line([gt_world_traj[gi][0], gt_world_traj[gi][1], 0.12],
                                         [gt_world_traj[gi + step_g][0], gt_world_traj[gi + step_g][1], 0.12], c_gt)
@@ -469,42 +534,41 @@ def main() -> int:
                 except Exception:
                     pass
 
-            _draw_gizmos()
-            rapp.sync(data, wait=True)
-            _draw_gizmos()
-            task = rapp.system_camera.capture()
-            guard = 0
-            while task.state == "pending" and guard < 30:
-                _draw_gizmos()
+            if force:
+                # Blocking first frame (scene preview before the run starts)
                 rapp.sync(data, wait=True)
-                guard += 1
-            if task.state == "pending":
-                return
-            img_obj = task.take_image()
-            if img_obj is None:
-                return
-            from PIL import Image as _Img, ImageDraw as _Draw
-            import io as _io
-
-            rgb = np.asarray(img_obj.pixels)[..., :3]
-            im = _Img.fromarray(np.ascontiguousarray(rgb), mode="RGB")
-            dr = _Draw.Draw(im)
-            # Bottom HUD strip so Web UI's top badges & camera switcher never overlap
-            dr.rectangle([0, im.height - 22, im.width, im.height], fill=(8, 13, 26))
-            dr.text((8, im.height - 17), hud, fill=(167, 243, 208))
-            buf = _io.BytesIO()
-            im.save(buf, format="JPEG", quality=82)
-            tmp = render_path.with_suffix(".jpg.tmp")
-            tmp.write_bytes(buf.getvalue())
-            tmp.replace(render_path)
-            dtw = max(1e-3, time.monotonic() - t0)
-            render_info["frames"] += 1
-            inst = 1.0 / max(1e-3, now - render_last_wall) if render_last_wall > 0 else 0.0
-            render_fps_ema = inst if render_fps_ema <= 0 else 0.8 * render_fps_ema + 0.2 * inst
-            render_info["fps"] = round(render_fps_ema, 1)
-            render_info["frame_ms"] = round(dtw * 1000.0, 1)
+                task = rapp.system_camera.capture()
+                guard = 0
+                while task.state == "pending" and guard < 30:
+                    rapp.sync(data, wait=True)
+                    guard += 1
+                if task.state != "pending":
+                    img_obj = task.take_image()
+                    if img_obj is not None:
+                        _submit_frame(img_obj, hud)
+            else:
+                rapp.sync(data, wait=False)
+                # Collect completed captures (keep only the newest), drop closed/stale ones
+                newest = None
+                keep: list[tuple[object, str, float]] = []
+                for task_i, hud_i, treq_i in render_pending:
+                    st = task_i.state
+                    if st == "done":
+                        img_obj = task_i.take_image()
+                        if img_obj is not None:
+                            newest = (img_obj, hud_i)
+                    elif st == "pending" and now - treq_i < 1.0:
+                        keep.append((task_i, hud_i, treq_i))
+                render_pending[:] = keep
+                if newest is not None:
+                    _submit_frame(newest[0], newest[1])
+                # Keep up to 3 captures in flight: readback latency spans 2-3 syncs
+                if len(render_pending) < 3 and now - render_req_wall[0] >= 0.92 / tgt:
+                    render_pending.append((rapp.system_camera.capture(), hud, now))
+                    render_req_wall[0] = now
+            render_info["frame_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
             render_last_wall = now
-            if render_info["frames"] % 120 == 0:
+            if render_info["frames"] and render_info["frames"] % 240 == 0:
                 _gc.collect()
         except Exception as exc:  # keep mapping alive even if rendering fails
             render_info.update(ok=False, error=f"渲染异常: {exc}")
@@ -885,6 +949,11 @@ def main() -> int:
                 render_info["enabled"] = bool(c["render_enabled"])
             if c.get("render_cam") in ("follow", "front", "top", "side"):
                 render_info["camera"] = c["render_cam"]
+            if c.get("render_fps") is not None:
+                try:
+                    render_info["target_fps"] = max(2.0, min(30.0, float(c["render_fps"])))
+                except (TypeError, ValueError):
+                    pass
 
     # ---- Main loop ----
     stream.meta(float(args.max_time))
@@ -1167,7 +1236,7 @@ def main() -> int:
                     time.sleep(lag)
             if step % 40 == 0:
                 stream.flush()
-            if rapp is not None and step % 4 == 0:
+            if rapp is not None and step % 2 == 0:
                 mode_lbl = {"static_init": "IMU init", "exploring": "AUTO EXPLORE", "returning_home": "RETURN HOME", "done": "DONE", "manual": "MANUAL TELEOP"}.get(phase, phase)
                 cur_p = path[path_idx:] if (path is not None and phase in ("exploring", "returning_home")) else None
                 cur_g = planner.get("goal") if phase in ("exploring", "returning_home") else None
@@ -1181,6 +1250,13 @@ def main() -> int:
         finished_reason = "error"
 
     stream.end()
+    enc_stop.set()
+    try:
+        enc_q.put_nowait(None)
+    except Exception:
+        pass
+    if enc_thread.is_alive():
+        enc_thread.join(timeout=2.0)
     try:
         render_stack.close()
     except Exception as exc:
