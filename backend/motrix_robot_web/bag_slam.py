@@ -306,7 +306,7 @@ def load_frames_from_ros2_db3(db_path: Path, max_frames: int = 240) -> tuple[lis
 
 def load_frames_from_pcd_sweep(pcd_path: Path, n_frames: int = 90) -> tuple[list[ScanFrame], dict[str, Any]]:
     """Build a realistic progressive LiDAR SLAM exploration replay from any `.pcd` map/scan."""
-    parsed = parse_pcd_xyz(pcd_path.read_bytes(), max_sample_points=140_000)
+    parsed = parse_pcd_xyz(pcd_path.read_bytes(), max_sample_points=75_000)
     xs, ys, zs = parsed["xs"], parsed["ys"], parsed["zs"]
     if not xs:
         raise ValueError("PCD 无有效点云")

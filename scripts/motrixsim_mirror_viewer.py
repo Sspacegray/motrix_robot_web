@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import gc
 import io
 import json
 import math
@@ -196,7 +197,21 @@ class MirrorState:
         self.active_mjcf_cam: str | None = None
         self.camera_dirty = True
         self.camera_params: dict[str, Any] = dict(cam_presets["iso"])
+        self.active_stream_clients = 0
+        self.last_viewer_ts = 0.0
         self.frame_cond = threading.Condition(self.lock)
+
+    def touch_viewer(self) -> None:
+        with self.lock:
+            self.last_viewer_ts = time.monotonic()
+
+    def should_render(self) -> bool:
+        with self.lock:
+            if self.frame_seq < 1:
+                return True
+            if self.active_stream_clients > 0:
+                return True
+            return (time.monotonic() - self.last_viewer_ts) < 10.0
 
     def update_from_ws(self, robot_id: str, mode: str, joints: dict[str, float]) -> None:
         now = time.monotonic()
@@ -271,6 +286,7 @@ class MirrorState:
                 "ws_hz": self.ws_hz,
                 "frames_rendered": self.frame_seq,
                 "render_fps": self.render_fps,
+                "active_viewers": self.active_stream_clients,
                 "camera_preset": self.camera_preset,
                 "camera": dict(self.camera_params),
                 "joint_count": len(self.target_joints),
@@ -350,6 +366,7 @@ def _start_mjpeg_server(state: MirrorState, host: str, port: int) -> _ReusableTh
                 return
 
             if path == "/snapshot.jpg":
+                state.touch_viewer()
                 with state.lock:
                     jpg = state.latest_jpeg
                 if not jpg:
@@ -372,6 +389,9 @@ def _start_mjpeg_server(state: MirrorState, host: str, port: int) -> _ReusableTh
                 self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
                 self.end_headers()
                 last_seq = -1
+                with state.lock:
+                    state.active_stream_clients += 1
+                    state.last_viewer_ts = time.monotonic()
                 try:
                     while not state.stop_event.is_set():
                         with state.frame_cond:
@@ -391,6 +411,10 @@ def _start_mjpeg_server(state: MirrorState, host: str, port: int) -> _ReusableTh
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     return
+                finally:
+                    with state.lock:
+                        state.active_stream_clients = max(0, state.active_stream_clients - 1)
+                        state.last_viewer_ts = time.monotonic()
                 return
 
             opts = "".join(
@@ -428,6 +452,7 @@ def _start_mjpeg_server(state: MirrorState, host: str, port: int) -> _ReusableTh
             except Exception:
                 body = {}
             if path == "/camera":
+                state.touch_viewer()
                 if isinstance(body, dict) and body.get("preset"):
                     cam = state.set_camera_preset(str(body["preset"]))
                 else:
@@ -474,7 +499,7 @@ def main() -> None:
     parser.add_argument("--stream-port", type=int, default=8098)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
-    parser.add_argument("--fps", type=float, default=24.0)
+    parser.add_argument("--fps", type=float, default=15.0)
     parser.add_argument("--jpeg-quality", type=int, default=92)
     parser.add_argument("--performance", action="store_true")
     args = parser.parse_args()
@@ -553,7 +578,14 @@ def main() -> None:
 
         last_t = time.monotonic()
         fps_ema = float(args.fps)
+        render_count = 0
         while not state.stop_event.is_set():
+            # Demand-driven rendering: 0% CPU & zero Vulkan memory churn when no browser is viewing
+            if headless and httpd is not None and not state.should_render():
+                state.stop_event.wait(timeout=0.15)
+                last_t = time.monotonic()
+                continue
+
             t0 = time.monotonic()
             dt = max(0.001, min(0.1, t0 - last_t))
             last_t = t0
@@ -606,6 +638,9 @@ def main() -> None:
                         frame_dt = max(1e-3, time.monotonic() - t0)
                         fps_ema = 0.85 * fps_ema + 0.15 * min(60.0, 1.0 / frame_dt)
                         state.publish_frame(buf.getvalue(), fps_ema)
+                        render_count += 1
+                        if render_count % 180 == 0:
+                            gc.collect()
 
             elapsed = time.monotonic() - t0
             sleep_s = target_dt - elapsed
