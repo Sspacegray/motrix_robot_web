@@ -526,6 +526,51 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             },
         )
 
+    @app.get("/api/robots/{robot_id}/workspace/camera-calibration")
+    def get_workspace_camera_calibration(robot_id: str, camera: str = "cam_head") -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        if hasattr(conn, "fetch_workspace_camera_calibration"):
+            return conn.fetch_workspace_camera_calibration(camera)
+        key = camera[len("images/"):] if camera.startswith("images/") else camera
+        return {
+            "ok": True,
+            "robot_id": robot_id,
+            "camera_key": key,
+            "stream_url": f"/api/robots/{robot_id}/camera/{key}",
+            "is_live_camera": False,
+            "calibrated": False,
+            "source": "piper_dual_default",
+            "world_frame": "base_link",
+            "urdf_frame": "base_link",
+            "rms_m": None,
+            "has_hardware_depth": False,
+            "depth_mode": "rgb_tabletop_relief",
+            "T_urdf_cam": [
+                0.0445721499, -0.9228290988, 0.3826222382, 0.0670441695,
+                -0.9989983576, -0.0432506150, 0.0120692116, 0.0056091939,
+                0.0054407519, -0.3827756411, -0.9238263951, 0.7683316509,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+            "intrinsics": {
+                "fx": 605.0,
+                "fy": 605.0,
+                "cx": 320.0,
+                "cy": 240.0,
+                "width": 640,
+                "height": 480,
+                "source": "default_d405_640x480",
+            },
+            "table_z": 0.0,
+            "workspace_bounds": {
+                "x_min": 0.16,
+                "x_max": 0.62,
+                "y_min": -0.40,
+                "y_max": 0.40,
+                "z_min": -0.01,
+                "z_max": 0.35,
+            },
+        }
+
     @app.get("/api/robots/{robot_id}/camera/{stream_key}/mjpeg")
     async def get_camera_mjpeg(robot_id: str, stream_key: str, request: Request):
         conn, _ = ctx.get_robot(robot_id)

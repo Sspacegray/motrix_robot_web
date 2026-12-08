@@ -8,6 +8,7 @@ import { modelForDescriptor } from "../model-registry.js";
 import { PosePreview, bindLocalPreviewInput } from "../pose-preview.js";
 import { escapeHtml } from "../ui-format.js";
 import { notify, enableDialogLightDismiss } from "../notify.js";
+import { projectCameraToWorkspaceCloud } from "../workspace-cloud.js";
 
 export function initJointsTab(container) {
   container.innerHTML = `
@@ -57,6 +58,10 @@ export function initJointsTab(container) {
             <button type="button" class="cam-preset-btn" id="btnToggleAutoRotate" aria-pressed="false" title="360° 缓慢旋转检视">旋转</button>
             <button type="button" class="cam-preset-btn" id="btnToggleViewportTheme" aria-pressed="false" title="切换暗色/亮色工作室背景">亮底</button>
             <button type="button" class="cam-preset-btn active" id="btnToggleAxes" aria-pressed="true" title="显示/隐藏世界坐标轴">坐标轴</button>
+            <button type="button" class="cam-preset-btn" id="btnToggleWorkspaceCloud" aria-pressed="false" title="将头部相机画面按手眼标定投影到机械臂前方 3D 空间（类 GraspNet 点云+物体框）">物体成像</button>
+          </div>
+          <div id="workspaceCloudBadge" style="position:absolute; right:10px; bottom:10px; z-index:4; background:rgba(15,23,42,0.82); color:#e2e8f0; border:1px solid rgba(56,189,248,0.4); border-radius:8px; padding:4px 9px; font-size:11px; font-family:var(--font-mono); pointer-events:none; backdrop-filter:blur(6px);" hidden>
+            📷 物体成像就绪
           </div>
         </div>
 
@@ -460,6 +465,151 @@ export function initJointsTab(container) {
     ghostBarBtn.setAttribute("aria-pressed", String(ghostVisible));
     ghostBarBtn.classList.toggle("active", ghostVisible);
   });
+
+  // GraspNet-style Live Camera-to-3D Tabletop Object Reconstruction Loop
+  let workspaceCloudEnabled = false;
+  let workspaceCloudUserOverride = null; // null=auto, true/false=explicit user toggle
+  let workspaceCloudCalibration = null;
+  let workspaceCloudRobotId = "";
+  let workspaceCloudTimer = null;
+  let workspaceCloudInFlight = false;
+  const wsCloudCanvas = document.createElement("canvas");
+  const wsCloudCtx = wsCloudCanvas.getContext("2d", { willReadFrequently: true });
+  const wsCloudBtn = container.querySelector("#btnToggleWorkspaceCloud");
+  const wsCloudBadge = container.querySelector("#workspaceCloudBadge");
+
+  function syncWorkspaceCloudButton() {
+    if (wsCloudBtn) {
+      wsCloudBtn.setAttribute("aria-pressed", String(workspaceCloudEnabled));
+      wsCloudBtn.classList.toggle("active", workspaceCloudEnabled);
+    }
+    if (wsCloudBadge) {
+      wsCloudBadge.hidden = !workspaceCloudEnabled;
+    }
+    if (!workspaceCloudEnabled) {
+      modelViewer.setWorkspaceCloudVisible(false);
+    }
+  }
+
+  function stopWorkspaceCloudLoop() {
+    if (workspaceCloudTimer) {
+      clearInterval(workspaceCloudTimer);
+      workspaceCloudTimer = null;
+    }
+    workspaceCloudInFlight = false;
+  }
+
+  async function pullWorkspaceCloudOnce() {
+    if (!workspaceCloudEnabled || workspaceCloudInFlight || document.hidden || !container.isConnected) return;
+    if (!workspaceCloudCalibration || workspaceCloudRobotId !== api.currentRobotId) {
+      try {
+        workspaceCloudCalibration = await api.getWorkspaceCameraCalibration("cam_head");
+        workspaceCloudRobotId = api.currentRobotId;
+      } catch {
+        return;
+      }
+    }
+    if (!workspaceCloudEnabled || !workspaceCloudCalibration) return;
+
+    workspaceCloudInFlight = true;
+    const reqRobotId = api.currentRobotId;
+    const calib = workspaceCloudCalibration;
+    const imgUrl = api.cameraFrameUrl(calib.camera_key || "cam_head");
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      workspaceCloudInFlight = false;
+      if (!workspaceCloudEnabled || reqRobotId !== api.currentRobotId || !container.isConnected) return;
+      const w = img.naturalWidth || calib.intrinsics?.width || 640;
+      const h = img.naturalHeight || calib.intrinsics?.height || 480;
+      const targetW = Math.min(w, 640);
+      const targetH = Math.max(1, Math.round((h * targetW) / Math.max(1, w)));
+      if (wsCloudCanvas.width !== targetW || wsCloudCanvas.height !== targetH) {
+        wsCloudCanvas.width = targetW;
+        wsCloudCanvas.height = targetH;
+      }
+      wsCloudCtx.drawImage(img, 0, 0, targetW, targetH);
+      let imgData;
+      try {
+        imgData = wsCloudCtx.getImageData(0, 0, targetW, targetH);
+      } catch {
+        return;
+      }
+      const cloud = projectCameraToWorkspaceCloud({
+        rgba: imgData.data,
+        width: targetW,
+        height: targetH,
+        calibration: calib,
+        stride: 3,
+      });
+      modelViewer.setWorkspaceCloud(cloud);
+      if (wsCloudBadge) {
+        const rmsTag = calib.rms_m ? ` · RMS ${(calib.rms_m * 1000).toFixed(1)}mm` : "";
+        const depthTag = calib.has_hardware_depth ? "Metric Depth" : "RGB 桌面重建";
+        const objSummary = cloud.objects.length
+          ? `${cloud.objects.length} 个桌面物体`
+          : "仅桌面";
+        wsCloudBadge.textContent = `📷 物体成像 (${depthTag}) · ${cloud.pointCount.toLocaleString()} pts · ${objSummary}${rmsTag}`;
+        wsCloudBadge.hidden = false;
+      }
+    };
+    img.onerror = () => {
+      workspaceCloudInFlight = false;
+    };
+    img.src = imgUrl;
+  }
+
+  function startWorkspaceCloudLoop() {
+    stopWorkspaceCloudLoop();
+    if (!workspaceCloudEnabled) return;
+    pullWorkspaceCloudOnce();
+    workspaceCloudTimer = setInterval(pullWorkspaceCloudOnce, 480);
+  }
+
+  async function initWorkspaceCloudForRobot(desc) {
+    stopWorkspaceCloudLoop();
+    workspaceCloudCalibration = null;
+    workspaceCloudRobotId = "";
+    modelViewer.setWorkspaceCloudVisible(false);
+
+    const isPiperLike = /piper/i.test(`${desc?.id || ""} ${desc?.name || ""} ${desc?.model_family || ""}`);
+    if (!isPiperLike) {
+      if (workspaceCloudUserOverride === null) {
+        workspaceCloudEnabled = false;
+        syncWorkspaceCloudButton();
+      }
+      return;
+    }
+
+    try {
+      const calib = await api.getWorkspaceCameraCalibration("cam_head");
+      if (desc?.id && desc.id !== currentDescriptor?.id) return;
+      workspaceCloudCalibration = calib;
+      workspaceCloudRobotId = api.currentRobotId;
+      if (workspaceCloudUserOverride === null) {
+        workspaceCloudEnabled = Boolean(calib?.is_live_camera);
+      } else {
+        workspaceCloudEnabled = workspaceCloudUserOverride;
+      }
+      syncWorkspaceCloudButton();
+      if (workspaceCloudEnabled) startWorkspaceCloudLoop();
+    } catch {
+      syncWorkspaceCloudButton();
+    }
+  }
+
+  if (wsCloudBtn) {
+    wsCloudBtn.addEventListener("click", () => {
+      workspaceCloudEnabled = !workspaceCloudEnabled;
+      workspaceCloudUserOverride = workspaceCloudEnabled;
+      syncWorkspaceCloudButton();
+      if (workspaceCloudEnabled) {
+        startWorkspaceCloudLoop();
+      } else {
+        stopWorkspaceCloudLoop();
+      }
+    });
+  }
 
   // Trajectory Plan Preview Playback State (High-Visibility Holographic Ghost + X-Ray Trail)
   let activePlan = null;
@@ -1742,6 +1892,7 @@ export function initJointsTab(container) {
         }
         _renderSliders();
         refreshWorkflowPicker();
+        initWorkspaceCloudForRobot(desc);
       }
 
       preview.observe(desc.id, obs.joint_positions || {});
@@ -1796,6 +1947,7 @@ export function initJointsTab(container) {
       });
     },
     destroy() {
+      stopWorkspaceCloudLoop();
       if (animId) cancelAnimationFrame(animId);
       window.removeEventListener("resize", onResize);
       window.removeEventListener("motphys:robots-updated", onRobotsUpdated);

@@ -243,6 +243,8 @@ class EdgeConnector(RobotConnector):
         self._edge_lease_holder = ""
         self._edge_lease_expires_mono = 0.0
         self._last_renew_mono = 0.0
+        self._cam_calib_cache: dict[str, Any] | None = None
+        self._cam_calib_ts = 0.0
         self._remote_lease_status: dict[str, Any] = {}
 
         # Adapter / session runtime metadata
@@ -935,6 +937,157 @@ class EdgeConnector(RobotConnector):
                 self._observer_backoff_until = time.monotonic() + 10.0
         with self._lock:
             return self._observer_jpegs.get(key)
+
+    def fetch_workspace_camera_calibration(self, camera_key: str = "cam_head") -> dict[str, Any]:
+        """Return calibrated camera-to-URDF-base extrinsics and intrinsics for 3D workspace reconstruction."""
+        key = camera_key[len("images/"):] if camera_key.startswith("images/") else camera_key
+        now = time.monotonic()
+        raw_payload: dict[str, Any] | None = None
+        with self._lock:
+            if self._cam_calib_cache is not None and (now - self._cam_calib_ts) < 30.0:
+                raw_payload = self._cam_calib_cache
+
+        if raw_payload is None:
+            endpoints: list[str] = []
+            if self._observer_url:
+                endpoints.append(f"{self._observer_url}/v1/cameras")
+            if self.base_url and self._resolved_mode == "r1pro_edge_bridge":
+                endpoints.append(f"{self.base_url}/v1/cameras")
+            for ep in endpoints:
+                try:
+                    resp = self._http.get(ep, timeout=1.5)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict) and (isinstance(data.get("cameras"), (dict, list)) or isinstance(data.get("frames"), dict)):
+                            raw_payload = data
+                            with self._lock:
+                                self._cam_calib_cache = data
+                                self._cam_calib_ts = time.monotonic()
+                            break
+                except Exception:
+                    continue
+
+        # Calibrated Piper Dual D405 default (URDF base_link frame; left_base_link offset = [0, +0.3375, +0.0882])
+        default_t_urdf_cam = [
+            0.0445721499, -0.9228290988, 0.3826222382, 0.0670441695,
+            -0.9989983576, -0.0432506150, 0.0120692116, 0.0056091939,
+            0.0054407519, -0.3827756411, -0.9238263951, 0.7683316509,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+        t_urdf_cam = list(default_t_urdf_cam)
+        calibrated = False
+        rms_m: float | None = None
+        world_frame = "base_link"
+        width = 640
+        height = 480
+        fx, fy, cx, cy = 605.0, 605.0, 320.0, 240.0
+        intrinsics_source = "default_d405_640x480"
+        has_hardware_depth = False
+        source = "piper_dual_default"
+
+        if isinstance(raw_payload, dict):
+            frames = raw_payload.get("frames") if isinstance(raw_payload.get("frames"), dict) else {}
+            world_frame = str(frames.get("world") or "left_base")
+
+            # Merge camera metadata from top-level `cameras` (list or dict) and `frames.cameras[key]`
+            cam_meta: dict[str, Any] = {}
+            top_cams = raw_payload.get("cameras")
+            if isinstance(top_cams, dict) and isinstance(top_cams.get(key), dict):
+                cam_meta.update(top_cams[key])
+            elif isinstance(top_cams, list):
+                for item in top_cams:
+                    if isinstance(item, dict) and str(item.get("name") or item.get("key") or "") == key:
+                        cam_meta.update(item)
+                        break
+            frame_cams = frames.get("cameras") if isinstance(frames.get("cameras"), dict) else {}
+            if isinstance(frame_cams.get(key), dict):
+                cam_meta.update(frame_cams[key])
+
+            cam_info = cam_meta or None
+            if cam_info:
+                raw_t = cam_info.get("T_world_cam")
+                if isinstance(raw_t, list) and len(raw_t) == 16 and all(isinstance(v, (int, float)) for v in raw_t):
+                    t_urdf_cam = [float(v) for v in raw_t]
+                    # Translate from hardware world frame (left_base) into Piper Dual URDF base_link
+                    if world_frame == "left_base":
+                        t_urdf_cam[7] += 0.3375
+                        t_urdf_cam[11] += 0.0882
+                    elif world_frame == "right_base":
+                        t_urdf_cam[7] -= 0.3375
+                        t_urdf_cam[11] += 0.0882
+                    calibrated = bool(cam_info.get("calibrated", True))
+                    source = "edge_v1_cameras"
+                elif isinstance(raw_t, list) and len(raw_t) == 4 and all(isinstance(r, list) and len(r) == 4 for r in raw_t):
+                    flat = [float(v) for row in raw_t for v in row]
+                    if world_frame == "left_base":
+                        flat[7] += 0.3375
+                        flat[11] += 0.0882
+                    elif world_frame == "right_base":
+                        flat[7] -= 0.3375
+                        flat[11] += 0.0882
+                    t_urdf_cam = flat
+                    calibrated = bool(cam_info.get("calibrated", True))
+                    source = "edge_v1_cameras"
+
+                if isinstance(cam_info.get("rms_m"), (int, float)):
+                    rms_m = float(cam_info["rms_m"])
+
+                img_size = cam_info.get("image_size")
+                if isinstance(img_size, list) and len(img_size) == 2:
+                    width = max(64, int(img_size[0] or 640))
+                    height = max(64, int(img_size[1] or 480))
+                elif cam_info.get("width") and cam_info.get("height"):
+                    width = max(64, int(cam_info["width"]))
+                    height = max(64, int(cam_info["height"]))
+
+                intr = cam_info.get("intrinsics") if isinstance(cam_info.get("intrinsics"), dict) else {}
+                rfx = float(intr.get("fx") or 0.0)
+                rfy = float(intr.get("fy") or 0.0)
+                if rfx > 1.0 and rfy > 1.0:
+                    fx = rfx
+                    fy = rfy
+                    cx = float(intr.get("cx") or (width * 0.5))
+                    cy = float(intr.get("cy") or (height * 0.5))
+                    intrinsics_source = "hardware"
+                else:
+                    cx = width * 0.5
+                    cy = height * 0.5
+
+                has_hardware_depth = cam_info.get("depth") not in (None, False, "", "none")
+
+        return {
+            "ok": True,
+            "robot_id": self.descriptor.id,
+            "camera_key": key,
+            "stream_url": f"/api/robots/{self.descriptor.id}/camera/{key}",
+            "is_live_camera": bool(self._observer_url),
+            "calibrated": calibrated,
+            "source": source,
+            "world_frame": world_frame,
+            "urdf_frame": "base_link",
+            "rms_m": rms_m,
+            "has_hardware_depth": has_hardware_depth,
+            "depth_mode": "hardware_metric" if has_hardware_depth else "rgb_tabletop_relief",
+            "T_urdf_cam": t_urdf_cam,
+            "intrinsics": {
+                "fx": fx,
+                "fy": fy,
+                "cx": cx,
+                "cy": cy,
+                "width": width,
+                "height": height,
+                "source": intrinsics_source,
+            },
+            "table_z": 0.0,
+            "workspace_bounds": {
+                "x_min": 0.16,
+                "x_max": 0.62,
+                "y_min": -0.40,
+                "y_max": 0.40,
+                "z_min": -0.01,
+                "z_max": 0.35,
+            },
+        }
 
     def _edge_ordered_joint_names(self, expected_len: int | None = None) -> list[str]:
         """Map Edge action/qpos layout to canonical robot joint names.

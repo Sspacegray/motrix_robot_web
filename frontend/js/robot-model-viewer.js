@@ -628,6 +628,45 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
   trailRoot.visible = false;
   scene.add(trailRoot);
 
+  // GraspNet-style Live Camera-to-3D Tabletop Point Cloud & Object Boxes (URDF Z-up frame inside `root`)
+  const workspaceCloudGroup = new THREE.Group();
+  workspaceCloudGroup.visible = false;
+  const wsCloudGeom = new THREE.BufferGeometry();
+  const wsCloudMat = new THREE.PointsMaterial({
+    size: 0.0095,
+    vertexColors: true,
+    sizeAttenuation: true,
+    transparent: true,
+    opacity: 0.94,
+  });
+  const wsCloudPoints = new THREE.Points(wsCloudGeom, wsCloudMat);
+  wsCloudPoints.frustumCulled = false;
+
+  const wsFrustumGeom = new THREE.BufferGeometry();
+  const wsFrustumMat = new THREE.LineBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.55,
+  });
+  const wsFrustumLines = new THREE.LineSegments(wsFrustumGeom, wsFrustumMat);
+
+  const wsBboxGeom = new THREE.BufferGeometry();
+  const wsBboxMat = new THREE.LineBasicMaterial({
+    color: 0x22d3ee,
+    transparent: true,
+    opacity: 0.92,
+  });
+  const wsBboxLines = new THREE.LineSegments(wsBboxGeom, wsBboxMat);
+
+  const wsCamMarker = new THREE.Mesh(
+    new THREE.BoxGeometry(0.036, 0.072, 0.028),
+    new THREE.MeshBasicMaterial({ color: 0x38bdf8, wireframe: true, transparent: true, opacity: 0.85 })
+  );
+  wsCamMarker.visible = false;
+
+  workspaceCloudGroup.add(wsCloudPoints, wsFrustumLines, wsBboxLines, wsCamMarker);
+  root.add(workspaceCloudGroup);
+
   let generation = 0;
   let currentRobot = null;
   let ghostRobot = null;
@@ -1336,9 +1375,62 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
         ikRing.scale.set(s, s, s);
       }
     },
+    setWorkspaceCloud(cloudData) {
+      if (!cloudData || !cloudData.positions || !cloudData.pointCount) {
+        workspaceCloudGroup.visible = false;
+        return;
+      }
+      wsCloudGeom.setAttribute("position", new THREE.BufferAttribute(cloudData.positions, 3));
+      wsCloudGeom.setAttribute("color", new THREE.BufferAttribute(cloudData.colors, 3));
+      wsCloudGeom.computeBoundingSphere();
+
+      // Update camera frustum wireframe
+      const origin = cloudData.cameraOrigin;
+      const corners = cloudData.frustumCorners || [];
+      if (origin && corners.length === 4) {
+        const fVerts = [];
+        for (let i = 0; i < 4; i++) {
+          const c = corners[i];
+          const cn = corners[(i + 1) % 4];
+          fVerts.push(origin[0], origin[1], origin[2], c[0], c[1], c[2]);
+          fVerts.push(c[0], c[1], c[2], cn[0], cn[1], cn[2]);
+        }
+        wsFrustumGeom.setAttribute("position", new THREE.Float32BufferAttribute(fVerts, 3));
+        wsCamMarker.position.set(origin[0], origin[1], origin[2]);
+        wsCamMarker.visible = true;
+      } else {
+        wsCamMarker.visible = false;
+      }
+
+      // Update 3D wireframe bounding boxes for detected tabletop objects
+      const bVerts = [];
+      for (const obj of cloudData.objects || []) {
+        const [x0, y0, z0] = obj.min;
+        const [x1, y1, z1] = obj.max;
+        const edges = [
+          [x0, y0, z0, x1, y0, z0], [x1, y0, z0, x1, y1, z0], [x1, y1, z0, x0, y1, z0], [x0, y1, z0, x0, y0, z0],
+          [x0, y0, z1, x1, y0, z1], [x1, y0, z1, x1, y1, z1], [x1, y1, z1, x0, y1, z1], [x0, y1, z1, x0, y0, z1],
+          [x0, y0, z0, x0, y0, z1], [x1, y0, z0, x1, y0, z1], [x1, y1, z0, x1, y1, z1], [x0, y1, z0, x0, y1, z1],
+        ];
+        for (const e of edges) bVerts.push(...e);
+      }
+      wsBboxGeom.setAttribute("position", new THREE.Float32BufferAttribute(bVerts, 3));
+      workspaceCloudGroup.visible = true;
+    },
+    setWorkspaceCloudVisible(visible) {
+      workspaceCloudGroup.visible = Boolean(visible);
+    },
     destroy() {
       generation++;
       clearTrailObjects();
+      wsCloudGeom.dispose();
+      wsCloudMat.dispose();
+      wsFrustumGeom.dispose();
+      wsFrustumMat.dispose();
+      wsBboxGeom.dispose();
+      wsBboxMat.dispose();
+      wsCamMarker.geometry.dispose();
+      wsCamMarker.material.dispose();
       if (currentRobot) {
         root.remove(currentRobot);
         disposeModel(currentRobot);

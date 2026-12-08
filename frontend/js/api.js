@@ -469,6 +469,16 @@ export class RobotApi {
     return this.get(`/api/robots/${this.currentRobotId}/perception/head-pointcloud`);
   }
 
+  getWorkspaceCameraCalibration(camera = "cam_head") {
+    return this.get(
+      `/api/robots/${encodeURIComponent(this.currentRobotId)}/workspace/camera-calibration?camera=${encodeURIComponent(camera)}`
+    );
+  }
+
+  cameraFrameUrl(streamKey = "cam_head") {
+    return `/api/robots/${encodeURIComponent(this.currentRobotId)}/camera/${encodeURIComponent(streamKey)}?t=${Date.now()}`;
+  }
+
   getPc10NativeLibrary() {
     return this.get(`/api/robots/${this.currentRobotId}/r1pro-native/library`);
   }
