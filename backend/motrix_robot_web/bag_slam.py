@@ -1011,6 +1011,8 @@ class BagSlamEngine:
         record_db3: bool = True,
         auto_finish: bool = True,
         profile_path: str = "auto",
+        render: bool = True,
+        render_camera: str = "follow",
     ) -> dict[str, Any]:
         info = self.list_sim_scenes()
         if not info.get("available"):
@@ -1035,6 +1037,13 @@ class BagSlamEngine:
         self._stop_evt.clear()
         self._pause_evt.clear()
         max_t = max(20.0, min(3600.0, float(max_time_s)))
+        render_note = ""
+        if render:
+            free_mib = self._gpu_free_mib()
+            if free_mib is not None and free_mib < 1200:
+                render = False
+                render_note = f"GPU 可用显存仅 {free_mib} MiB (<1200)，已自动关闭 MotrixSim 实时渲染，仅运行纯物理 LiDAR"
+        cam_mode = render_camera if render_camera in ("follow", "front", "top", "side") else "follow"
         self._reset_run_state(f"motrixsim://{scene}", f"motrixsim_{scene}", "motrixsim", speed, resolution)
         ts_tag = time.strftime("%Y%m%d_%H%M%S")
         run_dir = self.data_dir / "bag_slam_runs" / f"sim_{scene}_{int(time.time() * 1000)}"
@@ -1046,10 +1055,30 @@ class BagSlamEngine:
             self._lio_config_path = cfg
             self._sim_scene = scene
             self._sim_db3_path = str(db3_path) if db3_path else ""
-            self._sim_ctrl = {"drive_mode": drive, "teleop": {}, "auto_finish": bool(auto_finish)}
+            self._sim_ctrl = {
+                "drive_mode": drive,
+                "teleop": {},
+                "auto_finish": bool(auto_finish),
+                "render_enabled": bool(render),
+                "render_cam": cam_mode,
+            }
             self._frames_total = int(max_t * 10)
             self._sim_duration_s = max_t
-            self._sim_meta = {"scene": scene, "scene_label": sc.get("label", scene), "drive_mode": drive, "phase": "loading"}
+            self._sim_meta = {
+                "scene": scene,
+                "scene_label": sc.get("label", scene),
+                "drive_mode": drive,
+                "phase": "loading",
+                "render": {
+                    "requested": bool(render),
+                    "ok": False,
+                    "enabled": bool(render),
+                    "camera": cam_mode,
+                    "frames": 0,
+                    "fps": 0.0,
+                    "error": render_note,
+                },
+            }
         self._write_lio_control(speed=self._speed, paused=False, stop=False)
 
         worker_cmd = [
@@ -1067,6 +1096,8 @@ class BagSlamEngine:
             worker_cmd.extend(["--record-db3", str(db3_path)])
         if not auto_finish:
             worker_cmd.append("--no-auto-finish")
+        if render:
+            worker_cmd.extend(["--render", "--render-camera", cam_mode])
         runner_cmd = [
             str(runner), "-", str(run_dir),
             "--config", cfg,
@@ -1084,6 +1115,51 @@ class BagSlamEngine:
         self._worker = t
         t.start()
         return self.status()
+
+    @staticmethod
+    def _gpu_free_mib() -> int | None:
+        try:
+            out = subprocess.run(
+                ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                timeout=4,
+                check=False,
+            )
+            vals = [int(v.strip()) for v in out.stdout.decode(errors="ignore").splitlines() if v.strip().isdigit()]
+            return max(vals) if vals else None
+        except Exception:
+            return None
+
+    def sim_set_render(self, enabled: bool | None = None, camera: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            if self._engine_mode != "motrixsim_lio":
+                raise ValueError("当前未运行 MotrixSim 仿真建图")
+            if enabled is not None:
+                self._sim_ctrl["render_enabled"] = bool(enabled)
+            if camera in ("follow", "front", "top", "side"):
+                self._sim_ctrl["render_cam"] = camera
+        self._write_lio_control()
+        return self.status()
+
+    def get_sim_render_frame(self, if_none_match: str = "") -> tuple[bytes, str, bool]:
+        """Return (jpeg_bytes, etag, not_modified) for the latest MotrixSim 1.0 PBR render frame."""
+        with self._lock:
+            out_dir = self._lio_out_dir if self._engine_mode == "motrixsim_lio" else None
+        if out_dir is None:
+            return b"", "", False
+        p = out_dir / "render.jpg"
+        try:
+            st = p.stat()
+            etag = f'"{st.st_mtime_ns}-{st.st_size}"'
+            if if_none_match and if_none_match.strip() == etag:
+                return b"", etag, True
+            return p.read_bytes(), etag, False
+        except OSError:
+            return b"", "", False
+
+    def get_sim_render_jpeg(self) -> bytes:
+        jpg, _etag, _nm = self.get_sim_render_frame()
+        return jpg
 
     def sim_set_drive_mode(self, mode: str) -> dict[str, Any]:
         if mode not in ("auto", "manual"):
@@ -1328,8 +1404,12 @@ class BagSlamEngine:
                     "final_rmse_m": meta.get("gt_final_rmse_m"),
                     "final_max_m": meta.get("gt_final_max_m"),
                 } if int(meta.get("gt_samples", 0) or 0) > 0 else None,
-                "sim": ({**self._sim_meta, "drive_mode": self._sim_ctrl.get("drive_mode", self._sim_meta.get("drive_mode"))}
-                        if self._engine_mode == "motrixsim_lio" else None),
+                "sim": ({
+                    **self._sim_meta,
+                    "drive_mode": self._sim_ctrl.get("drive_mode", self._sim_meta.get("drive_mode")),
+                    "render_cam": self._sim_ctrl.get("render_cam"),
+                    "render_enabled": self._sim_ctrl.get("render_enabled"),
+                } if self._engine_mode == "motrixsim_lio" else None),
             }
 
     def get_preview_png(self) -> bytes:

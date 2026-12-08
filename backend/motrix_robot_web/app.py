@@ -1273,9 +1273,67 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 record_db3=bool(body.get("record_db3", True)),
                 auto_finish=bool(body.get("auto_finish", True)),
                 profile_path=str(body.get("profile_path") or "auto"),
+                render=bool(body.get("render", True)),
+                render_camera=str(body.get("render_camera") or "follow"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/navigation/sim-slam/render")
+    def set_sim_slam_render(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            en = body.get("enabled")
+            return ctx.bag_slam.sim_set_render(
+                enabled=None if en is None else bool(en),
+                camera=str(body.get("camera") or "") or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/navigation/sim-slam/render.jpg")
+    def get_sim_slam_render_frame(request: Request) -> Response:
+        inm = request.headers.get("if-none-match", "")
+        jpg, etag, not_modified = ctx.bag_slam.get_sim_render_frame(inm)
+        if not_modified:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-store"})
+        if not jpg:
+            raise HTTPException(status_code=404, detail="暂无 MotrixSim 渲染画面")
+        return Response(
+            content=jpg,
+            media_type="image/jpeg",
+            headers={"ETag": etag, "Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/navigation/sim-slam/render.mjpg")
+    async def stream_sim_slam_render(request: Request) -> StreamingResponse:
+        async def gen():
+            last_etag = ""
+            idle = 0
+            while idle < 600:
+                if await request.is_disconnected():
+                    break
+                jpg, etag, not_mod = ctx.bag_slam.get_sim_render_frame(last_etag)
+                if jpg and not not_mod:
+                    last_etag = etag
+                    idle = 0
+                    yield (
+                        b"\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                        + str(len(jpg)).encode()
+                        + b"\r\n\r\n"
+                        + jpg
+                        + b"\r\n"
+                    )
+                else:
+                    idle += 1
+                    if ctx.bag_slam.status().get("state") not in ("loading", "running", "paused") and idle >= 15:
+                        break
+                await asyncio.sleep(0.09)
+
+        return StreamingResponse(
+            gen(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/navigation/sim-slam/drive-mode")
     def set_sim_slam_drive_mode(body: dict[str, Any]) -> dict[str, Any]:

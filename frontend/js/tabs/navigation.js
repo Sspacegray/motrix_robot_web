@@ -290,6 +290,9 @@ export function initNavigationTab(container) {
               <label style="display:inline-flex; align-items:center; gap:4px;">最长仿真
                 <input type="number" id="simSlamMaxTime" value="900" min="30" max="3600" step="30" style="width:62px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px; font-family:var(--font-mono);">s
               </label>
+              <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="开启 MotrixSim 1.0 原生 Vulkan PBR 实时渲染画面（约占 500 MB 显存，结束即释放；取消勾选则 0 显存纯物理建图）">
+                <input type="checkbox" id="simSlamRenderCb" checked> 🎥 MotrixSim PBR 实时渲染
+              </label>
               <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;" title="模式 B：把仿真 LiDAR/IMU/真值同步录制为标准 ROS 2 .db3，可在 Bag 回放中复现与调参">
                 <input type="checkbox" id="simSlamRecordDb3" checked> 同步录制 ROS 2 .db3（模式 B）
               </label>
@@ -368,10 +371,23 @@ export function initNavigationTab(container) {
             <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamSave" title="将当前建图结果固化到地图库并立即在顶部自选地图切换">固化至自选地图</button>
           </div>
 
-          <div style="background:#0f172a; border:1px solid #334155; border-radius:var(--radius-sm); overflow:hidden; margin-bottom:6px; min-height:190px; display:flex; align-items:center; justify-content:center; position:relative;">
-            <img id="bagSlamPreviewImg" alt="Live Bag SLAM Map" style="display:none; width:100%; max-height:300px; object-fit:contain;">
-            <div id="bagSlamPlaceholder" style="color:#94a3b8; font-size:12px; padding:24px; text-align:center;">
-              选择 ROS 2 <code>.db3</code> Bag 或 LiDAR <code>.pcd</code> 数据源并点击「开始建图」，运行过程中可随时切换 <code>0.5x ~ 8x</code> 倍速。
+          <div id="bagSlamPreviewContainer" style="background:#0f172a; border:1px solid #334155; border-radius:var(--radius-sm); overflow:hidden; margin-bottom:6px; min-height:210px; display:flex; align-items:stretch; justify-content:center; position:relative; gap:2px; flex-wrap:wrap;">
+            <div id="simSlamRenderBox" style="display:none; flex:1.55 1 360px; min-height:240px; position:relative; background:#020617; align-items:center; justify-content:center; overflow:hidden;">
+              <img id="simSlamRenderImg" alt="MotrixSim 1.0 Vulkan PBR Live Render" style="width:100%; height:100%; max-height:360px; object-fit:contain; display:block;">
+              <div style="position:absolute; top:6px; left:8px; background:rgba(2,6,23,0.78); color:#a7f3d0; font-family:var(--font-mono); font-size:10px; padding:2px 7px; border-radius:4px; border:1px solid rgba(52,211,153,0.35); pointer-events:none;" id="simSlamRenderBadge">🎥 MotrixSim 1.0 Vulkan PBR · 初始化中…</div>
+              <div style="position:absolute; top:6px; right:8px; display:flex; gap:3px; flex-wrap:wrap; background:rgba(2,6,23,0.72); padding:2px 4px; border-radius:4px; border:1px solid rgba(148,163,184,0.28);">
+                <button type="button" class="btn btn-sm sim-cam-btn" data-cam="follow" style="padding:1px 6px; font-size:10px;" title="追尾视角（顺着前进方向观察走廊与激光）">追尾</button>
+                <button type="button" class="btn btn-sm sim-cam-btn" data-cam="front" style="padding:1px 6px; font-size:10px;" title="正面跟拍视角（观察 R1 Pro 整机与双臂）">正面</button>
+                <button type="button" class="btn btn-sm sim-cam-btn" data-cam="top" style="padding:1px 6px; font-size:10px;" title="高空俯视视角">俯视</button>
+                <button type="button" class="btn btn-sm sim-cam-btn" data-cam="side" style="padding:1px 6px; font-size:10px;" title="侧面视角">侧视</button>
+                <button type="button" class="btn btn-sm" id="btnSimRenderToggle" style="padding:1px 6px; font-size:10px;" title="运行中随时暂停/恢复 PBR 画面抓取以提速">暂停画面</button>
+              </div>
+            </div>
+            <div id="bagSlam2DBox" style="flex:1 1 240px; display:flex; align-items:center; justify-content:center; position:relative; min-height:190px;">
+              <img id="bagSlamPreviewImg" alt="Live Bag SLAM Map" style="display:none; width:100%; max-height:360px; object-fit:contain;">
+              <div id="bagSlamPlaceholder" style="color:#94a3b8; font-size:12px; padding:24px; text-align:center;">
+                选择 ROS 2 <code>.db3</code> Bag 或 LiDAR <code>.pcd</code> 数据源并点击「开始建图」，运行过程中可随时切换 <code>0.5x ~ 8x</code> 倍速。
+              </div>
             </div>
           </div>
 
@@ -4353,6 +4369,12 @@ export function initNavigationTab(container) {
   const simDb3Row = container.querySelector("#simSlamDb3Row");
   const simDb3Text = container.querySelector("#simSlamDb3Text");
   const simReplayBtn = container.querySelector("#btnSimSlamReplayDb3");
+  const simRenderCb = container.querySelector("#simSlamRenderCb");
+  const simRenderBox = container.querySelector("#simSlamRenderBox");
+  const simRenderImg = container.querySelector("#simSlamRenderImg");
+  const simRenderBadge = container.querySelector("#simSlamRenderBadge");
+  const simRenderToggleBtn = container.querySelector("#btnSimRenderToggle");
+  const simCamBtns = container.querySelectorAll(".sim-cam-btn");
   const slamSrcBtns = container.querySelectorAll(".slam-src-btn");
   const simDriveBtns = container.querySelectorAll(".sim-drive-btn");
   const bagOnlyEls = ["#bagSlamSourceSelect", "#bagSlamProfileSelect", "#btnBagSlamUpload", "#btnBagSlamRefresh", "#bagSlamSensorDetails"]
@@ -4375,8 +4397,90 @@ export function initNavigationTab(container) {
   let simEngineActive = false;
   let simRunState = "idle";
   let simDb3Path = "";
+  let simRenderCam = "follow";
+  let simRenderStreamLive = false;
+  let simRenderSnapshotShown = false;
+  let simRenderEnabledNow = true;
+  let simRenderTimer = null;
+  let simRenderInFlight = false;
+  let simRenderEtag = "";
+  let simRenderObjUrl = "";
   const simHeld = new Set();
   let simTeleopTimer = null;
+
+  function highlightSimCam(cam) {
+    simRenderCam = ["follow", "front", "top", "side"].includes(cam) ? cam : "follow";
+    simCamBtns.forEach((b) => {
+      const on = b.dataset.cam === simRenderCam;
+      b.style.background = on ? "var(--accent)" : "";
+      b.style.color = on ? "#fff" : "";
+    });
+  }
+
+  async function pullSimRenderFrame(force = false) {
+    if (!simRenderImg || simRenderInFlight) return;
+    if (!force && !simRenderStreamLive) return;
+    simRenderInFlight = true;
+    try {
+      const headers = !force && simRenderEtag ? { "If-None-Match": simRenderEtag } : {};
+      const res = await fetch(`/api/navigation/sim-slam/render.jpg?_t=${Date.now()}`, {
+        headers,
+        cache: "no-store",
+      });
+      if (res.status === 304 || !res.ok) return;
+      const nextEtag = res.headers.get("ETag") || "";
+      const blob = await res.blob();
+      if (!blob || blob.size < 64) return;
+      const nextUrl = URL.createObjectURL(blob);
+      const prevUrl = simRenderObjUrl;
+      simRenderObjUrl = nextUrl;
+      simRenderEtag = nextEtag;
+      simRenderImg.src = nextUrl;
+      if (prevUrl) setTimeout(() => URL.revokeObjectURL(prevUrl), 400);
+    } catch (_) {
+    } finally {
+      simRenderInFlight = false;
+    }
+  }
+
+  function stopSimRenderStream(keepSnapshot = false) {
+    const wasLive = simRenderStreamLive;
+    simRenderStreamLive = false;
+    if (simRenderTimer) {
+      clearInterval(simRenderTimer);
+      simRenderTimer = null;
+    }
+    if (!simRenderImg) return;
+    if (keepSnapshot) {
+      if (simRenderBox) simRenderBox.style.display = "flex";
+      if (wasLive || !simRenderSnapshotShown) {
+        simRenderSnapshotShown = true;
+        pullSimRenderFrame(true);
+      }
+    } else {
+      simRenderSnapshotShown = false;
+      simRenderEtag = "";
+      simRenderImg.src = "";
+      if (simRenderObjUrl) {
+        URL.revokeObjectURL(simRenderObjUrl);
+        simRenderObjUrl = "";
+      }
+      if (simRenderBox) simRenderBox.style.display = "none";
+    }
+  }
+
+  function startSimRenderStream() {
+    if (!simRenderBox || !simRenderImg) return;
+    simRenderBox.style.display = "flex";
+    simRenderSnapshotShown = false;
+    if (!simRenderStreamLive) {
+      simRenderStreamLive = true;
+      simRenderEtag = "";
+      pullSimRenderFrame(true);
+      if (simRenderTimer) clearInterval(simRenderTimer);
+      simRenderTimer = setInterval(() => pullSimRenderFrame(false), 120);
+    }
+  }
 
   const fmtCm = (m) => (m !== null && m !== undefined && m !== "" && Number.isFinite(Number(m)) && Number(m) >= 0 ? `${(Number(m) * 100).toFixed(1)}cm` : "--");
   const hasMetric = (m) => m !== null && m !== undefined && m !== "" && Number.isFinite(Number(m)) && Number(m) >= 0;
@@ -4400,9 +4504,10 @@ export function initNavigationTab(container) {
     if (stopBtn) stopBtn.textContent = slamSrcMode === "sim" ? "■ 结束并优化" : "■ 停止";
     if (bagPlaceholder && bagPlaceholder.style.display !== "none") {
       bagPlaceholder.innerHTML = slamSrcMode === "sim"
-        ? "选择 MotrixSim 1.0 仿真场景与驾驶方式（自主探索 / 手动遥控）后点击「开始建图」：仿真 Mid-360 + IMU 实时送入同一套 C++ Robust-SLAM LIO，3D 点云增量生长，并与仿真真值实时对比 ATE。"
+        ? "选择 MotrixSim 1.0 仿真场景与驾驶方式后点击「开始建图」：左侧实时显示 <strong>MotrixSim 1.0 Vulkan PBR 仿真画面</strong>（R1 Pro + 激光扫描 + 规划路径），右侧显示 2D 建图，上方 3D 视口实时生长点云与真值 ATE。"
         : "选择 ROS 2 <code>.db3</code> Bag 或 LiDAR <code>.pcd</code> 数据源并点击「开始建图」，运行过程中可随时切换 <code>0.5x ~ 8x</code> 倍速。";
     }
+    if (slamSrcMode !== "sim") stopSimRenderStream(false);
     if (slamSrcMode === "sim" && !simSceneInfo) refreshSimScenes();
   }
 
@@ -4429,7 +4534,7 @@ export function initNavigationTab(container) {
         : `<option value="">无可用仿真场景</option>`;
       if (simEnvText) {
         simEnvText.textContent = info?.available
-          ? `MotrixSim 1.0 就绪 · 无头物理仿真（0 显存）· Mid-360 24 线 10Hz + IMU 200Hz → C++ Robust-SLAM LIO · 配置 ${baseName(info.profile) || "--"} · 自主探索仅用仿真真值驾驶，地图与轨迹由 LIO 独立估计并实时对比真值 ATE`
+          ? `MotrixSim 1.0 就绪 · 后端拉起 scripts/motrixsim_slam_sim_worker.py (.venv_1_0) · 默认开启 Vulkan PBR 实时画面（约 500 MB 显存，结束即释放；取消勾选即 0 显存）· 配置 ${baseName(info.profile) || "--"}`
           : `MotrixSim 1.0 仿真建图不可用：${info?.reason || "环境未就绪"}`;
       }
     } catch (err) {
@@ -4548,6 +4653,33 @@ export function initNavigationTab(container) {
     notify(`已选中仿真录制 Bag ${baseName(simDb3Path)}，可调整外参/倍速后「开始建图」复现`, "success");
   });
 
+  simCamBtns.forEach((b) =>
+    b.addEventListener("click", async () => {
+      const cam = b.dataset.cam || "follow";
+      highlightSimCam(cam);
+      if (simIsRunning()) {
+        try {
+          await api.setSimSlamRender({ camera: cam });
+        } catch (err) {
+          notify(`切换仿真视角失败: ${err.message}`, "error");
+        }
+      }
+    })
+  );
+
+  simRenderToggleBtn?.addEventListener("click", async () => {
+    if (!simIsRunning()) return;
+    const nextEn = !simRenderEnabledNow;
+    try {
+      await api.setSimSlamRender({ enabled: nextEn });
+      simRenderEnabledNow = nextEn;
+      simRenderToggleBtn.textContent = nextEn ? "暂停画面" : "恢复画面";
+      notify(nextEn ? "已恢复 MotrixSim PBR 实时渲染" : "已暂停 PBR 渲染帧抓取（物理与 LIO 建图提速中）", "info");
+    } catch (err) {
+      notify(`切换渲染失败: ${err.message}`, "error");
+    }
+  });
+
   function renderSimStatus(st) {
     const sim = st.sim || {};
     const ate = st.gt_ate || null;
@@ -4558,6 +4690,37 @@ export function initNavigationTab(container) {
     if (simDriveBadge) {
       const phase = st.state === "finalizing" ? "优化导出中…" : (SIM_PHASE_LABELS[sim.phase] || sim.phase || "--");
       simDriveBadge.textContent = st.state === "paused" ? "⏸ 已暂停" : phase;
+    }
+    const rnd = sim.render || null;
+    if (rnd && (rnd.requested || rnd.ok || Number(rnd.frames || 0) > 0)) {
+      const camNow = sim.render_cam || rnd.camera || simRenderCam;
+      highlightSimCam(camNow);
+      simRenderEnabledNow = sim.render_enabled !== undefined ? Boolean(sim.render_enabled) : Boolean(rnd.enabled);
+      if (simRenderToggleBtn) simRenderToggleBtn.textContent = simRenderEnabledNow ? "暂停画面" : "恢复画面";
+      const camNames = { follow: "追尾", front: "正面", top: "俯视", side: "侧视" };
+      if (simRenderBadge) {
+        if (rnd.error) {
+          simRenderBadge.textContent = `🎥 MotrixSim PBR 异常: ${rnd.error}`;
+        } else if (Number(rnd.frames || 0) > 0) {
+          simRenderBadge.textContent =
+            `🎥 MotrixSim 1.0 Vulkan PBR · ${camNames[camNow] || camNow} · ${simRenderEnabledNow ? `${Number(rnd.fps || 0).toFixed(1)} FPS (${rnd.frame_ms ?? "--"}ms)` : "画面已暂停"} · #${rnd.frames}`;
+        } else {
+          simRenderBadge.textContent = `🎥 MotrixSim 1.0 Vulkan PBR · 启动渲染引擎中…`;
+        }
+      }
+      if (simIsRunning()) {
+        if (Number(rnd.frames || 0) > 0) {
+          startSimRenderStream();
+        } else if (simRenderBox) {
+          simRenderBox.style.display = "flex";
+        }
+      } else if (st.state === "completed" || st.state === "finalizing") {
+        stopSimRenderStream(Number(rnd.frames || 0) > 0);
+      } else {
+        stopSimRenderStream(false);
+      }
+    } else if (!simIsRunning() || (rnd && rnd.requested === false)) {
+      stopSimRenderStream(false);
     }
     const db3 = sim.db3 || null;
     if (simDb3Row) {
@@ -4821,6 +4984,7 @@ export function initNavigationTab(container) {
     } else {
       simEngineActive = false;
       simReleaseAll();
+      stopSimRenderStream(false);
       if (simDriveBadge) simDriveBadge.textContent = "未运行";
     }
     if (st.has_live_cloud && bagSlamLive3DActive) {
@@ -4897,6 +5061,7 @@ export function initNavigationTab(container) {
         return;
       }
       try {
+        const wantRender = Boolean(simRenderCb?.checked);
         const st = await api.startSimSlam({
           scene,
           drive_mode: simDriveMode,
@@ -4905,13 +5070,17 @@ export function initNavigationTab(container) {
           max_time_s: num("#simSlamMaxTime", 900),
           record_db3: Boolean(container.querySelector("#simSlamRecordDb3")?.checked),
           auto_finish: Boolean(container.querySelector("#simSlamAutoFinish")?.checked),
+          render: wantRender,
+          render_camera: simRenderCam,
         });
         resetLiveView();
         simDb3Path = "";
+        stopSimRenderStream(false);
+        if (wantRender && simRenderBox) simRenderBox.style.display = "flex";
         renderBagSlamStatus(st);
         startBagSlamPoll();
         notify(
-          `已启动 MotrixSim 1.0 仿真建图（${scene} · ${simDriveMode === "auto" ? "自主探索" : "手动遥控"} · ${bagSelectedSpeed >= 16 ? "极速" : `${bagSelectedSpeed}x`}）— 约 3 秒静止初始化后开始行驶`,
+          `已启动 MotrixSim 1.0 仿真建图（${scene} · ${simDriveMode === "auto" ? "自主探索" : "手动遥控"} · ${wantRender ? "Vulkan PBR 实时渲染" : "0 显存纯物理"}）`,
           "success"
         );
       } catch (err) {
@@ -5014,6 +5183,7 @@ export function initNavigationTab(container) {
 
   highlightBagSpeed(bagSelectedSpeed);
   highlightSimDrive("auto");
+  highlightSimCam("follow");
   setSlamSrcMode("bag");
   refreshBagSources();
   // Resume an in-flight run after a page reload (e.g. a long MotrixSim exploration)
@@ -5024,6 +5194,8 @@ export function initNavigationTab(container) {
       bagSlamLive3DActive = true;
       renderBagSlamStatus(st);
       startBagSlamPoll();
+    } else if (st.state === "completed") {
+      renderBagSlamStatus(st);
     }
   }).catch(() => {});
   const onBlurSim = () => simKeyRouter(null, false);
@@ -5193,6 +5365,7 @@ export function initNavigationTab(container) {
       window.removeEventListener("keyup", onKeyUpSim);
       window.removeEventListener("blur", onBlurSim);
       simReleaseAll();
+      stopSimRenderStream(false);
       window.removeEventListener("blur", onWindowBlur);
       mapInteractions.destroy();
       cloudViewer.destroy();

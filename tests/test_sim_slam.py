@@ -188,6 +188,28 @@ def test_sim_status_ingest_exposes_gt_ate_and_overlays(tmp_path: Path) -> None:
     assert eng.status()["state"] == "paused"
 
 
+def test_sim_slam_render_control_and_frame_serving(tmp_path: Path) -> None:
+    eng = _engine(tmp_path)
+    assert eng.get_sim_render_jpeg() == b""
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    eng._engine_mode = "motrixsim_lio"
+    eng._state = "running"
+    eng._lio_out_dir = run_dir
+    eng._sim_ctrl = {"drive_mode": "auto", "teleop": {}, "auto_finish": True, "render_enabled": True, "render_cam": "follow"}
+
+    st = eng.sim_set_render(enabled=False, camera="front")
+    assert st["sim"]["render_enabled"] is False and st["sim"]["render_cam"] == "front"
+    ctrl = json.loads((run_dir / "control.json").read_text())
+    assert ctrl["render_enabled"] is False and ctrl["render_cam"] == "front"
+
+    (run_dir / "render.jpg").write_bytes(b"\xff\xd8\xff\xe0fakejpg")
+    jpg, etag, nm = eng.get_sim_render_frame()
+    assert jpg.startswith(b"\xff\xd8\xff") and etag and nm is False
+    jpg2, etag2, nm2 = eng.get_sim_render_frame(etag)
+    assert jpg2 == b"" and etag2 == etag and nm2 is True
+
+
 def test_sim_slam_http_routes(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("MOTRIXSIM_PYTHON", str(tmp_path / "no_such_python"))
     app = create_app(data_dir=tmp_path / "data")
@@ -198,5 +220,9 @@ def test_sim_slam_http_routes(tmp_path: Path, monkeypatch) -> None:
         assert r.status_code == 400
         r = client.post("/api/navigation/sim-slam/teleop", json={"vx": 0.2})
         assert r.status_code == 409
+        r = client.post("/api/navigation/sim-slam/render", json={"camera": "top"})
+        assert r.status_code == 409
+        r = client.get("/api/navigation/sim-slam/render.jpg")
+        assert r.status_code == 404
         r = client.post("/api/navigation/bag-slam/stop", json={"hard": True})
         assert r.status_code == 200 and r.json()["state"] == "idle"

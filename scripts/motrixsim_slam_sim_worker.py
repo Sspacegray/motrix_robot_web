@@ -166,6 +166,11 @@ def main() -> int:
     ap.add_argument("--record-db3", default="", help="Optional ROS 2 .db3 output path (Mode B)")
     ap.add_argument("--lidar-pattern", default="mid360_24ring")
     ap.add_argument("--no-auto-finish", action="store_true", help="Do not end the run after exploration + return home")
+    ap.add_argument("--render", action="store_true", help="Enable live MotrixSim 1.0 Vulkan PBR render frames (render.jpg)")
+    ap.add_argument("--render-camera", choices=("follow", "front", "top", "side"), default="follow")
+    ap.add_argument("--render-width", type=int, default=960)
+    ap.add_argument("--render-height", type=int, default=540)
+    ap.add_argument("--render-fps", type=float, default=8.0)
     ap.add_argument("--backend-dir", default=str(Path(__file__).resolve().parent.parent / "backend"))
     args = ap.parse_args()
 
@@ -229,9 +234,24 @@ def main() -> int:
         stream.end()
         return 3
 
-    # ---- Build scene (headless, no RenderApp => zero GPU VRAM) ----
+    # ---- Build scene (pre-configure MotrixSim 1.0 msd.SystemCamera render_target when --render is active) ----
     t_build = time.time()
     sc_def = SCENES[args.scene]
+    from motrixsim import msd as _msd
+
+    _orig_from_file = _msd.from_file
+
+    def _from_file_headless(*fa, **fkw):
+        w = _orig_from_file(*fa, **fkw)
+        if args.render and hasattr(w, "system_camera") and hasattr(_msd, "RenderTarget"):
+            scam = w.system_camera
+            scam.render_target = _msd.RenderTarget.Image
+            scam.resolution = [int(args.render_width), int(args.render_height)]
+            w.system_camera = scam
+        return w
+
+    if args.render:
+        _msd.from_file = _from_file_headless
     try:
         if sc_def["kind"] == "real_map":
             from sim_lab.real_map_scene import build_real_map_r1pro_scene
@@ -243,7 +263,11 @@ def main() -> int:
             from sim_lab.nvidia_factory_scene import build_nvidia_factory_scene
 
             scene = build_nvidia_factory_scene(
-                enable_rgbd_depth=False, enable_dynamic_obs=False, xml_name=f"scene_web_slam_factory_{os.getpid()}.xml"
+                enable_rgbd_depth=False,
+                enable_dynamic_obs=False,
+                headless_render=bool(args.render),
+                system_cam_res=(int(args.render_width), int(args.render_height)),
+                xml_name=f"scene_web_slam_factory_{os.getpid()}.xml",
             )
         else:
             from sim_lab.parking_garage_scene import build_parking_garage_scene
@@ -255,6 +279,8 @@ def main() -> int:
         log(status["error"])
         stream.end()
         return 4
+    finally:
+        _msd.from_file = _orig_from_file
 
     model = scene.model
     data = mx.SceneData(model)
@@ -354,6 +380,135 @@ def main() -> int:
     for _ in range(120):
         apply_ctrl(zero_ctrl)
         mx.step(model, data)
+
+    # ---- Optional live MotrixSim 1.0 Vulkan PBR render (one persistent headless RenderApp) ----
+    from contextlib import ExitStack
+    import gc as _gc
+
+    render_stack = ExitStack()
+    rapp = None
+    render_info: dict = {"requested": bool(args.render), "ok": False, "enabled": bool(args.render), "frames": 0, "fps": 0.0,
+                         "camera": args.render_camera, "size": [int(args.render_width), int(args.render_height)], "error": ""}
+    render_path = out_dir / "render.jpg"
+    if args.render:
+        try:
+            from motrixsim.render import Color as _MxColor, RenderApp, RenderSettings
+
+            # MotrixSim 0.10.x fallback (1.0.0 configures system_camera pre-build via msd.RenderTarget.Image above)
+            if hasattr(model.cameras, "set_system_render_target"):
+                model.cameras.set_system_render_target("image", int(args.render_width), int(args.render_height))
+            rapp = render_stack.enter_context(RenderApp(headless=True, log_level="WARN"))
+            try:
+                rsettings = RenderSettings.quality()
+            except Exception:
+                rsettings = RenderSettings()
+            rapp.launch(model, render_settings=rsettings)
+            try:
+                rapp.set_main_camera(None)
+            except Exception:
+                pass
+            rapp.opt.set_group_vis(3, False)  # hide collision shells
+            try:
+                rapp.opt.set_lidar_point_vis(True)  # show the simulated Mid-360 returns in the PBR view
+            except Exception:
+                pass
+            render_info["ok"] = True
+            log(f"RenderApp ready ({args.render_width}x{args.render_height} @ {args.render_fps} fps, headless Vulkan PBR)")
+        except Exception as exc:
+            render_info.update(ok=False, error=f"RenderApp 启动失败: {exc}")
+            log(render_info["error"])
+            rapp = None
+            _MxColor = None
+    else:
+        _MxColor = None
+    render_last_wall = 0.0
+    render_fps_ema = 0.0
+    gt_world_traj: list[tuple[float, float]] = []
+
+    def render_frame(rx: float, ry: float, ryaw: float, hud: str, cur_path=None, cur_goal=None, force: bool = False) -> None:
+        nonlocal render_last_wall, render_fps_ema
+        if rapp is None or (not force and not render_info["enabled"]):
+            return
+        now = time.monotonic()
+        if not force and now - render_last_wall < 1.0 / max(1.0, float(args.render_fps)):
+            return
+        t0 = now
+        cam = render_info.get("camera", "follow")
+        try:
+            if cam == "top":
+                rapp.system_camera.set_view(lookat=[rx, ry, 0.0], distance=20.0, elevation=-86.0, azimuth=math.degrees(ryaw))
+            elif cam == "front":
+                rapp.system_camera.set_view(lookat=[rx, ry, 0.85], distance=4.8, elevation=-26.0, azimuth=math.degrees(ryaw) + 180.0)
+            elif cam == "side":
+                rapp.system_camera.set_view(lookat=[rx, ry, 0.75], distance=4.6, elevation=-20.0, azimuth=math.degrees(ryaw) + 90.0)
+            else:
+                # Chase camera behind robot looking forward along travel heading
+                rapp.system_camera.set_view(lookat=[rx, ry, 0.90], distance=5.0, elevation=-28.0, azimuth=math.degrees(ryaw))
+            # Immediate-mode gizmos: draw right before the capture sync so they appear in the captured frame
+            def _draw_gizmos() -> None:
+                if _MxColor is None or not hasattr(rapp, "gizmos"):
+                    return
+                try:
+                    g = rapp.gizmos
+                    if hasattr(g, "line_width"):
+                        g.line_width = 3.0
+                    if cur_path is not None and len(cur_path) >= 2:
+                        c_plan = _MxColor.rgb(0.15, 0.92, 0.42)
+                        step_p = max(1, len(cur_path) // 60)
+                        for pi in range(0, len(cur_path) - step_p, step_p):
+                            g.draw_line([float(cur_path[pi][0]), float(cur_path[pi][1]), 0.08],
+                                        [float(cur_path[pi + step_p][0]), float(cur_path[pi + step_p][1]), 0.08], c_plan)
+                    if len(gt_world_traj) >= 2:
+                        c_gt = _MxColor.rgb(0.05, 0.82, 1.0)
+                        step_g = max(1, len(gt_world_traj) // 180)
+                        for gi in range(0, len(gt_world_traj) - step_g, step_g):
+                            g.draw_line([gt_world_traj[gi][0], gt_world_traj[gi][1], 0.12],
+                                        [gt_world_traj[gi + step_g][0], gt_world_traj[gi + step_g][1], 0.12], c_gt)
+                    if cur_goal is not None:
+                        g.draw_sphere(0.18, [float(cur_goal[0]), float(cur_goal[1]), 0.22], _MxColor.rgb(0.20, 1.0, 0.45))
+                except Exception:
+                    pass
+
+            _draw_gizmos()
+            rapp.sync(data, wait=True)
+            _draw_gizmos()
+            task = rapp.system_camera.capture()
+            guard = 0
+            while task.state == "pending" and guard < 30:
+                _draw_gizmos()
+                rapp.sync(data, wait=True)
+                guard += 1
+            if task.state == "pending":
+                return
+            img_obj = task.take_image()
+            if img_obj is None:
+                return
+            from PIL import Image as _Img, ImageDraw as _Draw
+            import io as _io
+
+            rgb = np.asarray(img_obj.pixels)[..., :3]
+            im = _Img.fromarray(np.ascontiguousarray(rgb), mode="RGB")
+            dr = _Draw.Draw(im)
+            # Bottom HUD strip so Web UI's top badges & camera switcher never overlap
+            dr.rectangle([0, im.height - 22, im.width, im.height], fill=(8, 13, 26))
+            dr.text((8, im.height - 17), hud, fill=(167, 243, 208))
+            buf = _io.BytesIO()
+            im.save(buf, format="JPEG", quality=82)
+            tmp = render_path.with_suffix(".jpg.tmp")
+            tmp.write_bytes(buf.getvalue())
+            tmp.replace(render_path)
+            dtw = max(1e-3, time.monotonic() - t0)
+            render_info["frames"] += 1
+            inst = 1.0 / max(1e-3, now - render_last_wall) if render_last_wall > 0 else 0.0
+            render_fps_ema = inst if render_fps_ema <= 0 else 0.8 * render_fps_ema + 0.2 * inst
+            render_info["fps"] = round(render_fps_ema, 1)
+            render_info["frame_ms"] = round(dtw * 1000.0, 1)
+            render_last_wall = now
+            if render_info["frames"] % 120 == 0:
+                _gc.collect()
+        except Exception as exc:  # keep mapping alive even if rendering fails
+            render_info.update(ok=False, error=f"渲染异常: {exc}")
+            log(render_info["error"])
 
     def base_pose():
         bp = base_body.get_pose(data)
@@ -726,6 +881,10 @@ def main() -> int:
                 ctrl["teleop"] = c["teleop"]
             if "auto_finish" in c:
                 ctrl["auto_finish"] = bool(c["auto_finish"])
+            if "render_enabled" in c:
+                render_info["enabled"] = bool(c["render_enabled"])
+            if c.get("render_cam") in ("follow", "front", "top", "side"):
+                render_info["camera"] = c["render_cam"]
 
     # ---- Main loop ----
     stream.meta(float(args.max_time))
@@ -747,6 +906,9 @@ def main() -> int:
     progress_ref = (bx0, by0, 0.0)
     cmd = (0.0, 0.0, 0.0)
     gt_traj: list[list[float]] = [[0.0, 0.0]]
+    gt_world_traj.append((bx0, by0))
+    if rapp is not None:
+        render_frame(bx0, by0, byaw0, f"MotrixSim 1.0  |  {args.scene}  |  t=   0.0s  |  IMU INIT  |  Mid-360 LiDAR + 200Hz IMU -> Robust-SLAM LIO", force=True)
     path_len_gt = 0.0
     last_gt_xy = (bx0, by0)
     contact_events = 0
@@ -796,6 +958,7 @@ def main() -> int:
             min_wall_dist_m=round(min_wall_d, 3) if min_wall_d < 90 else None,
             scans=scans,
             stream_broken=stream.broken,
+            render=dict(render_info),
             db3={
                 "path": rec_path,
                 "messages": rec.message_count if rec else 0,
@@ -888,6 +1051,7 @@ def main() -> int:
                     last_gt_xy = (rx, ry)
                     relx, rely = to_rel(rx, ry)
                     gt_traj.append([round(relx, 3), round(rely, 3)])
+                    gt_world_traj.append((rx, ry))
 
             # ---- Drive policy ----
             mode = ctrl["drive_mode"]
@@ -1003,6 +1167,11 @@ def main() -> int:
                     time.sleep(lag)
             if step % 40 == 0:
                 stream.flush()
+            if rapp is not None and step % 4 == 0:
+                mode_lbl = {"static_init": "IMU init", "exploring": "AUTO EXPLORE", "returning_home": "RETURN HOME", "done": "DONE", "manual": "MANUAL TELEOP"}.get(phase, phase)
+                cur_p = path[path_idx:] if (path is not None and phase in ("exploring", "returning_home")) else None
+                cur_g = planner.get("goal") if phase in ("exploring", "returning_home") else None
+                render_frame(rx, ry, ryaw, f"MotrixSim 1.0  |  {args.scene}  |  t={t_sim:6.1f}s  |  {mode_lbl}  |  Mid-360 LiDAR + 200Hz IMU -> Robust-SLAM LIO", cur_path=cur_p, cur_goal=cur_g)
             write_status()
     except Exception as exc:  # pragma: no cover - runtime safety net
         import traceback
@@ -1012,6 +1181,10 @@ def main() -> int:
         finished_reason = "error"
 
     stream.end()
+    try:
+        render_stack.close()
+    except Exception as exc:
+        log(f"RenderApp close: {exc}")
     if rec is not None:
         try:
             rec.close()

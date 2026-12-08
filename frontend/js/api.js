@@ -472,6 +472,10 @@ export class RobotApi {
     return this.post("/api/navigation/sim-slam/teleop", { vx, vy, wz });
   }
 
+  setSimSlamRender(payload) {
+    return this.post("/api/navigation/sim-slam/render", payload);
+  }
+
   getBagSlamStatus() {
     return this.get("/api/navigation/bag-slam/status");
   }
