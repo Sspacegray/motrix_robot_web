@@ -276,7 +276,7 @@ class AppContext:
                 gate.check_watchdogs(on_timeout=_on_timeout)
 
             mirror_tick += 1
-            if mirror_tick % 2 == 0 and self.motrix_bridge.client_count > 0:
+            if self.motrix_bridge.client_count > 0:
                 default_rid = next(iter(self.connectors.keys()))
                 for target_rid in self.motrix_bridge.subscribed_robots(default_rid):
                     target_conn = self.connectors.get(target_rid)

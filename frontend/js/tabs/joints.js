@@ -82,15 +82,30 @@ export function initJointsTab(container) {
           <div id="planContextLine" style="display:none; margin-top:6px; font-family:var(--font-mono); font-size:11px; color:var(--accent); background:var(--accent-light); padding:4px 8px; border-radius:4px;"></div>
         </div>
 
-        <!-- Motrix WASM Read-Only Mirror Status Box -->
+        <!-- Motrix WASM / MotrixSim Read-Only Mirror Status Box -->
         <div class="card" style="margin-top: 14px;">
-          <div class="card-header" style="margin-bottom:6px; padding-bottom:6px;">
+          <div class="card-header" style="margin-bottom:6px; padding-bottom:6px; flex-wrap:wrap; gap:6px;">
             <span class="card-title" style="font-size:13px;">Motrix 实时数字孪生镜像桥</span>
-            <span class="badge badge-passed" id="motrixIsoBadge">协议单向隔离</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnToggleMotrixSimStream" title="展开/收起 MotrixSim Vulkan PBR 实时镜像渲染画面 (:8098)">显示 MotrixSim 实时渲染</button>
+              <span class="badge badge-passed" id="motrixIsoBadge">协议单向隔离</span>
+            </div>
           </div>
           <div style="font-size:12px; color:var(--text-muted); display:flex; justify-content:space-between; margin-bottom:6px; flex-wrap:wrap; gap:6px;">
             <span>WebSocket 地址: <code style="font-family:var(--font-mono); color:var(--text-main);" id="motrixWsPath">/ws/motrix</code></span>
             <span>已连接查看器: <b id="motrixClientsCount">0</b> · 拦截反向写: <b id="motrixRejectedCount">0</b></span>
+          </div>
+          <div id="motrixSimStreamBox" style="display:none; margin-bottom:8px; background:#0b1220; border:1px solid #334155; border-radius:var(--radius-sm); overflow:hidden;">
+            <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 10px; background:#1e293b; flex-wrap:wrap; gap:6px;">
+              <span style="font-size:11px; color:#cbd5e1; font-family:var(--font-mono);" id="motrixSimStreamMeta">MotrixSim Vulkan PBR · 只读同步</span>
+              <div style="display:flex; gap:4px;">
+                <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="iso" style="padding:2px 7px; font-size:10px;">等轴</button>
+                <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="front" style="padding:2px 7px; font-size:10px;">正面</button>
+                <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="side" style="padding:2px 7px; font-size:10px;">侧面</button>
+                <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="top" style="padding:2px 7px; font-size:10px;">俯视</button>
+              </div>
+            </div>
+            <img id="motrixSimStreamImg" alt="MotrixSim Vulkan PBR Mirror Stream" style="width:100%; aspect-ratio:16/9; object-fit:contain; display:block; background:#0b1220;">
           </div>
           <p style="font-size:11px; color:#64748b; background:var(--bg-subtle); padding:6px 10px; border-radius:var(--radius-sm);">
             严格只读隔离断言：本镜像桥采用单向 Observation 广播协议，零加载底层 CAN/ROS 写驱动，绝不通过 WebSocket 反向写控机器人。
@@ -1589,6 +1604,56 @@ export function initJointsTab(container) {
     });
     updateDiffBadges();
   }
+
+  // MotrixSim Vulkan PBR Read-Only Mirror Stream Toggle (:8098)
+  const motrixStreamBtn = container.querySelector("#btnToggleMotrixSimStream");
+  const motrixStreamBox = container.querySelector("#motrixSimStreamBox");
+  const motrixStreamImg = container.querySelector("#motrixSimStreamImg");
+  const motrixStreamMeta = container.querySelector("#motrixSimStreamMeta");
+  const motrixSimBaseUrl = `${window.location.protocol}//${window.location.hostname}:8098`;
+  let motrixStreamOpen = false;
+
+  async function refreshMotrixSimMeta() {
+    if (!motrixStreamOpen || !motrixStreamMeta) return;
+    try {
+      const r = await fetch(`${motrixSimBaseUrl}/status`);
+      if (r.ok) {
+        const st = await r.json();
+        motrixStreamMeta.textContent = `MotrixSim Vulkan PBR · ${st.ws_connected ? "WS 已连" : "等待 WS"} · ${st.ws_hz || 0}Hz → ${st.render_fps || 0}fps · ${st.camera_preset || "iso"}`;
+      }
+    } catch (_) {
+      motrixStreamMeta.textContent = `未检测到 MotrixSim 镜像服务 (${motrixSimBaseUrl})，请运行 scripts/motrixsim_mirror_viewer.py`;
+    }
+  }
+
+  motrixStreamBtn?.addEventListener("click", () => {
+    motrixStreamOpen = !motrixStreamOpen;
+    if (motrixStreamBox) motrixStreamBox.style.display = motrixStreamOpen ? "block" : "none";
+    if (motrixStreamBtn) {
+      motrixStreamBtn.textContent = motrixStreamOpen ? "收起 MotrixSim 实时渲染" : "显示 MotrixSim 实时渲染";
+      motrixStreamBtn.classList.toggle("btn-primary", !motrixStreamOpen);
+    }
+    if (motrixStreamImg) {
+      motrixStreamImg.src = motrixStreamOpen ? `${motrixSimBaseUrl}/stream.mjpeg?_t=${Date.now()}` : "";
+    }
+    if (motrixStreamOpen) refreshMotrixSimMeta();
+  });
+
+  container.querySelectorAll(".motrix-cam-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const preset = btn.dataset.mpreset || "iso";
+      try {
+        await fetch(`${motrixSimBaseUrl}/camera`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ preset }),
+        });
+        refreshMotrixSimMeta();
+      } catch (err) {
+        notify(`切换 MotrixSim 视角失败: ${err.message}`, "error");
+      }
+    });
+  });
 
   return {
     update(state) {
