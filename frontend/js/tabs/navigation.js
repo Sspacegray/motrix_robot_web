@@ -263,14 +263,59 @@ export function initNavigationTab(container) {
               <input type="checkbox" id="bagSlamHideCeiling" checked>
               藏顶棚
             </label>
+            <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--text-muted); cursor:pointer;" title="3D 建图镜头自动跟随机器人位姿移动（鼠标拖拽时自动让步）">
+              <input type="checkbox" id="bagSlamFollowPose" checked>
+              镜头跟随
+            </label>
           </div>
+
+          <!-- Small-Point-SLAM style Step-2 Bag Summary & Editable Sensor/Extrinsics Card -->
+          <details id="bagSlamSensorDetails" style="margin-bottom:8px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:6px 10px;">
+            <summary id="bagSlamInspectSummary" style="cursor:pointer; font-size:11px; font-family:var(--font-mono); color:var(--text-main); user-select:none;">
+              Step 2 · 传感器与外参确认（选择 Bag 后自动探查话题与外参，可展开微调）
+            </summary>
+            <div style="margin-top:8px; display:flex; flex-direction:column; gap:6px; font-size:11px;">
+              <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <label style="display:inline-flex; align-items:center; gap:4px;">LiDAR 话题
+                  <select id="bagLidarTopicSel" class="select-clean" style="font-size:11px; padding:2px 6px; font-family:var(--font-mono);"></select>
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:4px;">活动 IMU
+                  <select id="bagImuTopicSel" class="select-clean" style="font-size:11px; padding:2px 6px; font-family:var(--font-mono);"></select>
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:4px;">IMU 加速度缩放
+                  <select id="bagImuScaleSel" class="select-clean" style="font-size:11px; padding:2px 6px; font-family:var(--font-mono);">
+                    <option value="auto">自动检测 (g / m/s²)</option>
+                    <option value="9.81">9.81 (g 单位 · Livox)</option>
+                    <option value="1.0">1.0 (m/s² 单位)</option>
+                  </select>
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:4px;">最大量程
+                  <input type="number" id="bagMaxRangeInput" value="30" min="5" max="100" step="1" style="width:52px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px; font-family:var(--font-mono);">m
+                </label>
+                <label style="display:inline-flex; align-items:center; gap:4px; cursor:pointer;">
+                  <input type="checkbox" id="bagFloorZPriorCb" checked>
+                  室内 Z 先验防漂移
+                </label>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-family:var(--font-mono);">
+                <span style="color:var(--text-muted);">LiDAR→Base 外参:</span>
+                X<input type="number" id="bagExtX" value="0" step="0.01" style="width:58px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px;">
+                Y<input type="number" id="bagExtY" value="0" step="0.01" style="width:58px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px;">
+                Z<input type="number" id="bagExtZ" value="0" step="0.01" style="width:58px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px;">m
+                R<input type="number" id="bagExtR" value="0" step="1" style="width:48px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px;">°
+                P<input type="number" id="bagExtP" value="0" step="1" style="width:48px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px;">°
+                Y<input type="number" id="bagExtYaw" value="0" step="1" style="width:48px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px;">°
+              </div>
+            </div>
+          </details>
 
           <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:10px;">
             <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamStart">▶ 开始建图</button>
             <button type="button" class="btn btn-sm" id="btnBagSlamPause">⏸ 暂停</button>
             <button type="button" class="btn btn-sm btn-danger" id="btnBagSlamStop">■ 停止</button>
             <button type="button" class="btn btn-sm" id="btnBagSlamView3D" title="将上方地图区切换到 3D 视口实时观看点云生长与 LIO 轨迹">🧊 3D 实时建图</button>
-            <input type="text" id="bagSlamSaveName" class="form-input" placeholder="保存地图名（可选）" style="width:180px; padding:3px 8px; font-size:11px; font-family:var(--font-mono); margin-left:auto;">
+            <a class="btn btn-sm" id="btnBagSlamDownloadPcd" href="/api/navigation/bag-slam/download.pcd" download title="下载当前 PGO 优化后的高精 3D 点云 .pcd 文件" style="text-decoration:none;">⬇ 下载 PCD</a>
+            <input type="text" id="bagSlamSaveName" class="form-input" placeholder="保存地图名（可选）" style="width:160px; padding:3px 8px; font-size:11px; font-family:var(--font-mono); margin-left:auto;">
             <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamSave" title="将当前建图结果固化到地图库并立即在顶部自选地图切换">固化至自选地图</button>
           </div>
 
@@ -4223,6 +4268,13 @@ export function initNavigationTab(container) {
   const bagSourceSel = container.querySelector("#bagSlamSourceSelect");
   const bagProfileSel = container.querySelector("#bagSlamProfileSelect");
   const bagHideCeilingCb = container.querySelector("#bagSlamHideCeiling");
+  const bagFollowPoseCb = container.querySelector("#bagSlamFollowPose");
+  const bagInspectSummary = container.querySelector("#bagSlamInspectSummary");
+  const bagLidarTopicSel = container.querySelector("#bagLidarTopicSel");
+  const bagImuTopicSel = container.querySelector("#bagImuTopicSel");
+  const bagImuScaleSel = container.querySelector("#bagImuScaleSel");
+  const bagMaxRangeInput = container.querySelector("#bagMaxRangeInput");
+  const bagFloorZPriorCb = container.querySelector("#bagFloorZPriorCb");
   const bagFileInput = container.querySelector("#bagSlamFileInput");
   const bagStateBadge = container.querySelector("#bagSlamStateBadge");
   const bagPreviewImg = container.querySelector("#bagSlamPreviewImg");
@@ -4235,6 +4287,8 @@ export function initNavigationTab(container) {
   let bagSourcesLoaded = false;
   let bagSlamCameraSeeded = false;
   let bagSlamLastCloudPoll = 0;
+  let bagLiveRev = -1;
+  let bagLiveCursor = 0;
 
   function decodeB64ToUint8(b64) {
     if (!b64) return new Uint8Array(0);
@@ -4244,66 +4298,124 @@ export function initNavigationTab(container) {
     return out;
   }
 
+  async function inspectSelectedBag() {
+    const srcPath = bagSourceSel?.value || "";
+    if (!srcPath) return;
+    const profilePath = bagProfileSel?.value || "auto";
+    if (bagInspectSummary) bagInspectSummary.textContent = "Step 2 · 正在探查 Bag 传感器与外参…";
+    try {
+      const info = await api.inspectBagSlamSource(srcPath, profilePath);
+      const sm = info.summary || {};
+      const mp = info.matched_profile || {};
+      const sensors = Array.isArray(info.sensors) ? info.sensors : [];
+      if (bagInspectSummary) {
+        bagInspectSummary.textContent =
+          `Step 2 · ${sm.format || "Bag"} · ${sm.size_mb ?? 0} MB · ${(sm.message_count || 0).toLocaleString()} 消息 · ` +
+          `${sm.duration_s ?? 0}s · 匹配配置: ${mp.name || "generic"}（点击展开微调外参）`;
+      }
+      const lidars = sensors.filter((s) => s.kind === "lidar");
+      const imus = sensors.filter((s) => s.kind === "imu");
+      if (bagLidarTopicSel) {
+        bagLidarTopicSel.innerHTML = lidars.length
+          ? lidars.map((s) => `<option value="${escapeHtml(s.topic)}" ${s.active ? "selected" : ""}>${escapeHtml(s.topic)} (${s.count} · ${escapeHtml(s.frame_id || "—")})</option>`).join("")
+          : `<option value="">自动</option>`;
+      }
+      if (bagImuTopicSel) {
+        bagImuTopicSel.innerHTML = imus.length
+          ? imus.map((s) => `<option value="${escapeHtml(s.topic)}" ${s.active ? "selected" : ""}>${escapeHtml(s.topic)} (${s.count} · ${escapeHtml(s.frame_id || "—")})</option>`).join("")
+          : `<option value="">无 IMU</option>`;
+      }
+      const ext = mp.lidar_extrinsics || {};
+      const setVal = (id, v) => { const el = container.querySelector(id); if (el && v !== undefined) el.value = String(v); };
+      setVal("#bagExtX", ext.x ?? 0);
+      setVal("#bagExtY", ext.y ?? 0);
+      setVal("#bagExtZ", ext.z ?? 0);
+      setVal("#bagExtR", ext.roll_deg ?? 0);
+      setVal("#bagExtP", ext.pitch_deg ?? 0);
+      setVal("#bagExtYaw", ext.yaw_deg ?? 0);
+      if (bagMaxRangeInput && mp.max_range) bagMaxRangeInput.value = String(mp.max_range);
+      if (bagFloorZPriorCb && mp.enable_floor_z_prior !== undefined) bagFloorZPriorCb.checked = Boolean(mp.enable_floor_z_prior);
+      if (bagImuScaleSel) bagImuScaleSel.value = mp.imu_acc_scale || "auto";
+    } catch (err) {
+      if (bagInspectSummary) bagInspectSummary.textContent = `Step 2 · 探查失败: ${err.message}`;
+    }
+  }
+
   pullBagSlamLive3DCloud = async (force = false) => {
     if (!bagSlamLive3DActive || mapView !== "cloud3d") return;
     const now = performance.now();
-    if (!force && now - bagSlamLastCloudPoll < 450) return;
+    if (!force && now - bagSlamLastCloudPoll < 340) return;
     bagSlamLastCloudPoll = now;
     try {
-      const data = await api.getBagSlamCloud(65000);
-      if (!data || !data.count || !data.xyz_b64) return;
-      const xyzBytes = decodeB64ToUint8(data.xyz_b64);
-      const lblBytes = decodeB64ToUint8(data.labels_b64);
-      const positionsRaw = new Float32Array(xyzBytes.buffer, xyzBytes.byteOffset, data.count * 3);
-      const hideCeiling = Boolean(bagHideCeilingCb?.checked);
-      const positions = new Float32Array(data.count * 3);
-      const colors = new Float32Array(data.count * 3);
-      const minZ = Number.isFinite(data.bounds?.minZ) ? data.bounds.minZ : -0.5;
-      const maxZ = Math.max(minZ + 0.5, Number.isFinite(data.bounds?.maxZ) ? data.bounds.maxZ : 3.0);
-      const zSpan = maxZ - minZ;
+      const reqSince = force ? 0 : bagLiveCursor;
+      const reqRev = force ? -1 : bagLiveRev;
+      const data = await api.getBagSlamCloud({ maxPoints: 260000, since: reqSince, rev: reqRev });
+      if (!data) return;
 
-      let outCount = 0;
-      for (let i = 0; i < data.count; i++) {
-        const lbl = lblBytes[i] ?? 1;
-        if (hideCeiling && lbl === 2) continue;
-        const x = positionsRaw[i * 3];
-        const y = positionsRaw[i * 3 + 1];
-        const z = positionsRaw[i * 3 + 2];
-        const o3 = outCount * 3;
-        positions[o3] = x;
-        positions[o3 + 1] = y;
-        positions[o3 + 2] = z;
-        if (lbl === 0) {
-          // Ground: crisp muted slate-teal
-          colors[o3] = 0.24;
-          colors[o3 + 1] = 0.52;
-          colors[o3 + 2] = 0.62;
-        } else if (lbl === 2) {
-          // Ceiling: subtle dim indigo so indoor walls stay unobstructed
-          colors[o3] = 0.36;
-          colors[o3 + 1] = 0.38;
-          colors[o3 + 2] = 0.68;
-        } else {
-          // Obstacles / walls: vivid height gradient cyan -> emerald -> amber
-          const t = Math.max(0, Math.min(1, (z - minZ) / zSpan));
-          colors[o3] = 0.14 + 0.84 * t;
-          colors[o3 + 1] = 0.78 + 0.16 * Math.sin(t * Math.PI);
-          colors[o3 + 2] = 0.96 - 0.72 * t;
-        }
-        outCount++;
+      const mode = data.mode === "append" ? "append" : "replace";
+      if (mode === "replace") {
+        bagLiveCursor = 0;
       }
+      bagLiveRev = Number(data.revision ?? 0);
 
-      cloudViewer.setCloud(
-        {
-          positions: positions.subarray(0, outCount * 3),
-          colors: colors.subarray(0, outCount * 3),
+      if (data.count > 0 && data.xyz_b64) {
+        const xyzBytes = decodeB64ToUint8(data.xyz_b64);
+        const lblBytes = decodeB64ToUint8(data.labels_b64);
+        const positionsRaw = new Float32Array(xyzBytes.buffer, xyzBytes.byteOffset, data.count * 3);
+        const hideCeiling = Boolean(bagHideCeilingCb?.checked);
+        const positions = new Float32Array(data.count * 3);
+        const colors = new Float32Array(data.count * 3);
+        const minZ = Number.isFinite(data.bounds?.minZ) ? data.bounds.minZ : -0.3;
+        const maxZ = Math.max(minZ + 1.2, Number.isFinite(data.bounds?.maxZ) ? Math.min(data.bounds.maxZ, 2.8) : 2.4);
+        const zSpan = maxZ - minZ;
+
+        let outCount = 0;
+        for (let i = 0; i < data.count; i++) {
+          const lbl = lblBytes[i] ?? 1;
+          if (hideCeiling && lbl === 2) continue;
+          const x = positionsRaw[i * 3];
+          const y = positionsRaw[i * 3 + 1];
+          const z = positionsRaw[i * 3 + 2];
+          const o3 = outCount * 3;
+          positions[o3] = x;
+          positions[o3 + 1] = y;
+          positions[o3 + 2] = z;
+          if (lbl === 0) {
+            // Ground: clean low-contrast cool slate so walls pop with razor clarity
+            colors[o3] = 0.22;
+            colors[o3 + 1] = 0.42;
+            colors[o3 + 2] = 0.54;
+          } else if (lbl === 2) {
+            // Ceiling: dim indigo
+            colors[o3] = 0.34;
+            colors[o3 + 1] = 0.36;
+            colors[o3 + 2] = 0.62;
+          } else {
+            // Walls / structure: crisp elevation palette (aqua -> emerald -> warm gold)
+            const t = Math.max(0, Math.min(1, (z - minZ) / zSpan));
+            colors[o3] = 0.16 + 0.82 * t;
+            colors[o3 + 1] = 0.82 + 0.14 * Math.sin(t * Math.PI);
+            colors[o3 + 2] = 0.96 - 0.70 * t;
+          }
+          outCount++;
+        }
+
+        bagLiveCursor = Number(data.total_count ?? (bagLiveCursor + data.count));
+        const hudText =
+          `3D 实时建图 (${data.engine === "robust_slam_lio" ? "Best-Range LIO" : "SLAM"}) · ` +
+          `${(data.total_count || outCount).toLocaleString()} 体素点 · KFs ${data.keyframes || 0} · 回环 ${data.loops || 0}`;
+
+        cloudViewer.updateLiveCloud(positions, colors, {
+          mode,
           count: outCount,
-          totalCount: data.total_accumulated || data.count,
+          totalCount: data.total_accumulated || data.total_count || outCount,
           bounds: data.bounds,
-        },
-        { preserveCamera: bagSlamCameraSeeded }
-      );
-      bagSlamCameraSeeded = true;
+          hudText,
+          preserveCamera: bagSlamCameraSeeded,
+          pointSizeOverride: 0.055,
+        });
+        bagSlamCameraSeeded = true;
+      }
 
       const traj = Array.isArray(data.trajectory) ? data.trajectory : [];
       cloudViewer.setOverlays({
@@ -4314,8 +4426,11 @@ export function initNavigationTab(container) {
         virtualWalls: [],
         activeNav: true,
       });
+      if (bagFollowPoseCb?.checked && data.current_pose && data.state === "running") {
+        cloudViewer.followPose(data.current_pose);
+      }
     } catch (_) {}
-  }
+  };
 
   function stopBagSlamPoll() {
     if (bagSlamPollTimer) {
@@ -4357,6 +4472,7 @@ export function initNavigationTab(container) {
         .map((s) => `<option value="${escapeHtml(s.path)}">[${escapeHtml(s.format.toUpperCase())}] ${escapeHtml(s.name)} (${s.size_mb} MB · ${escapeHtml(s.category)})</option>`)
         .join("");
       if (selectPath) bagSourceSel.value = selectPath;
+      inspectSelectedBag();
     } catch (err) {
       bagSourceSel.innerHTML = `<option value="">扫描失败: ${escapeHtml(err.message)}</option>`;
     }
@@ -4442,6 +4558,9 @@ export function initNavigationTab(container) {
     }
   });
 
+  bagSourceSel?.addEventListener("change", () => inspectSelectedBag());
+  bagProfileSel?.addEventListener("change", () => inspectSelectedBag());
+
   container.querySelector("#btnBagSlamStart")?.addEventListener("click", async () => {
     const srcPath = bagSourceSel?.value || "";
     if (!srcPath) {
@@ -4450,23 +4569,48 @@ export function initNavigationTab(container) {
     }
     const res = parseFloat(container.querySelector("#bagSlamResInput")?.value || "0.05") || 0.05;
     const profilePath = bagProfileSel?.value || "auto";
+    const num = (id, def = 0) => {
+      const v = parseFloat(container.querySelector(id)?.value);
+      return Number.isFinite(v) ? v : def;
+    };
+    const lidarExt = {
+      x: num("#bagExtX", 0),
+      y: num("#bagExtY", 0),
+      z: num("#bagExtZ", 0),
+      roll_deg: num("#bagExtR", 0),
+      pitch_deg: num("#bagExtP", 0),
+      yaw_deg: num("#bagExtYaw", 0),
+    };
+    const sensorOverrides = {
+      lidar_topic: bagLidarTopicSel?.value || "",
+      imu_topic: bagImuTopicSel?.value || "",
+      lidar_extrinsics: lidarExt,
+      imu_extrinsics: lidarExt,
+      imu_acc_scale: bagImuScaleSel?.value || "auto",
+      max_range: num("#bagMaxRangeInput", 30),
+      enable_floor_z_prior: Boolean(bagFloorZPriorCb?.checked),
+    };
     try {
       const st = await api.startBagSlam({
         source_path: srcPath,
         speed: bagSelectedSpeed,
         resolution: res,
         profile_path: profilePath,
+        sensor_overrides: sensorOverrides,
       });
-      // Clear any stale static A* preview route so live 3D LIO trajectory reads cleanly
+      // Clear any stale static A* preview route & reset incremental cursor
       previewRoute = null;
       goalPose = null;
+      bagLiveRev = -1;
+      bagLiveCursor = 0;
       bagSlamLive3DActive = true;
       bagSlamCameraSeeded = false;
+      cloudViewer.clearLiveCloud();
       setMapView("cloud3d");
       renderBagSlamStatus(st);
       startBagSlamPoll();
       const engTag = st.engine === "robust_slam_lio" ? `Robust-SLAM C++ LIO (${st.config_profile || "auto"})` : "渐进 SLAM";
-      notify(`已启动 ${engTag}（${bagSelectedSpeed}x 倍速，${res}m）— 上方 3D 视口将实时生长点云`, "success");
+      notify(`已启动 ${engTag}（${bagSelectedSpeed}x 倍速，${res}m）— Best-Range 3D 点云实时增量建图中`, "success");
     } catch (err) {
       notify(`启动建图失败: ${err.message}`, "error");
     }

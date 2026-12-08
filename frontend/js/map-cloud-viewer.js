@@ -342,6 +342,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
   }
 
   function setCloud(cloud, { preserveCamera = false } = {}) {
+    clearLiveCloud();
     currentCloud = cloud || null;
     if (points) {
       root.remove(points);
@@ -382,6 +383,133 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     root.updateMatrixWorld(true);
     if (!preserveCamera) resetView(cloud);
     markDirty();
+  }
+
+  // Zero-reallocation 300k-point incremental GPU buffer for silky 60fps live Bag-SLAM growth!
+  const LIVE_MAX_PTS = 300000;
+  let liveBufPos = null;
+  let liveBufCol = null;
+  let livePointsMesh = null;
+  let liveCount = 0;
+  let lastFollowTarget = null;
+
+  function ensureLiveBuffer(ptSize = 0.055) {
+    // Hide static cloud mesh when entering live incremental SLAM mode
+    if (points) {
+      root.remove(points);
+      points.geometry.dispose();
+      points.material.dispose();
+      points = null;
+      pointMaterial = null;
+    }
+    if (!livePointsMesh) {
+      liveBufPos = new Float32Array(LIVE_MAX_PTS * 3);
+      liveBufCol = new Float32Array(LIVE_MAX_PTS * 3);
+      const geom = new THREE.BufferGeometry();
+      const posAttr = new THREE.BufferAttribute(liveBufPos, 3);
+      const colAttr = new THREE.BufferAttribute(liveBufCol, 3);
+      posAttr.setUsage(THREE.DynamicDrawUsage);
+      colAttr.setUsage(THREE.DynamicDrawUsage);
+      geom.setAttribute("position", posAttr);
+      geom.setAttribute("color", colAttr);
+      geom.setDrawRange(0, 0);
+      const mat = new THREE.PointsMaterial({
+        size: ptSize,
+        vertexColors: true,
+        sizeAttenuation: true,
+      });
+      livePointsMesh = new THREE.Points(geom, mat);
+      livePointsMesh.frustumCulled = false;
+      root.add(livePointsMesh);
+    } else if (livePointsMesh.material) {
+      livePointsMesh.material.size = ptSize;
+    }
+    livePointsMesh.visible = true;
+  }
+
+  function clearLiveCloud() {
+    if (livePointsMesh) {
+      livePointsMesh.visible = false;
+      livePointsMesh.geometry.setDrawRange(0, 0);
+    }
+    liveCount = 0;
+    lastFollowTarget = null;
+  }
+
+  function updateLiveCloud(
+    posArr,
+    colArr,
+    { mode = "replace", count = 0, totalCount = 0, bounds = null, hudText = "", preserveCamera = false, pointSizeOverride = 0.058 } = {}
+  ) {
+    ensureLiveBuffer(pointSizeOverride);
+    const geom = livePointsMesh.geometry;
+    const posAttr = geom.getAttribute("position");
+    const colAttr = geom.getAttribute("color");
+
+    if (mode === "replace") {
+      liveCount = 0;
+    }
+    const avail = Math.max(0, LIVE_MAX_PTS - liveCount);
+    const addN = Math.min(avail, count);
+    if (addN > 0 && posArr && colArr) {
+      const dstOff = liveCount * 3;
+      const srcLen = addN * 3;
+      liveBufPos.set(posArr.subarray(0, srcLen), dstOff);
+      liveBufCol.set(colArr.subarray(0, srcLen), dstOff);
+      if (typeof posAttr.clearUpdateRanges === "function") {
+        posAttr.clearUpdateRanges();
+        posAttr.addUpdateRange(dstOff, srcLen);
+        colAttr.clearUpdateRanges();
+        colAttr.addUpdateRange(dstOff, srcLen);
+      }
+      posAttr.needsUpdate = true;
+      colAttr.needsUpdate = true;
+      liveCount += addN;
+    }
+    geom.setDrawRange(0, liveCount);
+
+    if (hud) {
+      hud.textContent =
+        hudText ||
+        `3D 实时建图 · ${liveCount.toLocaleString()} 点${totalCount > liveCount ? ` (总 ${totalCount.toLocaleString()})` : ""}`;
+    }
+    if (!preserveCamera && bounds && liveCount > 0) {
+      const fakeCloud = {
+        count: liveCount,
+        bounds: {
+          minX: bounds.minX, maxX: bounds.maxX,
+          minY: bounds.minY, maxY: bounds.maxY,
+          minZ: bounds.minZ, maxZ: bounds.maxZ,
+        },
+      };
+      root.updateMatrixWorld(true);
+      resetView(fakeCloud);
+    }
+    markDirty();
+  }
+
+  function followPose(pose) {
+    if (!pose || controlsActive) return;
+    // Transform URDF/map (x,y,z) through root.matrixWorld -> Three.js Y-up
+    root.updateMatrixWorld(true);
+    const pWorld = new THREE.Vector3(pose.x || 0, pose.y || 0, pose.z || 0).applyMatrix4(root.matrixWorld);
+    if (!lastFollowTarget) {
+      lastFollowTarget = pWorld.clone();
+      controls.target.copy(pWorld);
+      camera.position.copy(pWorld).add(new THREE.Vector3(5.5, 9.5, 6.5));
+      controls.update();
+      markDirty();
+      return;
+    }
+    const delta = pWorld.clone().sub(lastFollowTarget);
+    if (delta.lengthSq() > 1e-4) {
+      delta.multiplyScalar(0.35);
+      controls.target.add(delta);
+      camera.position.add(delta);
+      lastFollowTarget.add(delta);
+      controls.update();
+      markDirty();
+    }
   }
 
   function setTraversabilityGrid(grid) {
@@ -560,6 +688,9 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
   resize();
   return {
     setCloud,
+    updateLiveCloud,
+    clearLiveCloud,
+    followPose,
     setTraversabilityGrid,
     setInteractionMode,
     setPointSize,
@@ -589,6 +720,12 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
       disposeGroup(pathGroup);
       disposeGroup(waypointGroup);
       disposeGroup(wallGroup);
+      if (livePointsMesh) {
+        root.remove(livePointsMesh);
+        livePointsMesh.geometry.dispose();
+        livePointsMesh.material.dispose();
+        livePointsMesh = null;
+      }
       controls.dispose();
       renderer.dispose();
     },

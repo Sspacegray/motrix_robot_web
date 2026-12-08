@@ -225,6 +225,13 @@ struct LiveVoxelPt {
   float x, y, z, label;
 };
 
+struct LiveVoxelAccum {
+  float sx, sy, sz;
+  float min_r;
+  uint16_t cnt;
+  uint8_t label;
+};
+
 struct TrajPt {
   float x, y, z, yaw;
 };
@@ -235,6 +242,87 @@ inline int64_t packVoxelKey(int32_t ix, int32_t iy, int32_t iz) {
   const uint64_t uz = static_cast<uint64_t>(iz + 524288) & 0xFFFFFULL;
   return static_cast<int64_t>((ux << 41) | (uy << 20) | uz);
 }
+
+// Append-only HdMapBuilder-style best-range voxel map for razor-sharp, zero-flicker 3D incremental streaming!
+struct BestRangeLiveMap {
+  static constexpr size_t kMaxLivePts = 260000;
+  double voxel_m{0.07};
+  double inv_v{1.0 / 0.07};
+  double max_range_m{20.0};
+  uint32_t revision{1};
+  std::vector<LiveVoxelPt> pts;
+  std::vector<LiveVoxelAccum> acc;
+  std::unordered_map<int64_t, uint32_t> key2idx;
+
+  void init(double v_m, double max_r_m) {
+    voxel_m = std::max(0.05, v_m);
+    inv_v = 1.0 / voxel_m;
+    max_range_m = std::max(6.0, std::min(24.0, max_r_m));
+    pts.clear();
+    acc.clear();
+    key2idx.clear();
+    pts.reserve(120000);
+    acc.reserve(120000);
+    key2idx.reserve(120000);
+  }
+
+  void clearForRebuild() {
+    pts.clear();
+    acc.clear();
+    key2idx.clear();
+    ++revision;
+  }
+
+  void insertBodyCloud(const SE3d& pose, const PointCloud& cloud, uint8_t label) {
+    const double max_r2 = max_range_m * max_range_m;
+    const float flabel = static_cast<float>(label);
+    for (const auto& pt : cloud.points) {
+      const double r2 = static_cast<double>(pt.x) * pt.x +
+                        static_cast<double>(pt.y) * pt.y +
+                        static_cast<double>(pt.z) * pt.z;
+      if (r2 < 0.25 || r2 > max_r2) continue;
+      const float r = static_cast<float>(std::sqrt(r2));
+      const Vec3d w = pose.transformPoint({pt.x, pt.y, pt.z});
+      const int32_t ix = static_cast<int32_t>(std::floor(w.x * inv_v));
+      const int32_t iy = static_cast<int32_t>(std::floor(w.y * inv_v));
+      const int32_t iz = static_cast<int32_t>(std::floor(w.z * inv_v));
+      const int64_t key = packVoxelKey(ix, iy, iz);
+      auto it = key2idx.find(key);
+      if (it == key2idx.end()) {
+        if (pts.size() >= kMaxLivePts) continue;
+        const uint32_t idx = static_cast<uint32_t>(pts.size());
+        key2idx.emplace(key, idx);
+        pts.push_back({static_cast<float>(w.x), static_cast<float>(w.y), static_cast<float>(w.z), flabel});
+        acc.push_back({static_cast<float>(w.x), static_cast<float>(w.y), static_cast<float>(w.z), r, 1, label});
+      } else {
+        auto& a = acc[it->second];
+        auto& p = pts[it->second];
+        // Best-range fusion: close crisp scans always win over grazing far-range halo points!
+        if (r < a.min_r * 0.82f) {
+          a.sx = static_cast<float>(w.x);
+          a.sy = static_cast<float>(w.y);
+          a.sz = static_cast<float>(w.z);
+          a.min_r = r;
+          a.cnt = 1;
+          a.label = label;
+          p = {a.sx, a.sy, a.sz, flabel};
+        } else if (r <= a.min_r * 1.35f && a.cnt < 24) {
+          a.sx += static_cast<float>(w.x);
+          a.sy += static_cast<float>(w.y);
+          a.sz += static_cast<float>(w.z);
+          ++a.cnt;
+          if (r < a.min_r) a.min_r = r;
+          const float inv_c = 1.0f / static_cast<float>(a.cnt);
+          p.x = a.sx * inv_c;
+          p.y = a.sy * inv_c;
+          p.z = a.sz * inv_c;
+          // Prefer obstacle label over ceiling/ground on shared border voxels
+          if (label == 1) p.label = 1.0f;
+        }
+      }
+    }
+  }
+};
 
 std::string jsonEscape(const std::string& s) {
   std::string out;
@@ -258,43 +346,28 @@ void writeAtomicText(const std::string& path, const std::string& content) {
   std::filesystem::rename(tmp, path, ec);
 }
 
-inline uint32_t splitmixHash32(uint64_t x) {
-  x += 0x9e3779b97f4a7c15ULL;
-  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-  return static_cast<uint32_t>((x ^ (x >> 31)) & 0xFFFFFFFFULL);
-}
-
+// Binary v2 format ('SLM2'): [magic:u32][revision:u32][n_pts:u32][n_traj:u32][pts:4f*n_pts][traj:4f*n_traj]
 void writeLiveCloudBin(const std::string& path,
-                       const std::unordered_map<int64_t, LiveVoxelPt>& voxels,
-                       const std::vector<TrajPt>& traj,
-                       size_t max_pts = 65000) {
+                       const BestRangeLiveMap& map,
+                       const std::vector<TrajPt>& traj) {
   const std::string tmp = path + ".tmp";
-  std::vector<LiveVoxelPt> pts;
-  const size_t total = voxels.size();
-  // Deterministic spatial-hash threshold: immune to unordered_map rehash order changes -> ZERO flicker/jitter!
-  const uint32_t thresh = (total <= max_pts)
-                              ? 0xFFFFFFFFu
-                              : static_cast<uint32_t>(
-                                    std::min(4294967295.0,
-                                             (static_cast<double>(max_pts) / static_cast<double>(total)) * 4294967295.0));
-  pts.reserve(std::min(total, max_pts + 2048));
-  for (const auto& kv : voxels) {
-    if (total <= max_pts || splitmixHash32(static_cast<uint64_t>(kv.first)) <= thresh) {
-      pts.push_back(kv.second);
-    }
-  }
-  const uint32_t n_pts = static_cast<uint32_t>(pts.size());
+  const uint32_t magic = 0x324D4C53u;  // "SLM2"
+  const uint32_t rev = map.revision;
+  const uint32_t n_pts = static_cast<uint32_t>(map.pts.size());
   const uint32_t n_traj = static_cast<uint32_t>(traj.size());
   {
     std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(&magic), 4);
+    f.write(reinterpret_cast<const char*>(&rev), 4);
     f.write(reinterpret_cast<const char*>(&n_pts), 4);
     f.write(reinterpret_cast<const char*>(&n_traj), 4);
     if (n_pts > 0) {
-      f.write(reinterpret_cast<const char*>(pts.data()), static_cast<std::streamsize>(n_pts * sizeof(LiveVoxelPt)));
+      f.write(reinterpret_cast<const char*>(map.pts.data()),
+              static_cast<std::streamsize>(n_pts * sizeof(LiveVoxelPt)));
     }
     if (n_traj > 0) {
-      f.write(reinterpret_cast<const char*>(traj.data()), static_cast<std::streamsize>(n_traj * sizeof(TrajPt)));
+      f.write(reinterpret_cast<const char*>(traj.data()),
+              static_cast<std::streamsize>(n_traj * sizeof(TrajPt)));
     }
   }
   std::error_code ec;
@@ -303,28 +376,11 @@ void writeLiveCloudBin(const std::string& path,
 
 void rebuildLiveVoxelsFromKeyframes(const std::vector<Keyframe>& kfs,
                                     const std::vector<PointCloud>& kf_ceils,
-                                    double live_voxel_m,
-                                    std::unordered_map<int64_t, LiveVoxelPt>& out_voxels,
+                                    BestRangeLiveMap& out_map,
                                     std::vector<TrajPt>& out_traj) {
-  out_voxels.clear();
+  out_map.clearForRebuild();
   out_traj.clear();
   out_traj.reserve(kfs.size());
-  const double inv_v = 1.0 / std::max(0.05, live_voxel_m);
-
-  auto insertCloud = [&](const SE3d& pose, const PointCloud& cloud, float label) {
-    for (const auto& pt : cloud.points) {
-      const Vec3d w = pose.transformPoint({pt.x, pt.y, pt.z});
-      const int32_t ix = static_cast<int32_t>(std::floor(w.x * inv_v));
-      const int32_t iy = static_cast<int32_t>(std::floor(w.y * inv_v));
-      const int32_t iz = static_cast<int32_t>(std::floor(w.z * inv_v));
-      out_voxels[packVoxelKey(ix, iy, iz)] = {
-          static_cast<float>(w.x),
-          static_cast<float>(w.y),
-          static_cast<float>(w.z),
-          label,
-      };
-    }
-  };
 
   for (size_t i = 0; i < kfs.size(); ++i) {
     const auto& kf = kfs[i];
@@ -335,12 +391,26 @@ void rebuildLiveVoxelsFromKeyframes(const std::vector<Keyframe>& kfs,
         static_cast<float>(kf.opt_pose.t.z),
         static_cast<float>(rpy.z),
     });
-    insertCloud(kf.opt_pose, kf.body_ground_cloud, 0.0f);
-    insertCloud(kf.opt_pose, kf.body_obstacle_cloud, 1.0f);
+    out_map.insertBodyCloud(kf.opt_pose, kf.body_ground_cloud, 0);
+    out_map.insertBodyCloud(kf.opt_pose, kf.body_obstacle_cloud, 1);
     if (i < kf_ceils.size()) {
-      insertCloud(kf.opt_pose, kf_ceils[i], 2.0f);
+      out_map.insertBodyCloud(kf.opt_pose, kf_ceils[i], 2);
     }
   }
+}
+
+bool parseCsv6(const std::string& s, double out[6]) {
+  std::stringstream ss(s);
+  std::string item;
+  int idx = 0;
+  while (std::getline(ss, item, ',') && idx < 6) {
+    try {
+      out[idx++] = std::stod(item);
+    } catch (...) {
+      return false;
+    }
+  }
+  return idx == 6;
 }
 
 struct TopicInfo {
@@ -435,6 +505,11 @@ int main(int argc, char** argv) {
   std::string lidar_topic = "auto";
   std::string imu_topic = "auto";
   std::string control_file = out_dir + "/control.json";
+  std::string cli_lidar_ext;
+  std::string cli_imu_ext;
+  std::string cli_imu_scale = "auto";
+  double cli_max_range = -1.0;
+  int cli_floor_z_prior = -1;
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -448,6 +523,11 @@ int main(int argc, char** argv) {
     else if (arg == "--lidar-topic" && i + 1 < argc) lidar_topic = argv[++i];
     else if (arg == "--imu-topic" && i + 1 < argc) imu_topic = argv[++i];
     else if (arg == "--control-file" && i + 1 < argc) control_file = argv[++i];
+    else if (arg == "--lidar-extrinsic" && i + 1 < argc) cli_lidar_ext = argv[++i];
+    else if (arg == "--imu-extrinsic" && i + 1 < argc) cli_imu_ext = argv[++i];
+    else if (arg == "--imu-acc-scale" && i + 1 < argc) cli_imu_scale = argv[++i];
+    else if (arg == "--max-range" && i + 1 < argc) cli_max_range = std::stod(argv[++i]);
+    else if (arg == "--floor-z-prior" && i + 1 < argc) cli_floor_z_prior = std::stoi(argv[++i]);
   }
 
   const auto yparams = config_path.empty() ? std::unordered_map<std::string, std::string>{}
@@ -630,6 +710,14 @@ int main(int argc, char** argv) {
   yamlGetDouble(yparams, "lidar2base_roll", lr);
   yamlGetDouble(yparams, "lidar2base_pitch", lp);
   yamlGetDouble(yparams, "lidar2base_yaw", lyaw);
+  if (!cli_lidar_ext.empty()) {
+    double v[6];
+    if (parseCsv6(cli_lidar_ext, v)) {
+      constexpr double kD2R = 3.14159265358979323846 / 180.0;
+      lx = v[0]; ly = v[1]; lz = v[2];
+      lr = v[3] * kD2R; lp = v[4] * kD2R; lyaw = v[5] * kD2R;
+    }
+  }
   cfg.lio.T_body_lidar = SE3d::fromXYZRPY(lx, ly, lz, lr, lp, lyaw);
 
   double ix = 0.0, iy = 0.0, iz = 0.0, ir = 0.0, ip = 0.0, iyaw = 0.0;
@@ -639,11 +727,26 @@ int main(int argc, char** argv) {
   yamlGetDouble(yparams, "imu2base_roll", ir);
   yamlGetDouble(yparams, "imu2base_pitch", ip);
   yamlGetDouble(yparams, "imu2base_yaw", iyaw);
+  if (!cli_imu_ext.empty()) {
+    double v[6];
+    if (parseCsv6(cli_imu_ext, v)) {
+      constexpr double kD2R = 3.14159265358979323846 / 180.0;
+      ix = v[0]; iy = v[1]; iz = v[2];
+      ir = v[3] * kD2R; ip = v[4] * kD2R; iyaw = v[5] * kD2R;
+    }
+  }
   cfg.lio.T_body_imu = SE3d::fromXYZRPY(ix, iy, iz, ir, ip, iyaw);
 
   cfg.lio.auto_detect_imu_acc_unit = true;
   bool btmp = false;
   if (yamlGetBool(yparams, "imu_acc_in_g", btmp)) cfg.lio.imu_acc_in_g = btmp;
+  if (cli_imu_scale == "g" || cli_imu_scale == "9.81") {
+    cfg.lio.auto_detect_imu_acc_unit = false;
+    cfg.lio.imu_acc_in_g = true;
+  } else if (cli_imu_scale == "mps2" || cli_imu_scale == "1.0" || cli_imu_scale == "1") {
+    cfg.lio.auto_detect_imu_acc_unit = false;
+    cfg.lio.imu_acc_in_g = false;
+  }
   cfg.lio.enable_wheel_fusion = false;
   cfg.lio.enable_deskew = true;
   if (yamlGetBool(yparams, "enable_deskew", btmp)) cfg.lio.enable_deskew = btmp;
@@ -656,6 +759,7 @@ int main(int argc, char** argv) {
   double dtmp = 0.0;
   if (yamlGetDouble(yparams, "min_range", dtmp)) cfg.lio.min_range_m = dtmp;
   if (yamlGetDouble(yparams, "max_range", dtmp)) cfg.lio.max_range_m = dtmp;
+  if (cli_max_range > 2.0) cfg.lio.max_range_m = cli_max_range;
   cfg.map_max_range_m = cfg.lio.max_range_m;
 
   cfg.lio.enable_self_filter = true;
@@ -691,6 +795,7 @@ int main(int argc, char** argv) {
   cfg.backend.enable_loop_closure = enable_loop;
   if (yamlGetDouble(yparams, "loop_search_radius_m", dtmp)) cfg.backend.loop_search_radius_m = dtmp;
   if (yamlGetBool(yparams, "enable_floor_z_prior", btmp)) cfg.backend.enable_floor_z_prior = btmp;
+  if (cli_floor_z_prior >= 0) cfg.backend.enable_floor_z_prior = (cli_floor_z_prior != 0);
 
   cfg.tile_map.tile_cache_dir = cache_dir;
   cfg.tile_map.map_voxel_leaf_m = std::max(0.05, voxel_res);
@@ -702,11 +807,9 @@ int main(int argc, char** argv) {
 
   const double min_r2 = cfg.lio.min_range_m * cfg.lio.min_range_m;
   const double max_r2 = cfg.lio.max_range_m * cfg.lio.max_range_m;
-  const double live_voxel_m = std::max(0.10, voxel_res * 1.4);
-  const double inv_live_v = 1.0 / live_voxel_m;
 
-  std::unordered_map<int64_t, LiveVoxelPt> live_voxels;
-  live_voxels.reserve(90000);
+  BestRangeLiveMap live_map;
+  live_map.init(std::max(0.06, voxel_res), std::min(20.0, cfg.lio.max_range_m));
   std::vector<TrajPt> live_traj;
   live_traj.reserve(2048);
   std::vector<PointCloud> kf_ceil_clouds;
@@ -733,25 +836,6 @@ int main(int argc, char** argv) {
     return tmp[tmp.size() / 2];
   };
 
-  auto insertLivePts = [&](const SE3d& pose, const PointCloud& cloud, float label) {
-    const size_t step = cloud.points.size() > 1800 ? (cloud.points.size() / 1800) : 1;
-    for (size_t i = 0; i < cloud.points.size(); i += step) {
-      const auto& pt = cloud.points[i];
-      const double r2 = static_cast<double>(pt.x) * pt.x + static_cast<double>(pt.y) * pt.y + static_cast<double>(pt.z) * pt.z;
-      if (r2 > 36.0 * 36.0) continue;
-      const Vec3d w = pose.transformPoint({pt.x, pt.y, pt.z});
-      const int32_t ix = static_cast<int32_t>(std::floor(w.x * inv_live_v));
-      const int32_t iy = static_cast<int32_t>(std::floor(w.y * inv_live_v));
-      const int32_t iz = static_cast<int32_t>(std::floor(w.z * inv_live_v));
-      live_voxels[packVoxelKey(ix, iy, iz)] = {
-          static_cast<float>(w.x),
-          static_cast<float>(w.y),
-          static_cast<float>(w.z),
-          label,
-      };
-    }
-  };
-
   auto runOneScan = [&](const PointCloud& scan) {
     // Poll live control file (speed / pause / stop)
     auto now_w = std::chrono::steady_clock::now();
@@ -762,7 +846,7 @@ int main(int argc, char** argv) {
     while (ctrl.paused && !ctrl.stop) {
       writeStatus("paused", lidar_seen, total_scans,
                   first_scan_t >= 0 ? (scan.timestamp - first_scan_t) : 0.0, sim_dur_s,
-                  live_voxels.size(), pipeline.backend().keyframes().size(), loops_accepted,
+                  live_map.pts.size(), pipeline.backend().keyframes().size(), loops_accepted,
                   medianMs(), total_path_m,
                   pipeline.lio().detectedImuAccInG() ? "g" : "m/s^2",
                   sel_lidar.name, sel_imu.name, cur_pose, "", "");
@@ -798,7 +882,7 @@ int main(int argc, char** argv) {
     if (out.loop_closed_this_frame) {
       ++loops_accepted;
       // Rebuild live cloud from loop-closed PGO keyframes so the 3D map snaps cleanly!
-      rebuildLiveVoxelsFromKeyframes(pipeline.backend().keyframes(), kf_ceil_clouds, live_voxel_m, live_voxels, live_traj);
+      rebuildLiveVoxelsFromKeyframes(pipeline.backend().keyframes(), kf_ceil_clouds, live_map, live_traj);
     }
     if (has_prev_p) total_path_m += (out.map_body_pose.t - prev_p).norm();
     prev_p = out.map_body_pose.t;
@@ -815,20 +899,20 @@ int main(int argc, char** argv) {
 
     if (out.accepted_keyframe) {
       kf_ceil_clouds.push_back(out.ceiling_cloud);
-      insertLivePts(out.map_body_pose, out.ground_cloud, 0.0f);
-      insertLivePts(out.map_body_pose, out.obstacle_cloud, 1.0f);
-      insertLivePts(out.map_body_pose, out.ceiling_cloud, 2.0f);
-    } else if ((processed_cnt % 3) == 0) {
-      insertLivePts(out.map_body_pose, out.ground_cloud, 0.0f);
-      insertLivePts(out.map_body_pose, out.obstacle_cloud, 1.0f);
+      live_map.insertBodyCloud(out.map_body_pose, out.ground_cloud, 0);
+      live_map.insertBodyCloud(out.map_body_pose, out.obstacle_cloud, 1);
+      live_map.insertBodyCloud(out.map_body_pose, out.ceiling_cloud, 2);
+    } else if ((processed_cnt % 2) == 0) {
+      live_map.insertBodyCloud(out.map_body_pose, out.ground_cloud, 0);
+      live_map.insertBodyCloud(out.map_body_pose, out.obstacle_cloud, 1);
     }
 
     now_w = std::chrono::steady_clock::now();
     if (std::chrono::duration<double>(now_w - last_flush_wall).count() >= 0.25) {
-      writeLiveCloudBin(cloud_path, live_voxels, live_traj);
+      writeLiveCloudBin(cloud_path, live_map, live_traj);
       writeStatus("running", lidar_seen, total_scans,
                   scan.timestamp - first_scan_t, sim_dur_s,
-                  live_voxels.size(), pipeline.backend().keyframes().size(), loops_accepted,
+                  live_map.pts.size(), pipeline.backend().keyframes().size(), loops_accepted,
                   medianMs(), total_path_m,
                   pipeline.lio().detectedImuAccInG() ? "g" : "m/s^2",
                   sel_lidar.name, sel_imu.name, cur_pose, "", "");
@@ -884,7 +968,7 @@ int main(int argc, char** argv) {
   if (opt_kfs.size() >= 3) {
     pipeline.runFinalGlobalOptimization();
     const auto& post_kfs = pipeline.backend().keyframes();
-    rebuildLiveVoxelsFromKeyframes(post_kfs, kf_ceil_clouds, live_voxel_m, live_voxels, live_traj);
+    rebuildLiveVoxelsFromKeyframes(post_kfs, kf_ceil_clouds, live_map, live_traj);
 
     HdMapBuilderConfig hd_cfg;
     hd_cfg.voxel_leaf_m = std::max(0.05, voxel_res);
@@ -911,11 +995,11 @@ int main(int argc, char** argv) {
     }
   }
 
-  writeLiveCloudBin(cloud_path, live_voxels, live_traj);
+  writeLiveCloudBin(cloud_path, live_map, live_traj);
   const std::string final_state = ctrl.stop ? "stopped" : "completed";
   writeStatus(final_state, lidar_seen, total_scans,
               (prev_scan_t >= 0 && first_scan_t >= 0) ? (prev_scan_t - first_scan_t) : 0.0,
-              sim_dur_s, live_voxels.size(), pipeline.backend().keyframes().size(), loops_accepted,
+              sim_dur_s, live_map.pts.size(), pipeline.backend().keyframes().size(), loops_accepted,
               medianMs(), total_path_m,
               pipeline.lio().detectedImuAccInG() ? "g" : "m/s^2",
               sel_lidar.name, sel_imu.name, cur_pose, final_pcd_path, "");
@@ -924,7 +1008,7 @@ int main(int argc, char** argv) {
             << " scans=" << processed_cnt << "/" << total_scans
             << " kfs=" << pipeline.backend().keyframes().size()
             << " loops=" << loops_accepted
-            << " pts=" << live_voxels.size()
+            << " pts=" << live_map.pts.size()
             << " path_m=" << std::fixed << std::setprecision(2) << total_path_m
             << " pcd=" << final_pcd_path << "\n";
   return 0;

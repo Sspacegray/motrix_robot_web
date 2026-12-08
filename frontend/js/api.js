@@ -415,6 +415,13 @@ export class RobotApi {
     return this.get("/api/navigation/bag-slam/sources");
   }
 
+  inspectBagSlamSource(sourcePath, profilePath = "auto") {
+    return this.post("/api/navigation/bag-slam/inspect", {
+      source_path: sourcePath,
+      profile_path: profilePath,
+    });
+  }
+
   async uploadBagSlamFile(file) {
     const q = new URLSearchParams({ filename: file?.name || "upload.db3" });
     const res = await fetch(`/api/navigation/bag-slam/upload?${q.toString()}`, {
@@ -453,8 +460,10 @@ export class RobotApi {
     return this.get("/api/navigation/bag-slam/status");
   }
 
-  getBagSlamCloud(maxPoints = 45000) {
-    return this.get(`/api/navigation/bag-slam/cloud?max_points=${encodeURIComponent(maxPoints)}`);
+  getBagSlamCloud({ maxPoints = 260000, since = 0, rev = -1 } = {}) {
+    return this.get(
+      `/api/navigation/bag-slam/cloud?max_points=${encodeURIComponent(maxPoints)}&since=${encodeURIComponent(since)}&rev=${encodeURIComponent(rev)}`
+    );
   }
 
   saveBagSlamMap(payload = {}) {

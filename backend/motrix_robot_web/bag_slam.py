@@ -417,10 +417,12 @@ class BagSlamEngine:
         self._lio_out_dir: Path | None = None
         self._lio_config_path: str = ""
         self._lio_meta: dict[str, Any] = {}
-        self._lio_live_xyz: bytes = b""
-        self._lio_live_labels: bytes = b""
+        self._lio_live_xyz: bytearray = bytearray()
+        self._lio_live_labels: bytearray = bytearray()
         self._lio_live_traj: list[list[float]] = []
         self._lio_live_count: int = 0
+        self._lio_live_rev: int = 0
+        self._lio_last_png_ts: float = 0.0
         self._lio_live_bounds: dict[str, float] = {}
 
     def list_profiles(self) -> list[dict[str, Any]]:
@@ -620,6 +622,195 @@ class BagSlamEngine:
             "size_mb": round(len(raw_bytes) / (1024 * 1024), 2),
         }
 
+    def _parse_yaml_profile_params(self, path_str: str) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        if not path_str:
+            return out
+        p = Path(path_str)
+        if not p.is_file():
+            return out
+        try:
+            for raw_line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw_line.split("#", 1)[0].strip()
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                k = k.strip()
+                v = v.strip().strip("\"'")
+                if not k or not v:
+                    continue
+                low = v.lower()
+                if low in ("true", "false"):
+                    out[k] = low == "true"
+                else:
+                    try:
+                        out[k] = float(v)
+                    except ValueError:
+                        out[k] = v
+        except OSError:
+            pass
+        return out
+
+    def inspect_source(self, source_path: str, profile_path: str = "auto") -> dict[str, Any]:
+        """Small-Point-SLAM style Step-2 bag inspector: returns summary, sensors, and editable extrinsics."""
+        src = Path(source_path).expanduser().resolve()
+        if not src.exists():
+            raise ValueError(f"建图数据源不存在: {source_path}")
+        allowed_roots = [
+            self.bags_dir.resolve(),
+            (self.frontend_dir / "assets" / "maps").resolve(),
+            Path("/home/omah/Work").resolve(),
+        ]
+        if not any(str(src).startswith(str(root)) for root in allowed_roots):
+            raise ValueError("安全限制：仅允许检查工作区、data/bags 或实验室地图目录下的 Bag/PCD 文件")
+
+        ext = src.suffix.lower().lstrip(".") or "dir"
+        size_mb = round(src.stat().st_size / (1024 * 1024), 2) if src.is_file() else 0.0
+        sensors: list[dict[str, Any]] = []
+        msg_count = 0
+        duration_s = 0.0
+        matched_cfg = ""
+
+        if ext == "db3":
+            con = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+            cur = con.cursor()
+            topic_rows = cur.execute("SELECT id, name, type FROM topics").fetchall()
+            row_t = cur.execute("SELECT COUNT(*), MIN(timestamp), MAX(timestamp) FROM messages").fetchone()
+            if row_t:
+                msg_count = int(row_t[0] or 0)
+                if row_t[1] is not None and row_t[2] is not None:
+                    duration_s = round(max(0.0, (int(row_t[2]) - int(row_t[1])) * 1e-9), 2)
+
+            def _read_fid(blob: bytes) -> str:
+                if not blob or len(blob) < 20:
+                    return ""
+                try:
+                    n = struct.unpack_from("<I", blob, 12)[0]
+                    if n <= 1 or 16 + n > len(blob):
+                        return ""
+                    return blob[16 : 16 + n - 1].decode("utf-8", errors="ignore")
+                except Exception:
+                    return ""
+
+            lidar_fid = ""
+            raw_topics = []
+            for tid, name, typ in topic_rows:
+                cnt = int(cur.execute("SELECT COUNT(*) FROM messages WHERE topic_id=?", (tid,)).fetchone()[0] or 0)
+                sample = cur.execute("SELECT data FROM messages WHERE topic_id=? LIMIT 1", (tid,)).fetchone()
+                fid = _read_fid(sample[0]) if sample and sample[0] else ""
+                kind = "other"
+                if "PointCloud2" in typ or "LaserScan" in typ:
+                    kind = "lidar"
+                    if not lidar_fid and fid:
+                        lidar_fid = fid
+                elif "Imu" in typ:
+                    kind = "imu"
+                elif "Odometry" in typ or "PoseStamped" in typ:
+                    kind = "odom"
+                raw_topics.append({"topic": name, "ros_type": typ, "kind": kind, "count": cnt, "frame_id": fid})
+            con.close()
+
+            matched_cfg = self._auto_select_profile_for_db3(src, profile_path)
+            yp = self._parse_yaml_profile_params(matched_cfg)
+            rad2deg = 180.0 / math.pi
+            lidar_ext = {
+                "x": round(float(yp.get("lidar2base_x", 0.0)), 4),
+                "y": round(float(yp.get("lidar2base_y", 0.0)), 4),
+                "z": round(float(yp.get("lidar2base_z", 0.0)), 4),
+                "roll_deg": round(float(yp.get("lidar2base_roll", 0.0)) * rad2deg, 2),
+                "pitch_deg": round(float(yp.get("lidar2base_pitch", 0.0)) * rad2deg, 2),
+                "yaw_deg": round(float(yp.get("lidar2base_yaw", 0.0)) * rad2deg, 2),
+            }
+            imu_ext = {
+                "x": round(float(yp.get("imu2base_x", lidar_ext["x"])), 4),
+                "y": round(float(yp.get("imu2base_y", lidar_ext["y"])), 4),
+                "z": round(float(yp.get("imu2base_z", lidar_ext["z"])), 4),
+                "roll_deg": round(float(yp.get("imu2base_roll", 0.0)) * rad2deg, 2),
+                "pitch_deg": round(float(yp.get("imu2base_pitch", 0.0)) * rad2deg, 2),
+                "yaw_deg": round(float(yp.get("imu2base_yaw", 0.0)) * rad2deg, 2),
+            }
+
+            pref_lidar = str(yp.get("lidar_topic") or "")
+            pref_imu = str(yp.get("imu_topic") or "")
+            active_lidar_chosen = False
+            active_imu_chosen = False
+            for rt in raw_topics:
+                if rt["kind"] not in ("lidar", "imu", "odom") or rt["count"] <= 0:
+                    continue
+                is_active = False
+                if rt["kind"] == "lidar" and not active_lidar_chosen:
+                    if (pref_lidar and rt["topic"] == pref_lidar) or not pref_lidar:
+                        is_active = True
+                        active_lidar_chosen = True
+                elif rt["kind"] == "imu" and not active_imu_chosen:
+                    if (pref_imu and rt["topic"] == pref_imu) or (lidar_fid and rt["frame_id"] == lidar_fid):
+                        is_active = True
+                        active_imu_chosen = True
+                sensors.append({
+                    **rt,
+                    "enabled": is_active or rt["kind"] == "odom",
+                    "active": is_active,
+                    "extrinsics": lidar_ext if rt["kind"] == "lidar" else (imu_ext if rt["kind"] == "imu" else None),
+                    "acc_scale": ("9.81" if yp.get("imu_acc_in_g", True) else "1.0") if rt["kind"] == "imu" else None,
+                })
+            # Fallback pick first lidar/imu if none matched preferred name
+            if not active_lidar_chosen:
+                for s in sensors:
+                    if s["kind"] == "lidar":
+                        s["active"] = s["enabled"] = True
+                        break
+            if not active_imu_chosen:
+                for s in sensors:
+                    if s["kind"] == "imu":
+                        s["active"] = s["enabled"] = True
+                        break
+
+            return {
+                "ok": True,
+                "summary": {
+                    "name": src.name,
+                    "path": str(src),
+                    "format": "ROS 2 SQLite (.db3)",
+                    "size_mb": size_mb,
+                    "message_count": msg_count,
+                    "duration_s": duration_s,
+                    "engine": "robust_slam_lio" if self._find_lio_runner_bin() and any(s["kind"] == "imu" for s in sensors) else "python_raycast",
+                },
+                "matched_profile": {
+                    "name": Path(matched_cfg).name if matched_cfg else "generic_default",
+                    "path": matched_cfg or "generic",
+                    "max_range": float(yp.get("max_range", 30.0)),
+                    "enable_floor_z_prior": bool(yp.get("enable_floor_z_prior", True)),
+                    "imu_acc_scale": "auto",
+                    "lidar_extrinsics": lidar_ext,
+                    "imu_extrinsics": imu_ext,
+                },
+                "sensors": sensors,
+            }
+
+        return {
+            "ok": True,
+            "summary": {
+                "name": src.name,
+                "path": str(src),
+                "format": f"LiDAR PointCloud (.{ext})",
+                "size_mb": size_mb,
+                "message_count": 90,
+                "duration_s": 30.0,
+                "engine": "python_raycast",
+            },
+            "matched_profile": {
+                "name": "pcd_sweep",
+                "path": "generic",
+                "max_range": 30.0,
+                "enable_floor_z_prior": False,
+                "imu_acc_scale": "auto",
+                "lidar_extrinsics": {"x": 0, "y": 0, "z": 0, "roll_deg": 0, "pitch_deg": 0, "yaw_deg": 0},
+                "imu_extrinsics": {"x": 0, "y": 0, "z": 0, "roll_deg": 0, "pitch_deg": 0, "yaw_deg": 0},
+            },
+            "sensors": [{"topic": src.name, "ros_type": "sensor_msgs/PCD", "kind": "lidar", "count": 90, "frame_id": "map", "enabled": True, "active": True}],
+        }
+
     def start(
         self,
         source_path: str,
@@ -628,6 +819,7 @@ class BagSlamEngine:
         z_min: float = 0.15,
         z_max: float = 2.10,
         profile_path: str = "auto",
+        sensor_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         src = Path(source_path).expanduser().resolve()
         if not src.exists():
@@ -664,10 +856,12 @@ class BagSlamEngine:
             self._preview_png = b""
             self._engine_mode = "python_raycast"
             self._lio_meta = {}
-            self._lio_live_xyz = b""
-            self._lio_live_labels = b""
+            self._lio_live_xyz = bytearray()
+            self._lio_live_labels = bytearray()
             self._lio_live_traj = []
             self._lio_live_count = 0
+            self._lio_live_rev = 0
+            self._lio_last_png_ts = 0.0
             self._lio_live_bounds = {}
 
         # Scheme 2: Auto-dispatch LiDAR+IMU ROS 2 .db3 bags to native Robust-SLAM C++ LIO!
@@ -683,7 +877,7 @@ class BagSlamEngine:
             self._write_lio_control(speed=self._speed, paused=False, stop=False)
             t = threading.Thread(
                 target=self._run_lio_subprocess_worker,
-                args=(runner_bin, src, run_dir, resolved_cfg),
+                args=(runner_bin, src, run_dir, resolved_cfg, dict(sensor_overrides or {})),
                 name="bag-slam-lio-worker",
                 daemon=True,
             )
@@ -793,42 +987,76 @@ class BagSlamEngine:
         with self._lock:
             return self._preview_png
 
-    def get_live_cloud(self, max_points: int = 65000) -> dict[str, Any]:
-        """Return compact base64 Float32 3D point cloud + 3D trajectory for live Three.js visualization."""
-        cap = max(1000, min(90000, int(max_points)))
+    def get_download_pcd(self) -> tuple[str, bytes]:
+        """Return (filename, pcd_bytes) for one-click PCD map download (Small Point SLAM style)."""
+        with self._lock:
+            stem = Path(self._source_name or "bag_slam").stem
+            final_pcd_str = str(self._lio_meta.get("final_pcd_path") or "")
+            lio_cnt = self._lio_live_count
+            lio_xyz = bytes(self._lio_live_xyz)
+            pts = list(self._accum_pts)
+
+        if final_pcd_str:
+            fp = Path(final_pcd_str)
+            if fp.is_file() and fp.stat().st_size > 128:
+                return f"{stem}-hd-map.pcd", fp.read_bytes()
+        if lio_cnt >= 16 and len(lio_xyz) >= lio_cnt * 12:
+            pts_live = [struct.unpack_from("<3f", lio_xyz, i * 12) for i in range(lio_cnt)]
+            return f"{stem}-live-map.pcd", encode_binary_pcd_xyz(pts_live)
+        if len(pts) >= 16:
+            return f"{stem}-map.pcd", encode_binary_pcd_xyz(pts)
+        raise ValueError("尚未生成可下载的 3D 点云，请先运行 Bag 建图")
+
+    def get_live_cloud(self, max_points: int = 260000, since: int = 0, rev: int = -1) -> dict[str, Any]:
+        """Return incremental delta ('append') or full ('replace') base64 Float32 3D point cloud + 3D trajectory."""
+        cap = max(1000, min(280000, int(max_points)))
+        since_idx = max(0, int(since))
+        req_rev = int(rev)
         with self._lock:
             st = self.status()
             if self._engine_mode == "robust_slam_lio" and self._lio_live_count > 0:
-                n = self._lio_live_count
-                xyz_raw = self._lio_live_xyz
-                lbl_raw = self._lio_live_labels
+                n = min(self._lio_live_count, cap)
+                cur_rev = self._lio_live_rev
                 traj = list(self._lio_live_traj)
                 bounds = dict(self._lio_live_bounds)
-                if n > cap:
-                    # Deterministic coordinate-quantized hash keeps visible points rock-solid without flicker
-                    thresh = int((cap / float(n)) * 0xFFFFFFFF)
-                    out_xyz = bytearray()
-                    out_lbl = bytearray()
-                    mv_x = memoryview(xyz_raw)
-                    mv_l = memoryview(lbl_raw)
-                    cnt = 0
-                    for i in range(n):
-                        px, py, pz = struct.unpack_from("<3f", xyz_raw, i * 12)
-                        h = (int(px * 10) * 73856093 ^ int(py * 10) * 19349663 ^ int(pz * 10) * 83492791) & 0xFFFFFFFF
-                        if h <= thresh:
-                            out_xyz.extend(mv_x[i * 12 : (i + 1) * 12])
-                            out_lbl.append(mv_l[i])
-                            cnt += 1
-                    xyz_raw = bytes(out_xyz)
-                    lbl_raw = bytes(out_lbl)
-                    n = cnt
+                if req_rev == cur_rev and 0 < since_idx <= n:
+                    delta_n = n - since_idx
+                    xyz_slice = bytes(self._lio_live_xyz[since_idx * 12 : n * 12]) if delta_n > 0 else b""
+                    lbl_slice = bytes(self._lio_live_labels[since_idx : n]) if delta_n > 0 else b""
+                    return {
+                        "ok": True,
+                        "mode": "append",
+                        "revision": cur_rev,
+                        "start_index": since_idx,
+                        "count": delta_n,
+                        "total_count": n,
+                        "total_accumulated": st["points_accumulated"],
+                        "engine": "robust_slam_lio",
+                        "state": st["state"],
+                        "progress_pct": st["progress_pct"],
+                        "xyz_b64": base64.b64encode(xyz_slice).decode("ascii") if delta_n > 0 else "",
+                        "labels_b64": base64.b64encode(lbl_slice).decode("ascii") if delta_n > 0 else "",
+                        "trajectory": traj,
+                        "current_pose": st["current_pose"],
+                        "bounds": bounds,
+                        "keyframes": st["keyframes"],
+                        "loops": st["loops"],
+                        "median_ms": st["median_ms"],
+                        "path_m": st["path_m"],
+                    }
+                xyz_raw = bytes(self._lio_live_xyz[: n * 12])
+                lbl_raw = bytes(self._lio_live_labels[: n])
                 return {
                     "ok": True,
+                    "mode": "replace",
+                    "revision": cur_rev,
+                    "start_index": 0,
+                    "count": n,
+                    "total_count": n,
+                    "total_accumulated": st["points_accumulated"],
                     "engine": "robust_slam_lio",
                     "state": st["state"],
                     "progress_pct": st["progress_pct"],
-                    "count": n,
-                    "total_accumulated": st["points_accumulated"],
                     "xyz_b64": base64.b64encode(xyz_raw).decode("ascii"),
                     "labels_b64": base64.b64encode(lbl_raw).decode("ascii"),
                     "trajectory": traj,
@@ -846,11 +1074,15 @@ class BagSlamEngine:
         if not pts:
             return {
                 "ok": True,
+                "mode": "replace",
+                "revision": 0,
+                "start_index": 0,
+                "count": 0,
+                "total_count": 0,
+                "total_accumulated": 0,
                 "engine": st["engine"],
                 "state": st["state"],
                 "progress_pct": st["progress_pct"],
-                "count": 0,
-                "total_accumulated": 0,
                 "xyz_b64": "",
                 "labels_b64": "",
                 "trajectory": [[x, y, 0.25] for (x, y) in traj2d],
@@ -879,11 +1111,15 @@ class BagSlamEngine:
             if pz > max_z: max_z = pz
         return {
             "ok": True,
+            "mode": "replace",
+            "revision": 1,
+            "start_index": 0,
+            "count": len(sampled),
+            "total_count": len(sampled),
+            "total_accumulated": len(pts),
             "engine": st["engine"],
             "state": st["state"],
             "progress_pct": st["progress_pct"],
-            "count": len(sampled),
-            "total_accumulated": len(pts),
             "xyz_b64": base64.b64encode(bytes(xyz_buf)).decode("ascii"),
             "labels_b64": base64.b64encode(bytes(lbl_buf)).decode("ascii"),
             "trajectory": [[x, y, 0.25] for (x, y) in traj2d],
@@ -1021,39 +1257,65 @@ class BagSlamEngine:
         if cloud_path.is_file():
             try:
                 raw = cloud_path.read_bytes()
-                if len(raw) >= 8:
-                    n_pts, n_traj = struct.unpack_from("<II", raw, 0)
-                    expected = 8 + n_pts * 16 + n_traj * 16
+                if len(raw) >= 16:
+                    magic, rev, n_pts, n_traj = struct.unpack_from("<4I", raw, 0)
+                    if magic == 0x324D4C53:
+                        hdr_sz = 16
+                    else:
+                        rev = 1
+                        n_pts, n_traj = magic, rev
+                        hdr_sz = 8
+                    expected = hdr_sz + n_pts * 16 + n_traj * 16
                     if len(raw) >= expected and n_pts > 0:
-                        xyz_buf = bytearray(n_pts * 12)
-                        lbl_buf = bytearray(n_pts)
-                        min_x = min_y = min_z = 1e9
-                        max_x = max_y = max_z = -1e9
-                        off = 8
-                        for i in range(n_pts):
-                            px, py, pz, lbl = struct.unpack_from("<4f", raw, off)
-                            off += 16
-                            struct.pack_into("<3f", xyz_buf, i * 12, px, py, pz)
-                            lbl_buf[i] = 0 if lbl < 0.5 else (2 if lbl > 1.5 else 1)
-                            if px < min_x: min_x = px
-                            if px > max_x: max_x = px
-                            if py < min_y: min_y = py
-                            if py > max_y: max_y = py
-                            if pz < min_z: min_z = pz
-                            if pz > max_z: max_z = pz
+                        with self._lock:
+                            same_rev = (rev == self._lio_live_rev) and (n_pts >= self._lio_live_count)
+                            prev_n = self._lio_live_count if same_rev else 0
+                            if same_rev and self._lio_live_bounds:
+                                min_x = self._lio_live_bounds["minX"]
+                                max_x = self._lio_live_bounds["maxX"]
+                                min_y = self._lio_live_bounds["minY"]
+                                max_y = self._lio_live_bounds["maxY"]
+                                min_z = self._lio_live_bounds["minZ"]
+                                max_z = self._lio_live_bounds["maxZ"]
+                            else:
+                                min_x = min_y = min_z = 1e9
+                                max_x = max_y = max_z = -1e9
+
+                        delta_n = n_pts - prev_n
+                        if delta_n > 0:
+                            add_xyz = bytearray(delta_n * 12)
+                            add_lbl = bytearray(delta_n)
+                            off = hdr_sz + prev_n * 16
+                            for i in range(delta_n):
+                                px, py, pz, lbl = struct.unpack_from("<4f", raw, off)
+                                off += 16
+                                struct.pack_into("<3f", add_xyz, i * 12, px, py, pz)
+                                add_lbl[i] = 0 if lbl < 0.5 else (2 if lbl > 1.5 else 1)
+                                if px < min_x: min_x = px
+                                if px > max_x: max_x = px
+                                if py < min_y: min_y = py
+                                if py > max_y: max_y = py
+                                if pz < min_z: min_z = pz
+                                if pz > max_z: max_z = pz
+                        else:
+                            add_xyz = bytearray()
+                            add_lbl = bytearray()
+
                         traj: list[list[float]] = []
+                        t_off = hdr_sz + n_pts * 16
                         for _ in range(n_traj):
-                            tx, ty, tz, _tyaw = struct.unpack_from("<4f", raw, off)
-                            off += 16
+                            tx, ty, tz, _tyaw = struct.unpack_from("<4f", raw, t_off)
+                            t_off += 16
                             traj.append([round(tx, 3), round(ty, 3), round(tz, 3)])
 
-                        # Also render crisp 2D top-down preview PNG for the Bag-SLAM card
-                        preview_png, gw, gh, ox, oy = self._render_lio_topdown_png(
-                            xyz_buf, lbl_buf, n_pts, traj, min_x, max_x, min_y, max_y
-                        )
                         with self._lock:
-                            self._lio_live_xyz = bytes(xyz_buf)
-                            self._lio_live_labels = bytes(lbl_buf)
+                            if same_rev:
+                                self._lio_live_xyz.extend(add_xyz)
+                                self._lio_live_labels.extend(add_lbl)
+                            else:
+                                self._lio_live_xyz = add_xyz
+                                self._lio_live_labels = add_lbl
+                                self._lio_live_rev = rev
                             self._lio_live_count = n_pts
                             self._lio_live_traj = traj
                             self._lio_live_bounds = {
@@ -1061,12 +1323,23 @@ class BagSlamEngine:
                                 "minY": round(min_y, 3), "maxY": round(max_y, 3),
                                 "minZ": round(min_z, 3), "maxZ": round(max_z, 3),
                             }
+                            now_mono = time.monotonic()
+                            need_png = (now_mono - self._lio_last_png_ts) >= 0.65 or not self._preview_png
+                            if need_png:
+                                self._lio_last_png_ts = now_mono
+                                xyz_snap = bytes(self._lio_live_xyz)
+                                lbl_snap = bytes(self._lio_live_labels)
+                        if need_png:
+                            preview_png, gw, gh, ox, oy = self._render_lio_topdown_png(
+                                xyz_snap, lbl_snap, n_pts, traj, min_x, max_x, min_y, max_y
+                            )
                             if preview_png:
-                                self._preview_png = preview_png
-                                self._grid_w = gw
-                                self._grid_h = gh
-                                self._origin_x = ox
-                                self._origin_y = oy
+                                with self._lock:
+                                    self._preview_png = preview_png
+                                    self._grid_w = gw
+                                    self._grid_h = gh
+                                    self._origin_x = ox
+                                    self._origin_y = oy
             except Exception:
                 pass
 
@@ -1134,7 +1407,14 @@ class BagSlamEngine:
 
         return encode_png_rgb(w, h, rgb), w, h, ox, oy
 
-    def _run_lio_subprocess_worker(self, runner_bin: Path, src: Path, out_dir: Path, config_path: str = "") -> None:
+    def _run_lio_subprocess_worker(
+        self,
+        runner_bin: Path,
+        src: Path,
+        out_dir: Path,
+        config_path: str = "",
+        sensor_overrides: dict[str, Any] | None = None,
+    ) -> None:
         cmd = [
             str(runner_bin),
             str(src),
@@ -1150,6 +1430,31 @@ class BagSlamEngine:
         ]
         if config_path:
             cmd.extend(["--config", config_path])
+        ov = sensor_overrides or {}
+        if ov.get("lidar_topic"):
+            cmd.extend(["--lidar-topic", str(ov["lidar_topic"])])
+        if ov.get("imu_topic"):
+            cmd.extend(["--imu-topic", str(ov["imu_topic"])])
+        if isinstance(ov.get("lidar_extrinsics"), dict):
+            le = ov["lidar_extrinsics"]
+            cmd.extend([
+                "--lidar-extrinsic",
+                f"{float(le.get('x', 0)):.5f},{float(le.get('y', 0)):.5f},{float(le.get('z', 0)):.5f},"
+                f"{float(le.get('roll_deg', 0)):.3f},{float(le.get('pitch_deg', 0)):.3f},{float(le.get('yaw_deg', 0)):.3f}",
+            ])
+        if isinstance(ov.get("imu_extrinsics"), dict):
+            ie = ov["imu_extrinsics"]
+            cmd.extend([
+                "--imu-extrinsic",
+                f"{float(ie.get('x', 0)):.5f},{float(ie.get('y', 0)):.5f},{float(ie.get('z', 0)):.5f},"
+                f"{float(ie.get('roll_deg', 0)):.3f},{float(ie.get('pitch_deg', 0)):.3f},{float(ie.get('yaw_deg', 0)):.3f}",
+            ])
+        if ov.get("imu_acc_scale") in ("g", "9.81", "mps2", "1.0", "1"):
+            cmd.extend(["--imu-acc-scale", str(ov["imu_acc_scale"])])
+        if ov.get("max_range") is not None:
+            cmd.extend(["--max-range", f"{float(ov['max_range']):.2f}"])
+        if ov.get("enable_floor_z_prior") is not None:
+            cmd.extend(["--floor-z-prior", "1" if ov["enable_floor_z_prior"] else "0"])
         try:
             proc = subprocess.Popen(
                 cmd,

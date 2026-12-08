@@ -1203,6 +1203,16 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             "profiles": ctx.bag_slam.list_profiles(),
         }
 
+    @app.post("/api/navigation/bag-slam/inspect")
+    def inspect_bag_slam_source(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ctx.bag_slam.inspect_source(
+                source_path=str(body.get("source_path") or ""),
+                profile_path=str(body.get("profile_path") or "auto"),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/navigation/bag-slam/upload")
     async def upload_bag_slam_file(request: Request, filename: str = Query("upload.db3")) -> dict[str, Any]:
         raw = await request.body()
@@ -1223,6 +1233,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 z_min=float(body.get("z_min") if body.get("z_min") is not None else 0.15),
                 z_max=float(body.get("z_max") if body.get("z_max") is not None else 2.10),
                 profile_path=str(body.get("profile_path") or "auto"),
+                sensor_overrides=body.get("sensor_overrides") if isinstance(body.get("sensor_overrides"), dict) else None,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -1255,8 +1266,27 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @app.get("/api/navigation/bag-slam/cloud")
-    def get_bag_slam_live_cloud(max_points: int = Query(45000, ge=1000, le=90000)) -> dict[str, Any]:
-        return ctx.bag_slam.get_live_cloud(max_points=max_points)
+    def get_bag_slam_live_cloud(
+        max_points: int = Query(260000, ge=1000, le=280000),
+        since: int = Query(0, ge=0),
+        rev: int = Query(-1),
+    ) -> dict[str, Any]:
+        return ctx.bag_slam.get_live_cloud(max_points=max_points, since=since, rev=rev)
+
+    @app.get("/api/navigation/bag-slam/download.pcd")
+    def download_bag_slam_pcd() -> Response:
+        try:
+            fname, pcd_bytes = ctx.bag_slam.get_download_pcd()
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=pcd_bytes,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/navigation/bag-slam/save")
     def save_bag_slam_to_registry(body: dict[str, Any] | None = None) -> dict[str, Any]:
