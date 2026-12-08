@@ -1197,7 +1197,11 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
 
     @app.get("/api/navigation/bag-slam/sources")
     def list_bag_slam_sources() -> dict[str, Any]:
-        return {"ok": True, "sources": ctx.bag_slam.list_sources()}
+        return {
+            "ok": True,
+            "sources": ctx.bag_slam.list_sources(),
+            "profiles": ctx.bag_slam.list_profiles(),
+        }
 
     @app.post("/api/navigation/bag-slam/upload")
     async def upload_bag_slam_file(request: Request, filename: str = Query("upload.db3")) -> dict[str, Any]:
@@ -1218,6 +1222,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 resolution=float(body.get("resolution") or 0.05),
                 z_min=float(body.get("z_min") if body.get("z_min") is not None else 0.15),
                 z_max=float(body.get("z_max") if body.get("z_max") is not None else 2.10),
+                profile_path=str(body.get("profile_path") or "auto"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

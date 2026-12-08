@@ -351,12 +351,74 @@ struct TopicInfo {
   std::string frame_id;
 };
 
+// Lightweight zero-dependency flat ROS2 ros__parameters YAML key-value reader
+std::unordered_map<std::string, std::string> parseSimpleYamlParams(const std::string& path) {
+  std::unordered_map<std::string, std::string> out;
+  std::ifstream f(path);
+  if (!f.good()) return out;
+  std::string line;
+  while (std::getline(f, line)) {
+    // Strip comments (respecting quotes lightly)
+    bool in_q = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+      if (line[i] == '"' || line[i] == '\'') in_q = !in_q;
+      else if (line[i] == '#' && !in_q) {
+        line.resize(i);
+        break;
+      }
+    }
+    const auto colon = line.find(':');
+    if (colon == std::string::npos) continue;
+    auto trim = [](std::string s) {
+      size_t a = s.find_first_not_of(" \t\r\n");
+      if (a == std::string::npos) return std::string{};
+      size_t b = s.find_last_not_of(" \t\r\n");
+      return s.substr(a, b - a + 1);
+    };
+    std::string k = trim(line.substr(0, colon));
+    std::string v = trim(line.substr(colon + 1));
+    if (k.empty() || v.empty()) continue;
+    if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
+      v = v.substr(1, v.size() - 2);
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+bool yamlGetDouble(const std::unordered_map<std::string, std::string>& m, const std::string& k, double& out) {
+  auto it = m.find(k);
+  if (it == m.end()) return false;
+  try {
+    out = std::stod(it->second);
+    return std::isfinite(out);
+  } catch (...) {
+    return false;
+  }
+}
+
+bool yamlGetBool(const std::unordered_map<std::string, std::string>& m, const std::string& k, bool& out) {
+  auto it = m.find(k);
+  if (it == m.end()) return false;
+  std::string s = it->second;
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (s == "true" || s == "1" || s == "yes") {
+    out = true;
+    return true;
+  }
+  if (s == "false" || s == "0" || s == "no") {
+    out = false;
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc < 3) {
     std::cerr << "Usage: robust_lio_bag_runner <bag.db3> <out_dir> "
-              << "[--speed 2.0] [--voxel 0.08] [--loop 1] [--duration 0] "
+              << "[--config profile.yaml] [--speed 2.0] [--voxel 0.08] [--loop 1] [--duration 0] "
               << "[--lidar-topic auto] [--imu-topic auto] [--control-file path]\n";
     return 1;
   }
@@ -367,21 +429,33 @@ int main(int argc, char** argv) {
   ctrl.speed = 2.0;
   double voxel_res = 0.08;
   bool enable_loop = true;
+  bool cli_loop_set = false;
   double duration_sec = 0.0;
+  std::string config_path;
   std::string lidar_topic = "auto";
   std::string imu_topic = "auto";
   std::string control_file = out_dir + "/control.json";
 
   for (int i = 3; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (arg == "--speed" && i + 1 < argc) ctrl.speed = std::max(0.25, std::min(16.0, std::stod(argv[++i])));
+    if (arg == "--config" && i + 1 < argc) config_path = argv[++i];
+    else if (arg == "--speed" && i + 1 < argc) ctrl.speed = std::max(0.25, std::min(16.0, std::stod(argv[++i])));
     else if (arg == "--voxel" && i + 1 < argc) voxel_res = std::max(0.03, std::min(0.5, std::stod(argv[++i])));
-    else if (arg == "--loop" && i + 1 < argc) enable_loop = (std::stoi(argv[++i]) != 0);
-    else if (arg == "--duration" && i + 1 < argc) duration_sec = std::stod(argv[++i]);
+    else if (arg == "--loop" && i + 1 < argc) {
+      enable_loop = (std::stoi(argv[++i]) != 0);
+      cli_loop_set = true;
+    } else if (arg == "--duration" && i + 1 < argc) duration_sec = std::stod(argv[++i]);
     else if (arg == "--lidar-topic" && i + 1 < argc) lidar_topic = argv[++i];
     else if (arg == "--imu-topic" && i + 1 < argc) imu_topic = argv[++i];
     else if (arg == "--control-file" && i + 1 < argc) control_file = argv[++i];
   }
+
+  const auto yparams = config_path.empty() ? std::unordered_map<std::string, std::string>{}
+                                           : parseSimpleYamlParams(config_path);
+  const std::string config_profile_name =
+      config_path.empty() ? "generic_default" : std::filesystem::path(config_path).filename().string();
+  if (lidar_topic == "auto" && yparams.count("lidar_topic")) lidar_topic = yparams.at("lidar_topic");
+  if (imu_topic == "auto" && yparams.count("imu_topic")) imu_topic = yparams.at("imu_topic");
 
   std::filesystem::create_directories(out_dir);
   const std::string cache_dir = out_dir + "/tile_cache";
@@ -425,6 +499,7 @@ int main(int argc, char** argv) {
         << "\"median_ms\":" << std::setprecision(2) << median_ms << ","
         << "\"path_m\":" << std::setprecision(2) << path_m << ","
         << "\"imu_unit\":\"" << jsonEscape(imu_unit) << "\","
+        << "\"config_profile\":\"" << jsonEscape(config_profile_name) << "\","
         << "\"lidar_topic\":\"" << jsonEscape(l_topic) << "\","
         << "\"imu_topic\":\"" << jsonEscape(i_topic) << "\","
         << "\"current_pose\":{\"x\":" << std::setprecision(4) << cur_pose.x
@@ -542,40 +617,88 @@ int main(int argc, char** argv) {
     sqlite3_finalize(st);
   }
 
-  // Configure universal scene-agnostic Robust-SLAM LIO Pipeline
+  // Configure Robust-SLAM LIO Pipeline strictly from external YAML profile + CLI parameters
   SlamPipelineConfig cfg;
   cfg.mode = SlamMode::MAPPING_ONLY;
   cfg.use_2d_scan = false;
   cfg.integrate_before_lio_init = false;
-  cfg.map_max_range_m = 45.0;
 
-  cfg.lio.T_body_lidar = SE3d::Identity();
-  cfg.lio.T_body_imu = SE3d::Identity();
+  double lx = 0.0, ly = 0.0, lz = 0.0, lr = 0.0, lp = 0.0, lyaw = 0.0;
+  yamlGetDouble(yparams, "lidar2base_x", lx);
+  yamlGetDouble(yparams, "lidar2base_y", ly);
+  yamlGetDouble(yparams, "lidar2base_z", lz);
+  yamlGetDouble(yparams, "lidar2base_roll", lr);
+  yamlGetDouble(yparams, "lidar2base_pitch", lp);
+  yamlGetDouble(yparams, "lidar2base_yaw", lyaw);
+  cfg.lio.T_body_lidar = SE3d::fromXYZRPY(lx, ly, lz, lr, lp, lyaw);
+
+  double ix = 0.0, iy = 0.0, iz = 0.0, ir = 0.0, ip = 0.0, iyaw = 0.0;
+  yamlGetDouble(yparams, "imu2base_x", ix);
+  yamlGetDouble(yparams, "imu2base_y", iy);
+  yamlGetDouble(yparams, "imu2base_z", iz);
+  yamlGetDouble(yparams, "imu2base_roll", ir);
+  yamlGetDouble(yparams, "imu2base_pitch", ip);
+  yamlGetDouble(yparams, "imu2base_yaw", iyaw);
+  cfg.lio.T_body_imu = SE3d::fromXYZRPY(ix, iy, iz, ir, ip, iyaw);
+
   cfg.lio.auto_detect_imu_acc_unit = true;
+  bool btmp = false;
+  if (yamlGetBool(yparams, "imu_acc_in_g", btmp)) cfg.lio.imu_acc_in_g = btmp;
   cfg.lio.enable_wheel_fusion = false;
   cfg.lio.enable_deskew = true;
+  if (yamlGetBool(yparams, "enable_deskew", btmp)) cfg.lio.enable_deskew = btmp;
   cfg.lio.enable_post_ieskf_redeskew = true;
   cfg.lio.enable_ground_normal_init_align = true;
   cfg.lio.ground_align_max_deg = 12.0;
+
   cfg.lio.min_range_m = 0.55;
-  cfg.lio.max_range_m = 65.0;
+  cfg.lio.max_range_m = 45.0;
+  double dtmp = 0.0;
+  if (yamlGetDouble(yparams, "min_range", dtmp)) cfg.lio.min_range_m = dtmp;
+  if (yamlGetDouble(yparams, "max_range", dtmp)) cfg.lio.max_range_m = dtmp;
+  cfg.map_max_range_m = cfg.lio.max_range_m;
+
   cfg.lio.enable_self_filter = true;
-  cfg.lio.self_box_min = {-0.55, -0.55, -0.45};
-  cfg.lio.self_box_max = {0.55, 0.55, 0.55};
+  if (yamlGetBool(yparams, "enable_self_filter", btmp)) cfg.lio.enable_self_filter = btmp;
+  Vec3d smin = cfg.ground.self_box_min;  // core default [-0.50, -0.55, -0.10]
+  Vec3d smax = cfg.ground.self_box_max;  // core default [ 0.50,  0.55,  1.80]
+  yamlGetDouble(yparams, "self_box_min_x", smin.x);
+  yamlGetDouble(yparams, "self_box_min_y", smin.y);
+  yamlGetDouble(yparams, "self_box_min_z", smin.z);
+  yamlGetDouble(yparams, "self_box_max_x", smax.x);
+  yamlGetDouble(yparams, "self_box_max_y", smax.y);
+  yamlGetDouble(yparams, "self_box_max_z", smax.z);
+  cfg.lio.self_box_min = smin;
+  cfg.lio.self_box_max = smax;
+  cfg.ground.self_box_min = smin;
+  cfg.ground.self_box_max = smax;
+  if (yamlGetDouble(yparams, "sensor_height", dtmp)) cfg.ground.sensor_height = dtmp;
+  if (yamlGetDouble(yparams, "max_traversable_slope_deg", dtmp)) cfg.ground.max_traversable_slope_deg = dtmp;
+  if (yamlGetBool(yparams, "mode_3d_traversability", btmp)) cfg.ground.mode_3d_traversability = btmp;
+
   cfg.lio.scan_downsample_leaf_m = 0.18;
   cfg.lio.local_map_voxel_m = 0.25;
   cfg.lio.local_map_min_pt_dist_m = 0.05;
   cfg.lio.local_map_max_pts_per_voxel = 14;
   cfg.lio.local_map_keep_radius_m = 50.0;
-  cfg.lio.local_map_insert_max_range_m = 40.0;
+  cfg.lio.local_map_insert_max_range_m = std::min(40.0, cfg.lio.max_range_m);
   cfg.lio.max_plane_rmse_m = 0.07;
   cfg.lio.max_plane_eigen_ratio = 0.09;
   cfg.lio.huber_delta_m = 0.08;
+
+  if (!cli_loop_set && yamlGetBool(yparams, "enable_loop_closure", btmp)) enable_loop = btmp;
   cfg.enable_backend_pgo = enable_loop;
+  cfg.backend.enable_loop_closure = enable_loop;
+  if (yamlGetDouble(yparams, "loop_search_radius_m", dtmp)) cfg.backend.loop_search_radius_m = dtmp;
+  if (yamlGetBool(yparams, "enable_floor_z_prior", btmp)) cfg.backend.enable_floor_z_prior = btmp;
+
   cfg.tile_map.tile_cache_dir = cache_dir;
   cfg.tile_map.map_voxel_leaf_m = std::max(0.05, voxel_res);
 
   SlamPipeline pipeline(cfg);
+  if (yparams.count("lio_preset") && !yparams.at("lio_preset").empty()) {
+    pipeline.applyLioPreset(yparams.at("lio_preset"));
+  }
 
   const double min_r2 = cfg.lio.min_range_m * cfg.lio.min_range_m;
   const double max_r2 = cfg.lio.max_range_m * cfg.lio.max_range_m;

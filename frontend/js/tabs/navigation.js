@@ -249,12 +249,19 @@ export function initNavigationTab(container) {
             <select id="bagSlamSourceSelect" class="select-clean" aria-label="选择 Bag 或点云建图数据源" style="flex:1; min-width:220px; font-size:12px; padding:4px 8px; font-family:var(--font-mono);">
               <option value="">正在扫描可用 Bag / PCD 数据源...</option>
             </select>
+            <select id="bagSlamProfileSelect" class="select-clean" aria-label="选择硬件外参 YAML 配置" title="外参、机体自滤框、最大量程与室内 Z 先验全部从外部 YAML 配置读取（不在 C++ 硬编码）" style="max-width:240px; font-size:11px; padding:4px 6px; font-family:var(--font-mono);">
+              <option value="auto">配置: 自动匹配 YAML</option>
+            </select>
             <input type="file" id="bagSlamFileInput" accept=".db3,.mcap,.pcd" style="display:none;">
             <button type="button" class="btn btn-sm" id="btnBagSlamUpload" title="上传本地 ROS 2 .db3 Bag、.mcap 或 .pcd 文件">上传 Bag/PCD</button>
             <button type="button" class="btn btn-sm" id="btnBagSlamRefresh" title="重新扫描数据源">↻</button>
             <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--text-muted);">
               分辨率
               <input type="number" id="bagSlamResInput" value="0.05" min="0.02" max="0.25" step="0.01" style="width:58px; padding:3px 5px; font-size:11px; border:1px solid var(--border); border-radius:4px; font-family:var(--font-mono);">m
+            </label>
+            <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--text-muted); cursor:pointer;" title="建图 3D 视图隐藏天花板点云，更清晰观察走廊墙体与地面">
+              <input type="checkbox" id="bagSlamHideCeiling" checked>
+              藏顶棚
             </label>
           </div>
 
@@ -4214,6 +4221,8 @@ export function initNavigationTab(container) {
 
   // ---- Adjustable-Speed Bag-to-SLAM Mapping Panel ----
   const bagSourceSel = container.querySelector("#bagSlamSourceSelect");
+  const bagProfileSel = container.querySelector("#bagSlamProfileSelect");
+  const bagHideCeilingCb = container.querySelector("#bagSlamHideCeiling");
   const bagFileInput = container.querySelector("#bagSlamFileInput");
   const bagStateBadge = container.querySelector("#bagSlamStateBadge");
   const bagPreviewImg = container.querySelector("#bagSlamPreviewImg");
@@ -4245,39 +4254,50 @@ export function initNavigationTab(container) {
       if (!data || !data.count || !data.xyz_b64) return;
       const xyzBytes = decodeB64ToUint8(data.xyz_b64);
       const lblBytes = decodeB64ToUint8(data.labels_b64);
-      const positions = new Float32Array(xyzBytes.buffer, xyzBytes.byteOffset, data.count * 3);
+      const positionsRaw = new Float32Array(xyzBytes.buffer, xyzBytes.byteOffset, data.count * 3);
+      const hideCeiling = Boolean(bagHideCeilingCb?.checked);
+      const positions = new Float32Array(data.count * 3);
       const colors = new Float32Array(data.count * 3);
       const minZ = Number.isFinite(data.bounds?.minZ) ? data.bounds.minZ : -0.5;
       const maxZ = Math.max(minZ + 0.5, Number.isFinite(data.bounds?.maxZ) ? data.bounds.maxZ : 3.0);
       const zSpan = maxZ - minZ;
 
+      let outCount = 0;
       for (let i = 0; i < data.count; i++) {
-        const z = positions[i * 3 + 2];
         const lbl = lblBytes[i] ?? 1;
+        if (hideCeiling && lbl === 2) continue;
+        const x = positionsRaw[i * 3];
+        const y = positionsRaw[i * 3 + 1];
+        const z = positionsRaw[i * 3 + 2];
+        const o3 = outCount * 3;
+        positions[o3] = x;
+        positions[o3 + 1] = y;
+        positions[o3 + 2] = z;
         if (lbl === 0) {
           // Ground: crisp muted slate-teal
-          colors[i * 3] = 0.24;
-          colors[i * 3 + 1] = 0.52;
-          colors[i * 3 + 2] = 0.62;
+          colors[o3] = 0.24;
+          colors[o3 + 1] = 0.52;
+          colors[o3 + 2] = 0.62;
         } else if (lbl === 2) {
           // Ceiling: subtle dim indigo so indoor walls stay unobstructed
-          colors[i * 3] = 0.36;
-          colors[i * 3 + 1] = 0.38;
-          colors[i * 3 + 2] = 0.68;
+          colors[o3] = 0.36;
+          colors[o3 + 1] = 0.38;
+          colors[o3 + 2] = 0.68;
         } else {
           // Obstacles / walls: vivid height gradient cyan -> emerald -> amber
           const t = Math.max(0, Math.min(1, (z - minZ) / zSpan));
-          colors[i * 3] = 0.14 + 0.84 * t;
-          colors[i * 3 + 1] = 0.78 + 0.16 * Math.sin(t * Math.PI);
-          colors[i * 3 + 2] = 0.96 - 0.72 * t;
+          colors[o3] = 0.14 + 0.84 * t;
+          colors[o3 + 1] = 0.78 + 0.16 * Math.sin(t * Math.PI);
+          colors[o3 + 2] = 0.96 - 0.72 * t;
         }
+        outCount++;
       }
 
       cloudViewer.setCloud(
         {
-          positions,
-          colors,
-          count: data.count,
+          positions: positions.subarray(0, outCount * 3),
+          colors: colors.subarray(0, outCount * 3),
+          count: outCount,
           totalCount: data.total_accumulated || data.count,
           bounds: data.bounds,
         },
@@ -4318,6 +4338,16 @@ export function initNavigationTab(container) {
     try {
       const res = await api.listBagSlamSources();
       const list = Array.isArray(res?.sources) ? res.sources : [];
+      const profiles = Array.isArray(res?.profiles) ? res.profiles : [];
+      if (bagProfileSel) {
+        const prev = bagProfileSel.value || "auto";
+        bagProfileSel.innerHTML = [
+          `<option value="auto">配置: 自动匹配 YAML (按话题)</option>`,
+          ...profiles.map((p) => `<option value="${escapeHtml(p.path)}">${escapeHtml(p.name)}</option>`),
+          `<option value="generic">配置: 通用默认 (无外参)</option>`,
+        ].join("");
+        if ([...bagProfileSel.options].some((o) => o.value === prev)) bagProfileSel.value = prev;
+      }
       bagSourcesLoaded = true;
       if (!list.length) {
         bagSourceSel.innerHTML = `<option value="">暂无可用 Bag/PCD，点击右侧「上传 Bag/PCD」</option>`;
@@ -4352,7 +4382,7 @@ export function initNavigationTab(container) {
         bagStatsText.textContent = `建图报错: ${st.last_error || "未知错误"}`;
       } else if (st.engine === "robust_slam_lio") {
         bagStatsText.textContent =
-          `引擎=Robust-SLAM C++ LIO (${st.imu_unit || "auto"}) | 源=${st.source_name || "--"} | ` +
+          `引擎=Robust-SLAM C++ LIO [${st.config_profile || "auto"} · ${st.imu_unit || "auto"}] | 源=${st.source_name || "--"} | ` +
           `进度=${st.frames_done}/${st.frames_total} (${st.progress_pct}%) | 倍速=${st.speed}x | ` +
           `关键帧=${st.keyframes || 0} | 回环=${st.loops || 0} | 耗时=${Number(st.median_ms || 0).toFixed(1)}ms/帧 | ` +
           `里程=${Number(st.path_m || 0).toFixed(1)}m | 3D点=${st.points_accumulated}`;
@@ -4419,18 +4449,31 @@ export function initNavigationTab(container) {
       return;
     }
     const res = parseFloat(container.querySelector("#bagSlamResInput")?.value || "0.05") || 0.05;
+    const profilePath = bagProfileSel?.value || "auto";
     try {
-      const st = await api.startBagSlam({ source_path: srcPath, speed: bagSelectedSpeed, resolution: res });
+      const st = await api.startBagSlam({
+        source_path: srcPath,
+        speed: bagSelectedSpeed,
+        resolution: res,
+        profile_path: profilePath,
+      });
+      // Clear any stale static A* preview route so live 3D LIO trajectory reads cleanly
+      previewRoute = null;
+      goalPose = null;
       bagSlamLive3DActive = true;
       bagSlamCameraSeeded = false;
       setMapView("cloud3d");
       renderBagSlamStatus(st);
       startBagSlamPoll();
-      const engTag = st.engine === "robust_slam_lio" ? "Robust-SLAM C++ 3D LIO" : "渐进 SLAM";
+      const engTag = st.engine === "robust_slam_lio" ? `Robust-SLAM C++ LIO (${st.config_profile || "auto"})` : "渐进 SLAM";
       notify(`已启动 ${engTag}（${bagSelectedSpeed}x 倍速，${res}m）— 上方 3D 视口将实时生长点云`, "success");
     } catch (err) {
       notify(`启动建图失败: ${err.message}`, "error");
     }
+  });
+
+  bagHideCeilingCb?.addEventListener("change", () => {
+    if (bagSlamLive3DActive) pullBagSlamLive3DCloud(true);
   });
 
   container.querySelector("#btnBagSlamView3D")?.addEventListener("click", () => {

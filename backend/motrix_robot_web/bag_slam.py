@@ -415,12 +415,94 @@ class BagSlamEngine:
         self._engine_mode = "python_raycast"  # python_raycast | robust_slam_lio
         self._lio_proc: subprocess.Popen[bytes] | None = None
         self._lio_out_dir: Path | None = None
+        self._lio_config_path: str = ""
         self._lio_meta: dict[str, Any] = {}
         self._lio_live_xyz: bytes = b""
         self._lio_live_labels: bytes = b""
         self._lio_live_traj: list[list[float]] = []
         self._lio_live_count: int = 0
         self._lio_live_bounds: dict[str, float] = {}
+
+    def list_profiles(self) -> list[dict[str, Any]]:
+        """Discover external Robust-SLAM hardware YAML profiles (zero hardcoded robot params in C++)."""
+        dirs = []
+        env_dir = os.environ.get("ROBUST_SLAM_CONFIG_DIR", "").strip()
+        if env_dir:
+            dirs.append(Path(env_dir))
+        dirs.extend([
+            self.data_dir / "slam_profiles",
+            Path("/home/omah/Work/robust_slam/bringup/config"),
+        ])
+        profiles: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            for p in sorted(d.glob("*.yaml")):
+                rp = str(p.resolve())
+                if rp in seen:
+                    continue
+                try:
+                    txt = p.read_text(encoding="utf-8", errors="ignore")
+                except OSError:
+                    continue
+                if "lidar_topic" not in txt and "lidar2base_" not in txt and "robust_slam_engine" not in txt:
+                    continue
+                seen.add(rp)
+                lidar_t = ""
+                imu_t = ""
+                desc = p.stem
+                for line in txt.splitlines()[:45]:
+                    s = line.strip()
+                    if s.startswith("#") and desc == p.stem and len(s) > 3:
+                        desc = s.lstrip("# ").strip()[:72]
+                    if s.startswith("lidar_topic:"):
+                        lidar_t = s.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'")
+                    elif s.startswith("imu_topic:"):
+                        imu_t = s.split(":", 1)[1].split("#", 1)[0].strip().strip("\"'")
+                profiles.append({
+                    "id": p.stem,
+                    "name": p.name,
+                    "label": f"{p.name} ({desc})",
+                    "path": rp,
+                    "lidar_topic": lidar_t,
+                    "imu_topic": imu_t,
+                })
+        return profiles
+
+    def _auto_select_profile_for_db3(self, src: Path, requested_profile: str = "") -> str:
+        profiles = self.list_profiles()
+        if requested_profile and requested_profile not in ("auto", "default", "generic"):
+            cand = Path(requested_profile).expanduser().resolve()
+            allowed_cfg_roots = [
+                (self.data_dir / "slam_profiles").resolve(),
+                Path("/home/omah/Work/robust_slam/bringup/config").resolve(),
+            ]
+            if cand.is_file() and any(str(cand).startswith(str(r)) for r in allowed_cfg_roots):
+                return str(cand)
+        if not profiles or src.suffix.lower() != ".db3":
+            return ""
+        try:
+            con = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+            bag_topics = {str(r[0] or "") for r in con.execute("SELECT name FROM topics").fetchall()}
+            con.close()
+        except Exception:
+            return ""
+        # Prefer exact lidar_topic + imu_topic match (e.g. r1pro_mid360.yaml for /hdas/lidar_chassis_left + /livox/imu)
+        best_path = ""
+        best_score = 0
+        for prof in profiles:
+            score = 0
+            if prof["lidar_topic"] and prof["lidar_topic"] in bag_topics:
+                score += 10
+            if prof["imu_topic"] and prof["imu_topic"] in bag_topics:
+                score += 5
+            if prof["name"] == "r1pro_mid360.yaml":
+                score += 1  # prefer canonical production profile over baseline/agile variants on tie
+            if score > best_score:
+                best_score = score
+                best_path = prof["path"]
+        return best_path if best_score >= 10 else ""
 
     def _find_lio_runner_bin(self) -> Path | None:
         env_bin = os.environ.get("ROBUST_LIO_RUNNER_BIN", "").strip()
@@ -545,6 +627,7 @@ class BagSlamEngine:
         resolution: float = 0.05,
         z_min: float = 0.15,
         z_max: float = 2.10,
+        profile_path: str = "auto",
     ) -> dict[str, Any]:
         src = Path(source_path).expanduser().resolve()
         if not src.exists():
@@ -592,13 +675,15 @@ class BagSlamEngine:
         if runner_bin is not None and self._db3_has_lidar_and_imu(src):
             run_dir = self.data_dir / "bag_slam_runs" / f"lio_{int(time.time() * 1000)}"
             run_dir.mkdir(parents=True, exist_ok=True)
+            resolved_cfg = self._auto_select_profile_for_db3(src, profile_path)
             with self._lock:
                 self._engine_mode = "robust_slam_lio"
                 self._lio_out_dir = run_dir
+                self._lio_config_path = resolved_cfg
             self._write_lio_control(speed=self._speed, paused=False, stop=False)
             t = threading.Thread(
                 target=self._run_lio_subprocess_worker,
-                args=(runner_bin, src, run_dir),
+                args=(runner_bin, src, run_dir, resolved_cfg),
                 name="bag-slam-lio-worker",
                 daemon=True,
             )
@@ -698,6 +783,7 @@ class BagSlamEngine:
                 "median_ms": float(meta.get("median_ms", 0.0)),
                 "path_m": float(meta.get("path_m", 0.0)),
                 "imu_unit": str(meta.get("imu_unit", "")),
+                "config_profile": str(meta.get("config_profile") or (Path(self._lio_config_path).name if self._lio_config_path else "")),
                 "lidar_topic": str(meta.get("lidar_topic", "")),
                 "imu_topic": str(meta.get("imu_topic", "")),
                 "last_error": self._last_error,
@@ -918,6 +1004,7 @@ class BagSlamEngine:
                         "median_ms": float(st_data.get("median_ms") or 0.0),
                         "path_m": float(st_data.get("path_m") or 0.0),
                         "imu_unit": str(st_data.get("imu_unit") or ""),
+                        "config_profile": str(st_data.get("config_profile") or ""),
                         "lidar_topic": str(st_data.get("lidar_topic") or ""),
                         "imu_topic": str(st_data.get("imu_topic") or ""),
                         "final_pcd_path": str(st_data.get("final_pcd_path") or ""),
@@ -1047,7 +1134,7 @@ class BagSlamEngine:
 
         return encode_png_rgb(w, h, rgb), w, h, ox, oy
 
-    def _run_lio_subprocess_worker(self, runner_bin: Path, src: Path, out_dir: Path) -> None:
+    def _run_lio_subprocess_worker(self, runner_bin: Path, src: Path, out_dir: Path, config_path: str = "") -> None:
         cmd = [
             str(runner_bin),
             str(src),
@@ -1061,6 +1148,8 @@ class BagSlamEngine:
             "--control-file",
             str(out_dir / "control.json"),
         ]
+        if config_path:
+            cmd.extend(["--config", config_path])
         try:
             proc = subprocess.Popen(
                 cmd,
