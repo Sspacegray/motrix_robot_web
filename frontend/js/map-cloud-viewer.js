@@ -57,9 +57,12 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
   renderer.setClearColor(0x0b1220, 1);
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 240);
+  camera.position.set(10, 14, 12);
   const controls = new OrbitControls(camera, canvas);
+  controls.target.set(0, 0, 0);
   controls.enableDamping = true;
   controls.dampingFactor = 0.12;
+  controls.update();
 
   const root = new THREE.Group();
   root.rotation.x = -Math.PI / 2; // ROS map Z-up -> Three.js Y-up
@@ -319,24 +322,35 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
 
   function resetView(cloud = currentCloud) {
     const bounds = new THREE.Box3();
-    if (cloud && cloud.count) {
+    if (cloud && cloud.bounds && Number.isFinite(cloud.bounds.minX) && Number.isFinite(cloud.bounds.maxX)) {
+      bounds.set(
+        new THREE.Vector3(cloud.bounds.minX, cloud.bounds.minY, cloud.bounds.minZ ?? -0.5),
+        new THREE.Vector3(cloud.bounds.maxX, cloud.bounds.maxY, cloud.bounds.maxZ ?? 2.5)
+      );
+    } else if (cloud && cloud.count && cloud.positions) {
       const pos = cloud.positions;
       const step = Math.max(1, Math.floor(cloud.count / 12000)) * 3;
       for (let i = 0; i < pos.length; i += step) {
         bounds.expandByPoint(new THREE.Vector3(pos[i], pos[i + 1], pos[i + 2]));
       }
+    } else if (liveBounds && Number.isFinite(liveBounds.minX)) {
+      bounds.set(
+        new THREE.Vector3(liveBounds.minX, liveBounds.minY, liveBounds.minZ ?? -0.5),
+        new THREE.Vector3(liveBounds.maxX, liveBounds.maxY, liveBounds.maxZ ?? 2.5)
+      );
     }
     const mapped = bounds.isEmpty()
-      ? new THREE.Box3(new THREE.Vector3(-4, -4, 0), new THREE.Vector3(4, 4, 2))
+      ? new THREE.Box3(new THREE.Vector3(-6, -6, 0), new THREE.Vector3(6, 6, 2.5))
       : bounds;
+    root.updateMatrixWorld(true);
     const world = mapped.clone().applyMatrix4(root.matrixWorld);
     const center = world.getCenter(new THREE.Vector3());
     const size = world.getSize(new THREE.Vector3());
-    const radius = Math.max(size.x, size.y, size.z, 2);
+    const radius = Math.max(size.x, size.y, size.z, 6);
     controls.target.copy(center);
-    camera.position.copy(center).add(new THREE.Vector3(radius * 0.36, radius * 0.78, radius * 0.44));
+    camera.position.copy(center).add(new THREE.Vector3(radius * 0.42, radius * 0.88, radius * 0.52));
     camera.near = 0.05;
-    camera.far = Math.max(140, radius * 16);
+    camera.far = Math.max(180, radius * 16);
     camera.updateProjectionMatrix();
     controls.update();
   }
@@ -391,6 +405,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
   let liveBufCol = null;
   let livePointsMesh = null;
   let liveCount = 0;
+  let liveBounds = null;
   let lastFollowTarget = null;
 
   function ensureLiveBuffer(ptSize = 0.055) {
@@ -433,6 +448,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
       livePointsMesh.geometry.setDrawRange(0, 0);
     }
     liveCount = 0;
+    liveBounds = null;
     lastFollowTarget = null;
   }
 
@@ -473,17 +489,9 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
         hudText ||
         `3D 实时建图 · ${liveCount.toLocaleString()} 点${totalCount > liveCount ? ` (总 ${totalCount.toLocaleString()})` : ""}`;
     }
+    if (bounds) liveBounds = bounds;
     if (!preserveCamera && bounds && liveCount > 0) {
-      const fakeCloud = {
-        count: liveCount,
-        bounds: {
-          minX: bounds.minX, maxX: bounds.maxX,
-          minY: bounds.minY, maxY: bounds.maxY,
-          minZ: bounds.minZ, maxZ: bounds.maxZ,
-        },
-      };
-      root.updateMatrixWorld(true);
-      resetView(fakeCloud);
+      resetView({ count: liveCount, bounds });
     }
     markDirty();
   }
@@ -536,6 +544,10 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     if (pointMaterial) {
       pointMaterial.size = pointSize;
       pointMaterial.needsUpdate = true;
+    }
+    if (livePointsMesh?.material) {
+      livePointsMesh.material.size = pointSize;
+      livePointsMesh.material.needsUpdate = true;
     }
     markDirty();
   }
