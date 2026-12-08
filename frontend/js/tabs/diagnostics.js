@@ -146,7 +146,7 @@ export function initDiagnosticsTab(container) {
           </div>
           <div style="display:flex; gap:6px; margin-bottom:10px; flex-wrap:wrap;">
             <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="r1pro" style="background:var(--accent-light); color:var(--accent);">R1 Pro (pc10:8080)</button>
-            <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="edge">Edge Bridge (:8090)</button>
+            <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="edge">motrix-edge /v1 (Piper / R1 Pro)</button>
             <button type="button" class="btn btn-sm bridge-mode-btn" data-bmode="ros2">ROS 2 Robust-Nav (:9090)</button>
           </div>
 
@@ -171,29 +171,34 @@ export function initDiagnosticsTab(container) {
             <div id="diagR1ProOutput" style="font-size:11px; color:var(--text-muted);">未连接 pc10 时探测会安全提示离线，不会阻塞本地仿真操作。</div>
           </div>
 
-          <!-- Mode 2: Edge Bridge :8090 / motrix-edge -->
+          <!-- Mode 2: motrix-edge /v1 (Piper / R1 Pro) or r1pro_edge_bridge :8090 -->
           <div id="bridgePaneEdge" style="display:none;">
             <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px; line-height:1.5;">
-              自动识别 <code>r1pro_edge_bridge</code> (<code>ee2674ad :8090</code>) 或标准 <code>motrix-edge /v1</code>，支持指定联动底盘 ID 实现臂/底盘双向级联急停。
+              自动识别标准 <code>motrix-edge /v1</code>（如 Piper <code>http://10.30.20.48:8000</code>）或 <code>r1pro_edge_bridge</code> (<code>:8090</code>)；探测后自动匹配机型与启用臂配置（14D 双臂 / 7D 单臂）。
             </div>
-            <div style="display:grid; grid-template-columns:1fr 140px 140px; gap:8px; margin-bottom:8px;">
-              <input type="text" class="form-input" id="diagEdgeUrl" value="http://192.168.10.10:8090" placeholder="http://<edge-ip>:8090" style="font-family:var(--font-mono); font-size:12px;">
+            <div style="display:grid; grid-template-columns:1fr 135px 135px 135px; gap:8px; margin-bottom:8px;">
+              <input type="text" class="form-input" id="diagEdgeUrl" value="http://10.30.20.48:8000" placeholder="http://<edge-ip>:8000" style="font-family:var(--font-mono); font-size:12px;">
+              <select id="diagEdgeRobotType" class="select-clean" style="font-size:11px; padding:4px 6px;">
+                <option value="piper_dual" selected>Piper (双臂/单臂)</option>
+                <option value="r1pro">Galaxea R1 Pro</option>
+                <option value="dexforce_w1">DexForce W1</option>
+              </select>
               <select id="diagEdgeMode" class="select-clean" style="font-size:11px; padding:4px 6px;">
                 <option value="auto" selected>auto 自动识别</option>
-                <option value="r1pro_edge_bridge">r1pro_edge_bridge</option>
                 <option value="motrix_edge">motrix-edge /v1</option>
+                <option value="r1pro_edge_bridge">r1pro_edge_bridge</option>
               </select>
-              <input type="text" class="form-input" id="diagEdgeCoupledId" value="r1pro-robust-nav" placeholder="联动底盘 ID (可选)" style="font-family:var(--font-mono); font-size:11px;">
+              <input type="text" class="form-input" id="diagEdgeCoupledId" value="" placeholder="联动底盘 ID (可选)" style="font-family:var(--font-mono); font-size:11px;">
             </div>
             <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
-              <input type="text" class="form-input" id="diagEdgeId" value="r1pro-edge-arms" placeholder="通道 ID" style="width:160px; font-family:var(--font-mono); font-size:12px;">
+              <input type="text" class="form-input" id="diagEdgeId" value="piper-edge-live" placeholder="通道 ID" style="width:160px; font-family:var(--font-mono); font-size:12px;">
               <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px; cursor:pointer;">
                 <input type="checkbox" id="diagEdgeReadonly" checked style="accent-color:var(--accent);"> 只读保护 (readonly_only)
               </label>
               <button type="button" class="btn btn-sm" id="btnDiagEdgeProbe">只读探测 Edge</button>
               <button type="button" class="btn btn-sm btn-primary" id="btnDiagEdgeRegister">注册接入通道</button>
             </div>
-            <div id="diagEdgeOutput" style="font-size:11px; color:var(--text-muted);">点击探测自动校验 /v1/health 与 /v1/discover。</div>
+            <div id="diagEdgeOutput" style="font-size:11px; color:var(--text-muted);">点击探测自动校验 /v1/health、/v1/adapters/current 与启用臂布局（不触发任何运动）。</div>
           </div>
 
           <!-- Mode 3: ROS 2 WebSocket Bridge (rosbridge :9090) -->
@@ -440,7 +445,7 @@ export function initDiagnosticsTab(container) {
     }
   });
 
-  // Edge Bridge :8090 Probe & Register
+  // Edge Bridge (motrix-edge /v1 or r1pro_edge_bridge :8090) Probe & Register
   container.querySelector("#btnDiagEdgeProbe")?.addEventListener("click", async () => {
     const url = container.querySelector("#diagEdgeUrl").value.trim();
     const out = container.querySelector("#diagEdgeOutput");
@@ -448,7 +453,27 @@ export function initDiagnosticsTab(container) {
     try {
       const res = await api.probeEdgeBridge(url);
       if (res.ok) {
-        out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ ${escapeHtml(res.message)}</span>`;
+        const modeSel = container.querySelector("#diagEdgeMode");
+        if (modeSel && (res.edge_mode === "motrix_edge" || res.edge_mode === "r1pro_edge_bridge")) {
+          modeSel.value = res.edge_mode;
+        }
+        const rName = String(res.robot?.name || res.robot?.type || "").toLowerCase();
+        const typeSel = container.querySelector("#diagEdgeRobotType");
+        const idInput = container.querySelector("#diagEdgeId");
+        if (typeSel && rName) {
+          if (rName.includes("piper")) {
+            typeSel.value = "piper_dual";
+            if (idInput && idInput.value === "r1pro-edge-arms") idInput.value = "piper-edge-live";
+          } else if (rName.includes("r1")) {
+            typeSel.value = "r1pro";
+          } else if (rName.includes("w1") || rName.includes("dexforce")) {
+            typeSel.value = "dexforce_w1";
+          }
+        }
+        const armsTxt = Array.isArray(res.enabled_arms) && res.enabled_arms.length
+          ? ` · arms=[${res.enabled_arms.join(", ")}] (${res.action_dim || res.enabled_arms.length * 7}D)`
+          : "";
+        out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ ${escapeHtml(res.message)}${escapeHtml(armsTxt)}</span>`;
         notify(res.message, "success");
       } else {
         out.innerHTML = `<span style="color:var(--danger); font-weight:600;">✕ ${escapeHtml(res.error || "连接失败")}</span>`;
@@ -460,26 +485,29 @@ export function initDiagnosticsTab(container) {
   });
 
   container.querySelector("#btnDiagEdgeRegister")?.addEventListener("click", async () => {
-    const id = container.querySelector("#diagEdgeId").value.trim() || "r1pro-edge-arms";
+    const robot_type = container.querySelector("#diagEdgeRobotType")?.value || "piper_dual";
+    const defaultId = robot_type === "piper_dual" ? "piper-edge-live" : robot_type === "dexforce_w1" ? "w1-edge-live" : "r1pro-edge-arms";
+    const id = container.querySelector("#diagEdgeId").value.trim() || defaultId;
     const base_url = container.querySelector("#diagEdgeUrl").value.trim();
     const edge_mode = container.querySelector("#diagEdgeMode").value;
     const coupled_nav_robot_id = container.querySelector("#diagEdgeCoupledId").value.trim();
     const readonly_only = Boolean(container.querySelector("#diagEdgeReadonly").checked);
     const out = container.querySelector("#diagEdgeOutput");
+    const labelMap = { piper_dual: "Piper Edge", r1pro: "R1 Pro Edge", dexforce_w1: "DexForce W1 Edge" };
     try {
       await api.registerLiveBridge({
         id,
-        name: `R1 Pro Edge (${id})`,
+        name: `${labelMap[robot_type] || "Edge"} (${id})`,
         connector: "edge",
-        robot_type: "r1pro",
+        robot_type,
         base_url,
         edge_mode,
         coupled_nav_robot_id,
         readonly_only,
       });
-      out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ 已注册 Edge 通道 ${escapeHtml(id)}（${readonly_only ? "只读镜像" : "授权可写"}）。</span>`;
+      out.innerHTML = `<span style="color:var(--success); font-weight:600;">✓ 已注册 Edge 通道 ${escapeHtml(id)}（${escapeHtml(robot_type)} · ${readonly_only ? "只读镜像" : "授权可写"}）。</span>`;
       notify(`已注册 Edge 通道 ${id}`, "success");
-      window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: null } }));
+      window.dispatchEvent(new CustomEvent("motphys:reload-robots", { detail: { switchToId: id } }));
     } catch (err) {
       out.innerHTML = `<span style="color:var(--danger);">✕ ${escapeHtml(err.message)}</span>`;
       notify(`注册 Edge 通道失败: ${err.message}`, "error");

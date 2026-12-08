@@ -471,6 +471,14 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/edge/reset`, {});
   }
 
+  getEdgeStatus() {
+    return this.get(`/api/robots/${this.currentRobotId}/edge/status`);
+  }
+
+  edgeWebRtcOffer(sdp, type = "offer") {
+    return this.post(`/api/robots/${this.currentRobotId}/edge/webrtc/offer`, { sdp, type });
+  }
+
   listCodeWorkflows() {
     return this.get(`/api/robots/${this.currentRobotId}/code-workflows`);
   }

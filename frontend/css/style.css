@@ -824,7 +824,7 @@ dialog::backdrop {
   justify-content: center;
   cursor: crosshair;
 }
-.camera-frame-wrap img, .camera-frame-wrap svg {
+.camera-frame-wrap img, .camera-frame-wrap svg, .camera-frame-wrap video {
   width: 100%;
   height: 100%;
   object-fit: contain;

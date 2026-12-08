@@ -22,6 +22,9 @@ export function initPerceptionTab(container) {
   let useLiveMjpeg = false;
   let currentConnectorType = "mock";
   let currentConnected = false;
+  let edgeWebRtcPc = null;
+  let edgeWebRtcActive = false;
+  let edgeWebRtcTrackCount = 0;
 
   container.innerHTML = `
     <!-- Top Status Bar & Quick Actions -->
@@ -50,7 +53,9 @@ export function initPerceptionTab(container) {
               <span class="card-title">多相机实时视流 (Configurable Stream Grid)</span>
               <span style="font-size:12px; color:var(--text-muted);">点击任意画面反算 base_link 3D 坐标</span>
             </div>
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <span class="badge badge-no_result" id="edgeWebRtcBadge" style="display:none;">WebRTC: 未连接</span>
+              <button class="btn btn-sm btn-primary" id="btnToggleEdgeWebRtc" style="display:none;" title="经 POST /api/robots/{id}/edge/webrtc/offer 协商 motrix-edge 多路相机 WebRTC 实时视频（需持有 Lease）">连接 Edge WebRTC</button>
               <button class="btn btn-sm" id="btnToggleMjpegStream" title="接入实机 pc10:8080 时可切换为原画零延迟 MJPEG 连续视频流；离线/Mock 自动使用单帧轮询">视频流: 单帧轮询</button>
               <button class="btn btn-sm" data-cam-layout="grid" id="btnCamViewAll" style="background:var(--accent-light); color:var(--accent);">多画面平铺</button>
               <button class="btn btn-sm" data-cam-layout="single" id="btnCamViewHead">主视角单屏</button>
@@ -66,6 +71,7 @@ export function initPerceptionTab(container) {
                 </div>
                 <div class="camera-frame-wrap" data-slot="${idx}">
                   <img class="cam-slot-img" data-slot="${idx}" alt="camera slot ${idx + 1}">
+                  <video class="cam-slot-video" data-slot="${idx}" autoplay playsinline muted style="display:none;"></video>
                   <div class="cam-slot-crosshair" data-slot="${idx}" style="display:none; position:absolute; width:16px; height:16px; border:2px solid #f43f5e; border-radius:50%; transform:translate(-50%, -50%); pointer-events:none;"></div>
                 </div>
               </div>
@@ -214,6 +220,172 @@ export function initPerceptionTab(container) {
     </div>
   `;
 
+  const edgeWebRtcBtn = container.querySelector("#btnToggleEdgeWebRtc");
+  const edgeWebRtcBadge = container.querySelector("#edgeWebRtcBadge");
+
+  function setEdgeWebRtcBadge(text, badgeClass = "badge-no_result") {
+    if (!edgeWebRtcBadge) return;
+    edgeWebRtcBadge.textContent = text;
+    edgeWebRtcBadge.className = `badge ${badgeClass}`;
+  }
+
+  function stopEdgeWebRtc(silent = false) {
+    if (edgeWebRtcPc) {
+      try {
+        edgeWebRtcPc.ontrack = null;
+        edgeWebRtcPc.onconnectionstatechange = null;
+        edgeWebRtcPc.close();
+      } catch (_) {}
+      edgeWebRtcPc = null;
+    }
+    const wasActive = edgeWebRtcActive;
+    edgeWebRtcActive = false;
+    edgeWebRtcTrackCount = 0;
+    container.querySelectorAll(".camera-slot").forEach((slotEl) => {
+      const video = slotEl.querySelector(".cam-slot-video");
+      const img = slotEl.querySelector(".cam-slot-img");
+      if (video) {
+        try {
+          video.pause();
+        } catch (_) {}
+        video.srcObject = null;
+        video.style.display = "none";
+      }
+      if (img) img.style.display = "block";
+    });
+    if (edgeWebRtcBtn) {
+      edgeWebRtcBtn.textContent = "连接 Edge WebRTC";
+      edgeWebRtcBtn.classList.add("btn-primary");
+      edgeWebRtcBtn.classList.remove("btn-danger");
+    }
+    setEdgeWebRtcBadge("WebRTC: 未连接", "badge-no_result");
+    if (wasActive && !silent) {
+      notify("已断开 Edge WebRTC 视频流", "info");
+      refreshVisibleFrames(true);
+    }
+  }
+
+  function waitForIceGathering(pc, timeoutMs = 1500) {
+    if (pc.iceGatheringState === "complete") return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pc.removeEventListener("icegatheringstatechange", onState);
+        resolve();
+      }, timeoutMs);
+      function onState() {
+        if (pc.iceGatheringState === "complete") {
+          clearTimeout(timer);
+          pc.removeEventListener("icegatheringstatechange", onState);
+          resolve();
+        }
+      }
+      pc.addEventListener("icegatheringstatechange", onState);
+    });
+  }
+
+  async function startEdgeWebRtc() {
+    if (currentConnectorType !== "edge") {
+      notify("仅 motrix-edge 通道支持 WebRTC 实时推流。", "info");
+      return;
+    }
+    if (typeof RTCPeerConnection === "undefined") {
+      notify("当前浏览器不支持 RTCPeerConnection。", "error");
+      return;
+    }
+    stopEdgeWebRtc(true);
+    setEdgeWebRtcBadge("WebRTC: 协商中…", "badge-pending");
+    if (edgeWebRtcBtn) edgeWebRtcBtn.disabled = true;
+
+    let camNames = [];
+    try {
+      const st = await api.getEdgeStatus();
+      if (Array.isArray(st?.preview_images) && st.preview_images.length) {
+        camNames = st.preview_images;
+      } else if (Array.isArray(st?.enabled_cameras) && st.enabled_cameras.length) {
+        camNames = st.enabled_cameras;
+      }
+    } catch (_) {}
+
+    const expectedTracks = Math.max(1, Math.min(4, camNames.length || currentCameras.length || 3));
+    const pc = new RTCPeerConnection({ iceServers: [] });
+    edgeWebRtcPc = pc;
+    edgeWebRtcActive = true;
+    edgeWebRtcTrackCount = 0;
+
+    for (let i = 0; i < expectedTracks; i++) {
+      pc.addTransceiver("video", { direction: "recvonly" });
+    }
+
+    pc.ontrack = (ev) => {
+      if (pc !== edgeWebRtcPc) return;
+      const slotIdx = edgeWebRtcTrackCount++;
+      if (slotIdx >= 4) return;
+      const slotEl = container.querySelector(`.camera-slot[data-slot="${slotIdx}"]`);
+      if (!slotEl) return;
+      slotEl.style.display = "flex";
+      const video = slotEl.querySelector(".cam-slot-video");
+      const img = slotEl.querySelector(".cam-slot-img");
+      const meta = slotEl.querySelector(".cam-slot-meta");
+      const stream = ev.streams && ev.streams[0] ? ev.streams[0] : new MediaStream([ev.track]);
+      if (video) {
+        video.srcObject = stream;
+        video.style.display = "block";
+        video.play().catch(() => {});
+      }
+      if (img) img.style.display = "none";
+      const label = camNames[slotIdx] || slotStreams[slotIdx] || `cam_${slotIdx}`;
+      if (meta) meta.textContent = `WebRTC · LIVE · ${label}`;
+      setEdgeWebRtcBadge(`WebRTC: ${edgeWebRtcTrackCount} 路在线`, "badge-passed");
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc !== edgeWebRtcPc) return;
+      const cs = pc.connectionState;
+      if (cs === "connected") {
+        setEdgeWebRtcBadge(`WebRTC: ${Math.max(1, edgeWebRtcTrackCount)} 路在线`, "badge-passed");
+      } else if (cs === "connecting") {
+        setEdgeWebRtcBadge("WebRTC: 连接中…", "badge-pending");
+      } else if (cs === "disconnected" || cs === "failed" || cs === "closed") {
+        setEdgeWebRtcBadge(`WebRTC: ${cs}`, "badge-failed");
+        if (cs === "failed" || cs === "closed") stopEdgeWebRtc(true);
+      }
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      await waitForIceGathering(pc, 1500);
+      const localSdp = pc.localDescription?.sdp || offer.sdp;
+      const localType = pc.localDescription?.type || offer.type || "offer";
+      const answer = await api.edgeWebRtcOffer(localSdp, localType);
+      if (Array.isArray(answer?.cameras) && answer.cameras.length) {
+        camNames = answer.cameras;
+      }
+      if (!answer?.sdp) {
+        throw new Error("Edge 未返回有效 SDP answer");
+      }
+      await pc.setRemoteDescription({ type: answer.type || "answer", sdp: answer.sdp });
+      if (edgeWebRtcBtn) {
+        edgeWebRtcBtn.textContent = "断开 Edge WebRTC";
+        edgeWebRtcBtn.classList.remove("btn-primary");
+        edgeWebRtcBtn.classList.add("btn-danger");
+      }
+      setEdgeWebRtcBadge(`WebRTC: 已协商 (${expectedTracks} 轨)`, "badge-passed");
+      notify(`Edge WebRTC 协商成功（已请求 ${expectedTracks} 路视频轨）`, "success");
+    } catch (err) {
+      stopEdgeWebRtc(true);
+      setEdgeWebRtcBadge("WebRTC: 失败", "badge-failed");
+      notify(`Edge WebRTC 连接失败: ${err.message}`, "error");
+    } finally {
+      if (edgeWebRtcBtn) edgeWebRtcBtn.disabled = false;
+    }
+  }
+
+  edgeWebRtcBtn?.addEventListener("click", () => {
+    if (edgeWebRtcActive) stopEdgeWebRtc(false);
+    else startEdgeWebRtc();
+  });
+
   function refreshVisibleFrames(forceMjpeg = false) {
     if (!container.classList.contains("active") || document.hidden) return;
     if (!currentCameras.length) return;
@@ -223,6 +395,8 @@ export function initPerceptionTab(container) {
     const robotId = api.currentRobotId;
     container.querySelectorAll(".camera-slot").forEach((slotEl) => {
       if (slotEl.style.display === "none") return;
+      const video = slotEl.querySelector(".cam-slot-video");
+      if (edgeWebRtcActive && video && video.style.display !== "none" && video.srcObject) return;
       const idx = Number(slotEl.dataset.slot);
       const streamKey = slotStreams[idx];
       if (!streamKey) return;
@@ -888,6 +1062,7 @@ export function initPerceptionTab(container) {
 
   return {
     destroy() {
+      stopEdgeWebRtc(true);
       if (refreshTimer) clearInterval(refreshTimer);
     },
     update(state) {
@@ -898,8 +1073,18 @@ export function initPerceptionTab(container) {
       const cams = desc.cameras || [];
       currentConnectorType = desc.connector_type || "mock";
       currentConnected = Boolean(obs.connected);
+      const isEdge = currentConnectorType === "edge";
+
+      if (edgeWebRtcBtn) edgeWebRtcBtn.style.display = isEdge ? "inline-flex" : "none";
+      if (edgeWebRtcBadge) edgeWebRtcBadge.style.display = isEdge ? "inline-flex" : "none";
+      if (mjpegBtn) mjpegBtn.style.display = isEdge ? "none" : "inline-flex";
+
+      if (isEdge && edgeWebRtcActive && !state.authority?.lease_active) {
+        stopEdgeWebRtc(true);
+      }
 
       if (currentRobotId !== desc.id) {
+        stopEdgeWebRtc(true);
         currentRobotId = desc.id;
         useLiveMjpeg = false;
         lastHeadPcd = null;

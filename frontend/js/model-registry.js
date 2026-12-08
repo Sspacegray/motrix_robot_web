@@ -103,7 +103,9 @@ function parseHexColor(value, fallback) {
 export function modelForDescriptor(descriptor) {
   if (!descriptor) return null;
   const builtin = ROBOT_MODELS.find(
-    (m) => descriptor.id === m.robotId && descriptor.robot_type === m.robotType
+    (m) =>
+      descriptor.robot_type === m.robotType &&
+      (descriptor.id === m.robotId || (descriptor.urdf_url && descriptor.urdf_url === m.url))
   );
   if (builtin) return builtin;
 

@@ -1,0 +1,19 @@
+# Piper Dual-Arm / Single-Arm <-> motrix-edge 现场接入配置
+# 使用方式:
+#   uv run python -m motrix_robot_web --host 0.0.0.0 --port 18096 --config config/piper_edge.example.yaml
+#
+# 安全红线 (piper-sim2real-ops):
+#   1. 唯一 CAN 写者：启动 motrix-edge + robot-pipeline 前必须确保 motphys:8095 (Piper LeLab) 处于 disconnected 或已停止。
+#   2. 首次联调先保持 readonly_only: true，核对 /v1/health、/v1/adapters/current、14D/7D 关节反馈与 3D URDF 姿态一致后，
+#      再在现场手托机械臂、急停触手可及的前提下改为 readonly_only: false。
+
+robots:
+  - id: piper-edge-live
+    name: AgileX Piper (Motrix Edge)
+    robot_type: piper_dual
+    connector: edge
+    edge_mode: motrix_edge
+    mode: real
+    base_url: http://10.30.20.48:8000
+    readonly_only: true
+    notes: "主线 motrix-edge /v1 接入（DualPiperAdapter 14D 或 enabled_arms=['right'] 7D）；与 motphys:8095 互斥写 CAN。"

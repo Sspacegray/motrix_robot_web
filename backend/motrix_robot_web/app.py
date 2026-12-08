@@ -95,6 +95,9 @@ class AppContext:
         self.runner = WorkflowRunner(self.store, kinematics_map=self.kinematics)
         for rid, gate in self.gates.items():
             gate.on_timeout = lambda reason, rid=rid: self.stop_robot(rid, f"watchdog:{reason}")
+            c_init = self.connectors.get(rid)
+            if isinstance(c_init, EdgeConnector):
+                c_init.set_on_lease_lost_hook(lambda why, _rid=rid: self._on_edge_lease_lost(_rid, why))
 
         # Reload persisted custom robots imported via Robot Package Wizard
         for desc in self.importer.load_persisted_descriptors():
@@ -132,6 +135,8 @@ class AppContext:
         gate = RobotSafetyGate(conn.descriptor)
         rid = desc.id
         gate.on_timeout = lambda reason, rid=rid: self.stop_robot(rid, f"watchdog:{reason}")
+        if isinstance(conn, EdgeConnector):
+            conn.set_on_lease_lost_hook(lambda why, _rid=rid: self._on_edge_lease_lost(_rid, why))
         self.connectors[rid] = conn
         self.gates[rid] = gate
         try:
@@ -164,12 +169,22 @@ class AppContext:
             if p in self.coupled_estop_peers:
                 self.coupled_estop_peers[p].discard(robot_id)
 
+    def _on_edge_lease_lost(self, robot_id: str, reason: str) -> None:
+        """If remote Edge expired/revoked our lease (e.g., Edge restart), drop local gate safely."""
+        self.runner.abort_robot_jobs(robot_id, f"edge_lease_lost:{reason}")
+        gate = self.gates.get(robot_id)
+        if gate is not None:
+            gate.release_lease()
+
     def stop_robot(self, robot_id: str, reason: str, _visited: set[str] | None = None) -> None:
         visited = _visited if _visited is not None else set()
         if robot_id in visited or robot_id not in self.connectors:
             return
         visited.add(robot_id)
-        self.connectors[robot_id].safe_stop(reason)
+        conn = self.connectors[robot_id]
+        conn.safe_stop(reason)
+        if isinstance(conn, EdgeConnector) and reason.startswith(("watchdog:", "robot_switch", "permission_downgrade", "robot_deleted")):
+            conn.revoke_edge_lease()
         self.runner.abort_robot_jobs(robot_id, reason)
         for peer_id in list(self.coupled_estop_peers.get(robot_id) or ()):
             self.stop_robot(peer_id, f"coupled_from:{robot_id}:{reason}", _visited=visited)
@@ -645,6 +660,8 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         conn.start_background()
         gate = RobotSafetyGate(conn.descriptor)
         gate.on_timeout = lambda reason, _rid=rid: ctx.stop_robot(_rid, f"watchdog:{reason}")
+        if isinstance(conn, EdgeConnector):
+            conn.set_on_lease_lost_hook(lambda why, _rid=rid: ctx._on_edge_lease_lost(_rid, why))
         ctx.connectors[rid] = conn
         ctx.gates[rid] = gate
         try:
@@ -670,6 +687,24 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         await old_conn.stop_background()
         ctx.unregister_robot(robot_id)
         return {"ok": True, "deleted": True, "robot_id": robot_id}
+
+    @app.get("/api/robots/{robot_id}/edge/status")
+    def get_edge_status(robot_id: str) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        if not isinstance(conn, EdgeConnector):
+            raise SafetyError(400, "not_edge_connector", "仅 Edge 连接器支持 Edge 运行状态查询。")
+        return conn.get_edge_status()
+
+    @app.post("/api/robots/{robot_id}/edge/webrtc/offer")
+    def edge_webrtc_offer(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        if not isinstance(conn, EdgeConnector):
+            raise SafetyError(400, "not_edge_connector", "仅 Edge 连接器支持 WebRTC 推流信令。")
+        gate.require_control_authority(None)
+        sdp = str(body.get("sdp") or "")
+        if not sdp:
+            raise SafetyError(400, "invalid_sdp", "WebRTC offer 缺少 sdp 字段。")
+        return conn.webrtc_offer(sdp=sdp, sdp_type=str(body.get("type") or "offer"))
 
     @app.post("/api/robots/{robot_id}/edge/reset")
     def reset_edge_safe_stop(robot_id: str) -> dict[str, Any]:
@@ -706,8 +741,13 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     @app.post("/api/robots/{robot_id}/lease/acquire")
     def acquire_lease(robot_id: str, req: LeaseRequest) -> dict[str, Any]:
         conn, gate = ctx.get_robot(robot_id)
+        if isinstance(conn, EdgeConnector) and conn._resolved_mode == "auto":
+            conn.refresh_sync()
+        is_motrix_edge = isinstance(conn, EdgeConnector) and conn._resolved_mode == "motrix_edge"
         source = (
-            "ros2_bridge_local_lease"
+            "motrix_edge_lease"
+            if is_motrix_edge
+            else "ros2_bridge_local_lease"
             if conn.descriptor.connector_type == "ros2_bridge"
             else "mock_local_lease_not_edge"
         )
@@ -717,6 +757,18 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             confirm_safety=req.confirm_safety,
             lease_source=source,
         )
+        if is_motrix_edge:
+            assert isinstance(conn, EdgeConnector)
+            try:
+                conn.install_edge_lease(
+                    lease_id=auth.lease_id or "",
+                    holder_subject_id=req.operator_name,
+                    purpose="control",
+                )
+            except Exception:
+                # Fail-closed: roll back local lease if Edge rejects (409 conflict / unreachable)
+                gate.release_lease()
+                raise
         for other_id, other_gate in ctx.gates.items():
             if other_id != robot_id and other_gate.snapshot().lease_active:
                 ctx.stop_robot(other_id, "robot_switch")
@@ -727,15 +779,19 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     def release_lease(robot_id: str) -> dict[str, Any]:
         conn, gate = ctx.get_robot(robot_id)
         conn.safe_stop("lease_released")
+        if isinstance(conn, EdgeConnector):
+            conn.revoke_edge_lease()
         ctx.runner.abort_robot_jobs(robot_id, "lease_released")
         auth = gate.release_lease()
         return {"authority": auth.model_dump()}
 
     @app.post("/api/robots/{robot_id}/lease/heartbeat")
     def lease_heartbeat(robot_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-        _, gate = ctx.get_robot(robot_id)
+        conn, gate = ctx.get_robot(robot_id)
         lease_id = (body or {}).get("lease_id")
         auth = gate.heartbeat(lease_id=lease_id)
+        if isinstance(conn, EdgeConnector) and conn._resolved_mode == "motrix_edge" and auth.lease_active:
+            conn.renew_edge_lease_if_needed()
         return {"authority": auth.model_dump()}
 
     @app.post("/api/robots/{robot_id}/estop")
@@ -750,12 +806,17 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             peer_gate = ctx.gates.get(peer_id)
             if peer_gate is not None:
                 peer_gate.trigger_estop(source=payload.source, reason=f"coupled_from:{robot_id}:{payload.reason}")
+        remote_confirmed = (
+            bool(conn.last_remote_stop_confirmed)
+            if isinstance(conn, EdgeConnector)
+            else conn.descriptor.connector_type in ("r1pro", "ros2_bridge")
+        )
         return {
             "accepted": True,
             "bypass_lease": True,
             "coupled_peers_stopped": coupled,
             "scope": "local_mock" if conn.descriptor.connector_type == "mock" else "forwarded_safe_stop",
-            "remote_stop_confirmed": conn.descriptor.connector_type in ("r1pro", "edge", "ros2_bridge"),
+            "remote_stop_confirmed": remote_confirmed,
             "authority": auth.model_dump(),
         }
 
@@ -1453,6 +1514,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         }
         stop_vla = {
             "stop_infer",
+            "rollout_stop",
             "mcap_eval_stop",
             "mcap_eval_execute_stop",
             "capture_cancel",

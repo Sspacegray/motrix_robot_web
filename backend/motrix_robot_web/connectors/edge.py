@@ -1,21 +1,30 @@
 """Production Edge Connector targeting BOTH `motrix-edge` /v1 and direct `r1pro_edge_bridge` (:8090).
 
 Supports two wire profiles:
-  1. `motrix_edge` (default):
-     - GET  {base_url}/v1/health & /v1/preview
-     - POST {base_url}/v1/leases
-     - POST {base_url}/v1/commands (robot/execute, robot/estop)
-     - GET/POST {base_url}/v1/captures & /v1/infers
+  1. `motrix_edge` (default — aligned 1:1 with `motrix-loop/motrix-edge` FastAPI /v1):
+     - GET  {base_url}/v1/health              ({"status": "ok", "identity": {...}, "robot": {...}, "adapters": {...}})
+     - GET  {base_url}/v1/adapters/current    ({"enabled_arms", "enabled_cameras", "action_dim", "home_qpos"})
+     - GET  {base_url}/v1/leases              (read-only lease status mirror)
+     - POST {base_url}/v1/leases              (Console-authoritative LeaseInstallRequest)
+     - POST {base_url}/v1/leases/{id}:renew   (LeaseRenewRequest with strictly increasing lease_version)
+     - POST {base_url}/v1/leases/{id}:revoke  (revoke Edge lease mirror)
+     - GET  {base_url}/v1/preview             (requires X-Lease-Id; returns nested observation.{qpos,action,pose,images,arms})
+     - POST {base_url}/v1/commands            (CommandRequest: command_id, lease_id, capability, params)
+     - GET/POST/DELETE {base_url}/v1/infers*  (session enter, connect/warmup, rollout, rollout/stop, prompt, rtc, config, exit)
+     - GET/POST/DELETE {base_url}/v1/captures* (session enter, precheck, sync, exit)
+     - POST {base_url}/v1/webrtc/offer        (requires X-Lease-Id; WebRTC SDP camera stream negotiation)
   2. `r1pro_edge_bridge` (matches warehouse-robot commit ee2674ad):
      - POST {base_url}/v1/discover & GET /v1/health & GET /v1/cameras
      - POST {base_url}/v1/execute (action, layout="joint+gripper", arms)
      - POST {base_url}/v1/safe_stop & /v1/reset
      - POST {base_url}/v1/capture/{sync,start,end,cancel} & GET /v1/capture/status
 
-Strict safety boundaries:
+Strict safety & stability invariants:
   - Never owns CAN/ROS drivers directly.
+  - Bypasses system HTTP proxies (`trust_env=False`) so local/LAN Edge endpoints are never hijacked.
   - Defaults to `readonly_only=True` until explicitly unlocked.
-  - `safe_stop()` ALWAYS bypasses Lease and forwards immediately (plus triggers any coupled chassis nav stop).
+  - Console Lease <-> Edge Lease mirror kept strictly synchronized; external revocation/expiry immediately drops local authority.
+  - `safe_stop()` ALWAYS forwards immediately and reports `last_remote_stop_confirmed` honestly (never fakes confirmation).
 """
 
 from __future__ import annotations
@@ -23,12 +32,15 @@ from __future__ import annotations
 import asyncio
 import html
 import math
+import threading
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 import httpx
 
-from ..safety import SafetyError, utc_iso
+from ..safety import SafetyError
 from ..schemas import (
     BatteryState,
     InterlockItem,
@@ -41,6 +53,9 @@ from ..schemas import (
 from .base import RobotConnector
 from .r1pro import is_allowed_bridge_url
 
+BEIJING_TZ = timezone(timedelta(hours=8))
+DEFAULT_EDGE_LEASE_TTL_S = 15.0
+
 
 def _finite(val: Any, default: float = 0.0) -> float:
     try:
@@ -48,6 +63,28 @@ def _finite(val: Any, default: float = 0.0) -> float:
         return f if math.isfinite(f) else default
     except (TypeError, ValueError):
         return default
+
+
+def _beijing_expires_iso(ttl_s: float) -> str:
+    return (datetime.now(BEIJING_TZ) + timedelta(seconds=max(3.0, float(ttl_s)))).isoformat()
+
+
+def _extract_edge_id(health: dict[str, Any]) -> str:
+    ident = health.get("identity")
+    if isinstance(ident, dict):
+        for key in ("X-Edge-Id", "x-edge-id", "X-Motrix-Edge-Id", "x-motrix-edge-id", "edge_id", "id"):
+            val = ident.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return "motrix-edge"
+
+
+def _is_motrix_edge_health(health: dict[str, Any]) -> bool:
+    if not isinstance(health, dict):
+        return False
+    if "status" in health and ("adapters" in health or "identity" in health or "version" in health):
+        return True
+    return False
 
 
 async def probe_edge_bridge(base_url: str, timeout_s: float = 2.5) -> dict[str, Any]:
@@ -58,35 +95,81 @@ async def probe_edge_bridge(base_url: str, timeout_s: float = 2.5) -> dict[str, 
     url = base_url.rstrip("/")
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout_s) as client:
+        async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
             h_resp = await client.get(f"{url}/v1/health")
             latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
             if h_resp.status_code != 200:
                 return {"ok": False, "base_url": url, "latency_ms": latency_ms, "error": f"HTTP {h_resp.status_code}"}
             health = h_resp.json()
-            # Try r1pro_edge_bridge /v1/discover (read-only metadata)
+
             detected_mode = "motrix_edge"
             robot_meta: dict[str, Any] = {}
-            try:
-                d_resp = await client.post(f"{url}/v1/discover", json={})
-                if d_resp.status_code == 200:
-                    d_data = d_resp.json()
-                    if isinstance(d_data.get("robot"), dict):
-                        detected_mode = "r1pro_edge_bridge"
-                        robot_meta = d_data["robot"]
-            except Exception:
-                pass
+            adapter_current: dict[str, Any] = {}
+            policies: list[dict[str, Any]] = []
+            arms_list: list[str] = []
+            edge_id = _extract_edge_id(health)
+
+            if _is_motrix_edge_health(health):
+                detected_mode = "motrix_edge"
+                if isinstance(health.get("robot"), dict) and (health["robot"].get("name") or health["robot"].get("type")):
+                    robot_meta = dict(health["robot"])
+                adapters_obj = health.get("adapters")
+                if isinstance(adapters_obj, dict) and isinstance(adapters_obj.get("policies"), list):
+                    policies = [p for p in adapters_obj["policies"] if isinstance(p, dict)]
+                try:
+                    cur_resp = await client.get(f"{url}/v1/adapters/current")
+                    if cur_resp.status_code == 200 and isinstance(cur_resp.json(), dict):
+                        adapter_current = cur_resp.json()
+                except Exception:
+                    pass
+                ready = str(health.get("status", "")).lower() == "ok" and bool(robot_meta or adapter_current)
+                enabled_blk = adapter_current.get("enabled") if isinstance(adapter_current.get("enabled"), dict) else {}
+                arms_raw = enabled_blk.get("arms") if "arms" in enabled_blk else adapter_current.get("enabled_arms")
+                if isinstance(arms_raw, dict):
+                    arms_list = [str(k) for k, v in arms_raw.items() if v]
+                elif isinstance(arms_raw, list):
+                    arms_list = [str(a) for a in arms_raw]
+                else:
+                    arms_list = []
+                detail = (
+                    f"robot={robot_meta.get('name') or 'unbound'}, arms={arms_list}"
+                    if (robot_meta or adapter_current)
+                    else "Edge 在线，等待绑定机器人 Adapter"
+                )
+            else:
+                try:
+                    d_resp = await client.post(f"{url}/v1/discover", json={})
+                    if d_resp.status_code == 200:
+                        d_data = d_resp.json()
+                        if isinstance(d_data.get("robot"), dict):
+                            detected_mode = "r1pro_edge_bridge"
+                            robot_meta = d_data["robot"]
+                except Exception:
+                    pass
+                ready = bool(health.get("ok", False))
+                detail = str(health.get("detail") or "")
+
+            adims = adapter_current.get("action_dims")
+            total_action_dim = adapter_current.get("action_dim")
+            if isinstance(adims, dict) and isinstance(adims.get("joint"), int):
+                total_action_dim = int(adims["joint"]) + int(adims.get("gripper") or 0)
             return {
                 "ok": True,
                 "base_url": url,
                 "latency_ms": latency_ms,
                 "edge_mode": detected_mode,
-                "ready": bool(health.get("ok", False)),
+                "edge_id": edge_id,
+                "version": str(health.get("version") or ""),
+                "ready": ready,
                 "safe_stopped": bool(health.get("safe_stopped", False)),
                 "control_hz": health.get("control_hz"),
-                "detail": str(health.get("detail") or ""),
+                "detail": detail,
                 "robot": robot_meta,
-                "message": f"已连通 {detected_mode} ({latency_ms} ms，ready={bool(health.get('ok', False))})",
+                "adapter_current": adapter_current,
+                "enabled_arms": arms_list,
+                "action_dim": total_action_dim,
+                "policies": policies,
+                "message": f"已连通 {detected_mode} ({latency_ms} ms，ready={ready}{f'，{detail}' if detail else ''})",
             }
     except Exception as exc:
         return {"ok": False, "base_url": url, "error": f"无法连接 {url}: {exc}"}
@@ -101,11 +184,13 @@ class EdgeConnector(RobotConnector):
         base_url: str,
         edge_mode: str = "auto",
         poll_hz: float = 5.0,
+        lease_ttl_s: float = DEFAULT_EDGE_LEASE_TTL_S,
     ) -> None:
         self.base_url = str(base_url or "").rstrip("/")
         self.edge_mode = edge_mode if edge_mode in ("auto", "motrix_edge", "r1pro_edge_bridge") else "auto"
         self._resolved_mode = "motrix_edge" if self.edge_mode == "auto" else self.edge_mode
         self.poll_hz = max(0.5, min(20.0, float(poll_hz)))
+        self.lease_ttl_s = max(6.0, min(120.0, float(lease_ttl_s)))
         url_ok, url_err = is_allowed_bridge_url(self.base_url)
         effective_readonly = bool(descriptor.readonly_only) or not url_ok
         self.descriptor = descriptor.model_copy(
@@ -117,21 +202,54 @@ class EdgeConnector(RobotConnector):
             }
         )
 
+        self._lock = threading.RLock()
         self._connected = False
         self._ready = False
         self._safe_stopped = False
+        self._node_state = "UNKNOWN"
+        self._edge_id = "motrix-edge"
+        self._edge_version = ""
         self._health_detail = ""
         self._last_ok_ts = 0.0
+        self._last_preview_ts = 0.0
         self._last_error = "" if url_ok else url_err
+        self._consecutive_errors = 0
+        self._reconnect_count = 0
         self.last_local_stop_reason = ""
+        self.last_remote_stop_confirmed = False
+
+        # Edge lease mirror state (Console-authoritative)
         self._edge_lease_id = ""
+        self._edge_lease_version = 0
+        self._edge_lease_holder = ""
+        self._edge_lease_expires_mono = 0.0
+        self._last_renew_mono = 0.0
+        self._remote_lease_status: dict[str, Any] = {}
+
+        # Adapter / session runtime metadata
         self._discover_meta: dict[str, Any] = {}
+        self._adapter_current: dict[str, Any] = {}
+        self._enabled_arms: list[str] = list(descriptor.arms_scope or [])
+        self._enabled_cameras: list[str] = [c.key for c in descriptor.cameras]
+        self._action_dim: int = len(descriptor.joints)
+        self._policies_catalog: list[dict[str, Any]] = []
+        self._infer_snapshot: dict[str, Any] = {}
+        self._capture_snapshot: dict[str, Any] = {}
         self._capture_running = False
+        self._preview_images: list[str] = []
+        self._ee_pose_raw: list[float] = []
+
         self._positions: dict[str, float] = {j.name: j.default for j in self.descriptor.joints}
         self._targets: dict[str, float] = dict(self._positions)
         self._coupled_stop_hook: Callable[[str], None] | None = None
+        self._on_lease_lost_hook: Callable[[str], None] | None = None
 
-        self._http = httpx.Client(timeout=httpx.Timeout(connect=1.5, read=3.0, write=2.0, pool=1.5))
+        limits = httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=30.0)
+        self._http = httpx.Client(
+            timeout=httpx.Timeout(connect=1.5, read=4.0, write=2.5, pool=1.5),
+            limits=limits,
+            trust_env=False,
+        )
         self._task: asyncio.Task[Any] | None = None
         self._stop_event: asyncio.Event | None = None
 
@@ -139,7 +257,11 @@ class EdgeConnector(RobotConnector):
         """Register coupled chassis/nav stop hook so Edge E-Stop / safe_stop halts the mobile base too."""
         self._coupled_stop_hook = hook
 
-    # ---- Async Background Poller ----
+    def set_on_lease_lost_hook(self, hook: Callable[[str], None] | None) -> None:
+        """Register callback invoked when remote Edge reports our lease expired/revoked/missing."""
+        self._on_lease_lost_hook = hook
+
+    # ---- Async Background Poller (with bounded exponential backoff + lease auto-renew) ----
 
     def start_background(self) -> None:
         if not self.base_url:
@@ -163,7 +285,13 @@ class EdgeConnector(RobotConnector):
             except asyncio.CancelledError:
                 pass
             self._task = None
-        self._connected = False
+        try:
+            if self._resolved_mode == "motrix_edge" and self._edge_lease_id:
+                self.revoke_edge_lease()
+        except Exception:
+            pass
+        with self._lock:
+            self._connected = False
         try:
             self._http.close()
         except Exception:
@@ -172,133 +300,478 @@ class EdgeConnector(RobotConnector):
     async def _poll_loop(self) -> None:
         ok, err = is_allowed_bridge_url(self.base_url)
         if not ok:
-            self._last_error = err
+            with self._lock:
+                self._last_error = err
             return
         assert self._stop_event is not None
         period = 1.0 / self.poll_hz
-        async with httpx.AsyncClient(timeout=httpx.Timeout(connect=1.5, read=2.5, write=2.0, pool=1.5)) as client:
+        limits = httpx.Limits(max_keepalive_connections=6, max_connections=12, keepalive_expiry=30.0)
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=1.5, read=3.0, write=2.0, pool=1.5),
+            limits=limits,
+            trust_env=False,
+        ) as client:
             while not self._stop_event.is_set():
+                was_connected = self._connected
                 try:
                     await self._poll_once_async(client)
+                    if not was_connected and self._connected and self._consecutive_errors > 0:
+                        with self._lock:
+                            self._reconnect_count += 1
+                    with self._lock:
+                        self._consecutive_errors = 0
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
-                    self._connected = False
-                    self._last_error = str(exc)
+                    with self._lock:
+                        self._connected = False
+                        self._consecutive_errors += 1
+                        self._last_error = str(exc)
+                if self._connected:
+                    wait_s = period
+                else:
+                    # Bounded exponential backoff: 0.5s -> 1.0s -> 2.0s max
+                    wait_s = min(2.0, 0.5 * (2 ** min(2, max(0, self._consecutive_errors - 1))))
                 try:
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=period if self._connected else 1.5)
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
                 except asyncio.TimeoutError:
                     pass
 
     async def _poll_once_async(self, client: httpx.AsyncClient) -> None:
         h_resp = await client.get(f"{self.base_url}/v1/health")
         if h_resp.status_code != 200:
-            self._connected = False
-            self._last_error = f"HTTP {h_resp.status_code}"
+            with self._lock:
+                self._connected = False
+                self._last_error = f"HTTP {h_resp.status_code}"
             return
         health = h_resp.json()
         self._ingest_health(health)
-        if self.edge_mode == "auto" and not self._discover_meta:
+
+        if self.edge_mode == "auto" and not self._discover_meta and not _is_motrix_edge_health(health):
             try:
                 d_resp = await client.post(f"{self.base_url}/v1/discover", json={})
                 if d_resp.status_code == 200 and isinstance(d_resp.json().get("robot"), dict):
-                    self._resolved_mode = "r1pro_edge_bridge"
-                    self._discover_meta = d_resp.json()["robot"]
+                    with self._lock:
+                        self._resolved_mode = "r1pro_edge_bridge"
+                        self._discover_meta = d_resp.json()["robot"]
             except Exception:
                 pass
+
         if self._resolved_mode == "motrix_edge":
+            # 1. Read-only adapter capabilities & session snapshots (no lease needed)
             try:
-                p_resp = await client.get(f"{self.base_url}/v1/preview")
-                if p_resp.status_code == 200:
-                    self._ingest_preview(p_resp.json())
+                c_resp = await client.get(f"{self.base_url}/v1/adapters/current")
+                if c_resp.status_code == 200 and isinstance(c_resp.json(), dict):
+                    self._ingest_adapter_current(c_resp.json())
             except Exception:
                 pass
+            try:
+                l_resp = await client.get(f"{self.base_url}/v1/leases")
+                if l_resp.status_code == 200 and isinstance(l_resp.json(), dict):
+                    with self._lock:
+                        self._remote_lease_status = l_resp.json()
+            except Exception:
+                pass
+            try:
+                inf_resp = await client.get(f"{self.base_url}/v1/infers")
+                if inf_resp.status_code == 200 and isinstance(inf_resp.json(), dict):
+                    self._ingest_infer_snapshot(inf_resp.json())
+            except Exception:
+                pass
+            try:
+                cap_resp = await client.get(f"{self.base_url}/v1/captures")
+                if cap_resp.status_code == 200 and isinstance(cap_resp.json(), dict):
+                    self._ingest_capture_snapshot(cap_resp.json())
+            except Exception:
+                pass
+
+            # 2. If holding an Edge lease, auto-renew before TTL expiry and pull /v1/preview
+            lease_id = self._edge_lease_id
+            if lease_id:
+                now = time.monotonic()
+                if self._edge_lease_expires_mono > 0 and (self._edge_lease_expires_mono - now) < (self.lease_ttl_s * 0.55):
+                    await self._renew_edge_lease_async(client)
+                    lease_id = self._edge_lease_id
+            if lease_id:
+                try:
+                    p_resp = await client.get(
+                        f"{self.base_url}/v1/preview",
+                        headers={"X-Lease-Id": lease_id},
+                    )
+                    if p_resp.status_code == 200 and isinstance(p_resp.json(), dict):
+                        self._ingest_preview(p_resp.json())
+                    elif p_resp.status_code in (403, 409, 410):
+                        self._handle_remote_lease_lost(f"preview_http_{p_resp.status_code}")
+                except Exception:
+                    pass
         else:
             try:
                 c_resp = await client.get(f"{self.base_url}/v1/capture/status")
-                if c_resp.status_code == 200:
-                    self._capture_running = bool(c_resp.json().get("running", False))
+                if c_resp.status_code == 200 and isinstance(c_resp.json(), dict):
+                    with self._lock:
+                        self._capture_running = bool(c_resp.json().get("running", False))
             except Exception:
                 pass
 
     def refresh_sync(self) -> bool:
-        """Synchronous single-shot health + discover/preview refresh."""
+        """Synchronous single-shot health + adapter/session/preview refresh."""
         ok, err = is_allowed_bridge_url(self.base_url)
         if not ok:
-            self._last_error = err
+            with self._lock:
+                self._last_error = err
             return False
         try:
             h_resp = self._http.get(f"{self.base_url}/v1/health")
             if h_resp.status_code != 200:
-                self._connected = False
-                self._last_error = f"HTTP {h_resp.status_code}"
+                with self._lock:
+                    self._connected = False
+                    self._last_error = f"HTTP {h_resp.status_code}"
                 return False
-            self._ingest_health(h_resp.json())
-            if self.edge_mode == "auto" and not self._discover_meta:
+            health = h_resp.json()
+            self._ingest_health(health)
+
+            if self.edge_mode == "auto" and not self._discover_meta and not _is_motrix_edge_health(health):
                 try:
                     d_resp = self._http.post(f"{self.base_url}/v1/discover", json={})
                     if d_resp.status_code == 200 and isinstance(d_resp.json().get("robot"), dict):
-                        self._resolved_mode = "r1pro_edge_bridge"
-                        self._discover_meta = d_resp.json()["robot"]
+                        with self._lock:
+                            self._resolved_mode = "r1pro_edge_bridge"
+                            self._discover_meta = d_resp.json()["robot"]
                 except Exception:
                     pass
+
             if self._resolved_mode == "motrix_edge":
                 try:
-                    p_resp = self._http.get(f"{self.base_url}/v1/preview")
-                    if p_resp.status_code == 200:
-                        self._ingest_preview(p_resp.json())
+                    c_resp = self._http.get(f"{self.base_url}/v1/adapters/current")
+                    if c_resp.status_code == 200 and isinstance(c_resp.json(), dict):
+                        self._ingest_adapter_current(c_resp.json())
                 except Exception:
                     pass
+                try:
+                    l_resp = self._http.get(f"{self.base_url}/v1/leases")
+                    if l_resp.status_code == 200 and isinstance(l_resp.json(), dict):
+                        with self._lock:
+                            self._remote_lease_status = l_resp.json()
+                except Exception:
+                    pass
+                try:
+                    inf_resp = self._http.get(f"{self.base_url}/v1/infers")
+                    if inf_resp.status_code == 200 and isinstance(inf_resp.json(), dict):
+                        self._ingest_infer_snapshot(inf_resp.json())
+                except Exception:
+                    pass
+                try:
+                    cap_resp = self._http.get(f"{self.base_url}/v1/captures")
+                    if cap_resp.status_code == 200 and isinstance(cap_resp.json(), dict):
+                        self._ingest_capture_snapshot(cap_resp.json())
+                except Exception:
+                    pass
+                lease_id = self._edge_lease_id
+                if lease_id:
+                    try:
+                        p_resp = self._http.get(
+                            f"{self.base_url}/v1/preview",
+                            headers={"X-Lease-Id": lease_id},
+                        )
+                        if p_resp.status_code == 200 and isinstance(p_resp.json(), dict):
+                            self._ingest_preview(p_resp.json())
+                        elif p_resp.status_code in (403, 409, 410):
+                            self._handle_remote_lease_lost(f"preview_http_{p_resp.status_code}")
+                    except Exception:
+                        pass
             else:
                 try:
                     c_resp = self._http.get(f"{self.base_url}/v1/capture/status")
-                    if c_resp.status_code == 200:
-                        self._capture_running = bool(c_resp.json().get("running", False))
+                    if c_resp.status_code == 200 and isinstance(c_resp.json(), dict):
+                        with self._lock:
+                            self._capture_running = bool(c_resp.json().get("running", False))
                 except Exception:
                     pass
             return True
         except Exception as exc:
-            self._connected = False
-            self._last_error = str(exc)
+            with self._lock:
+                self._connected = False
+                self._consecutive_errors += 1
+                self._last_error = str(exc)
             return False
 
+    # ---- Edge Lease Lifecycle (Console-Authoritative <-> Edge Mirror) ----
+
+    def install_edge_lease(
+        self,
+        lease_id: str,
+        holder_subject_id: str,
+        purpose: str = "control",
+        ttl_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Install Console-generated lease mirror on `motrix-edge` via POST /v1/leases."""
+        if self._resolved_mode == "auto":
+            self.refresh_sync()
+        if self._resolved_mode != "motrix_edge":
+            return {"status": "local_only", "mode": self._resolved_mode}
+        ttl = float(ttl_s or self.lease_ttl_s)
+        # Ensure we have edge_id from /v1/health before installing lease
+        if not self._connected:
+            self.refresh_sync()
+        payload = {
+            "lease_id": lease_id,
+            "edge_id": self._edge_id or "motrix-edge",
+            "holder_subject_id": holder_subject_id,
+            "purpose": purpose,
+            "state": "active",
+            "expires_at": _beijing_expires_iso(ttl),
+            "lease_version": 1,
+            "ttl": ttl,
+        }
+        res = self._post("/v1/leases", payload, include_lease_header=False)
+        now = time.monotonic()
+        with self._lock:
+            self._edge_lease_id = lease_id
+            self._edge_lease_version = 1
+            self._edge_lease_holder = holder_subject_id
+            self._edge_lease_expires_mono = now + ttl
+            self._last_renew_mono = now
+            self._remote_lease_status = dict(res)
+        # Immediately pull a fresh /v1/preview so 3D URDF & joint feedback populate on lease grant
+        try:
+            p_resp = self._http.get(f"{self.base_url}/v1/preview", headers={"X-Lease-Id": lease_id})
+            if p_resp.status_code == 200 and isinstance(p_resp.json(), dict):
+                self._ingest_preview(p_resp.json())
+        except Exception:
+            pass
+        return res
+
+    def renew_edge_lease_if_needed(self, force: bool = False) -> dict[str, Any] | None:
+        """Renew Edge lease mirror via POST /v1/leases/{id}:renew (rate-limited unless forced)."""
+        if self._resolved_mode != "motrix_edge":
+            return None
+        with self._lock:
+            lease_id = self._edge_lease_id
+            if not lease_id:
+                return None
+            now = time.monotonic()
+            if not force and (now - self._last_renew_mono) < 2.0 and (self._edge_lease_expires_mono - now) > 4.0:
+                return None
+            next_ver = self._edge_lease_version + 1
+        ttl = self.lease_ttl_s
+        try:
+            res = self._post(
+                f"/v1/leases/{lease_id}:renew",
+                {"lease_version": next_ver, "expires_at": _beijing_expires_iso(ttl)},
+                include_lease_header=False,
+            )
+        except SafetyError as exc:
+            if exc.status_code in (403, 404, 409, 410):
+                self._handle_remote_lease_lost(f"renew_rejected_{exc.status_code}:{exc.message}")
+            raise
+        now = time.monotonic()
+        with self._lock:
+            if self._edge_lease_id == lease_id:
+                self._edge_lease_version = next_ver
+                self._edge_lease_expires_mono = now + ttl
+                self._last_renew_mono = now
+        return res
+
+    async def _renew_edge_lease_async(self, client: httpx.AsyncClient) -> None:
+        with self._lock:
+            lease_id = self._edge_lease_id
+            if not lease_id:
+                return
+            next_ver = self._edge_lease_version + 1
+        ttl = self.lease_ttl_s
+        try:
+            resp = await client.post(
+                f"{self.base_url}/v1/leases/{lease_id}:renew",
+                json={"lease_version": next_ver, "expires_at": _beijing_expires_iso(ttl)},
+            )
+            if resp.status_code == 200:
+                now = time.monotonic()
+                with self._lock:
+                    if self._edge_lease_id == lease_id:
+                        self._edge_lease_version = next_ver
+                        self._edge_lease_expires_mono = now + ttl
+                        self._last_renew_mono = now
+            elif resp.status_code in (403, 404, 409, 410):
+                self._handle_remote_lease_lost(f"async_renew_http_{resp.status_code}")
+        except Exception:
+            pass
+
+    def revoke_edge_lease(self) -> dict[str, Any] | None:
+        """Revoke current Edge lease mirror cleanly via POST /v1/leases/{id}:revoke."""
+        with self._lock:
+            lease_id = self._edge_lease_id
+            self._edge_lease_id = ""
+            self._edge_lease_version = 0
+            self._edge_lease_holder = ""
+            self._edge_lease_expires_mono = 0.0
+        if self._resolved_mode != "motrix_edge" or not lease_id:
+            return None
+        try:
+            resp = self._http.post(f"{self.base_url}/v1/leases/{lease_id}:revoke", json={}, timeout=1.5)
+            return resp.json() if resp.status_code < 400 else {"status": "ignored", "http": resp.status_code}
+        except Exception:
+            return None
+
+    def _handle_remote_lease_lost(self, reason: str) -> None:
+        with self._lock:
+            had_lease = bool(self._edge_lease_id)
+            self._edge_lease_id = ""
+            self._edge_lease_version = 0
+            self._edge_lease_expires_mono = 0.0
+            self._last_error = f"edge_lease_lost:{reason}"
+        if had_lease and self._on_lease_lost_hook is not None:
+            try:
+                self._on_lease_lost_hook(reason)
+            except Exception:
+                pass
+
+    # ---- Telemetry Ingestion ----
+
     def _ingest_health(self, health: dict[str, Any]) -> None:
-        self._connected = True
-        self._last_ok_ts = time.monotonic()
-        self._last_error = ""
-        self._ready = bool(health.get("ok", True))
-        prev_stopped = self._safe_stopped
-        self._safe_stopped = bool(health.get("safe_stopped", False))
-        self._health_detail = str(health.get("detail") or "")
-        # Safety interlock: if upstream Edge enters safe_stopped, halt coupled chassis immediately!
-        if self._safe_stopped and not prev_stopped and self._coupled_stop_hook is not None:
+        trigger_coupled = False
+        with self._lock:
+            self._connected = True
+            self._last_ok_ts = time.monotonic()
+            self._last_error = ""
+            prev_stopped = self._safe_stopped
+            if _is_motrix_edge_health(health):
+                if self.edge_mode == "auto":
+                    self._resolved_mode = "motrix_edge"
+                self._edge_id = _extract_edge_id(health)
+                self._edge_version = str(health.get("version") or "")
+                robot = health.get("robot")
+                has_robot = isinstance(robot, dict) and bool(robot.get("name") or robot.get("type"))
+                if has_robot:
+                    self._discover_meta = dict(robot)
+                adapters_obj = health.get("adapters")
+                if isinstance(adapters_obj, dict) and isinstance(adapters_obj.get("policies"), list):
+                    self._policies_catalog = [p for p in adapters_obj["policies"] if isinstance(p, dict)]
+                status_ok = str(health.get("status", "")).lower() == "ok"
+                self._ready = status_ok and has_robot and self._node_state != "ERROR"
+                self._health_detail = (
+                    f"node={self._node_state} robot={robot.get('name')}" if has_robot else f"node={self._node_state} (等待绑定机器人 Adapter)"
+                )
+            else:
+                self._ready = bool(health.get("ok", True))
+                self._safe_stopped = bool(health.get("safe_stopped", False))
+                self._health_detail = str(health.get("detail") or "")
+            if self._safe_stopped and not prev_stopped:
+                trigger_coupled = True
+        if trigger_coupled and self._coupled_stop_hook is not None:
             try:
                 self._coupled_stop_hook("edge_safe_stopped")
             except Exception:
                 pass
 
-    def _ingest_preview(self, preview: dict[str, Any]) -> None:
-        qpos = preview.get("qpos") or preview.get("joint_positions")
-        if isinstance(qpos, dict):
-            for k, v in qpos.items():
-                if k in self._positions:
-                    self._positions[k] = round(_finite(v, self._positions[k]), 5)
-        elif isinstance(qpos, list):
-            ordered = self._edge_ordered_joint_names()
-            for idx, jname in enumerate(ordered):
-                if idx < len(qpos) and jname in self._positions:
-                    self._positions[jname] = round(_finite(qpos[idx], self._positions[jname]), 5)
+    def _ingest_adapter_current(self, cfg: dict[str, Any]) -> None:
+        with self._lock:
+            self._adapter_current = dict(cfg)
+            enabled_blk = cfg.get("enabled") if isinstance(cfg.get("enabled"), dict) else {}
+            arms = enabled_blk.get("arms") if "arms" in enabled_blk else cfg.get("enabled_arms")
+            if isinstance(arms, dict):
+                active_arms = [str(k) for k, v in arms.items() if v]
+                if active_arms:
+                    self._enabled_arms = active_arms
+            elif isinstance(arms, list) and arms:
+                self._enabled_arms = [str(a) for a in arms]
+            cams = enabled_blk.get("cameras") if "cameras" in enabled_blk else cfg.get("enabled_cameras")
+            if isinstance(cams, dict):
+                self._enabled_cameras = [str(k) for k, v in cams.items() if v]
+            elif isinstance(cams, list):
+                self._enabled_cameras = [str(c) for c in cams]
+            adims = cfg.get("action_dims")
+            if isinstance(adims, dict) and isinstance(adims.get("joint"), int) and adims["joint"] > 0:
+                self._action_dim = int(adims["joint"]) + int(adims.get("gripper") or 0)
+            elif isinstance(cfg.get("action_dim"), int) and cfg["action_dim"] > 0:
+                self._action_dim = int(cfg["action_dim"])
 
-    def _edge_ordered_joint_names(self) -> list[str]:
-        """Map Edge action/qpos layout to canonical robot joint names (R1 Pro 16D dual-arm+gripper or Piper 14D)."""
+    def _ingest_infer_snapshot(self, snap: dict[str, Any]) -> None:
+        trigger_coupled = False
+        with self._lock:
+            self._infer_snapshot = dict(snap)
+            ns = str(snap.get("node_state") or "").upper()
+            if ns:
+                prev_stopped = self._safe_stopped
+                self._node_state = ns
+                self._safe_stopped = ns == "ERROR"
+                if self._safe_stopped and not prev_stopped:
+                    trigger_coupled = True
+            cap_st = snap.get("capture_status")
+            if isinstance(cap_st, dict) and "running" in cap_st:
+                self._capture_running = bool(cap_st["running"])
+        if trigger_coupled and self._coupled_stop_hook is not None:
+            try:
+                self._coupled_stop_hook("edge_node_error")
+            except Exception:
+                pass
+
+    def _ingest_capture_snapshot(self, snap: dict[str, Any]) -> None:
+        with self._lock:
+            self._capture_snapshot = dict(snap)
+            ns = str(snap.get("node_state") or "").upper()
+            if ns:
+                self._node_state = ns
+                if ns == "ERROR":
+                    self._safe_stopped = True
+            cap_st = snap.get("capture_status")
+            if isinstance(cap_st, dict) and "running" in cap_st:
+                self._capture_running = bool(cap_st["running"])
+
+    def _ingest_preview(self, preview: dict[str, Any]) -> None:
+        obs_block = preview.get("observation") if isinstance(preview.get("observation"), dict) else preview
+        qpos = obs_block.get("qpos") or obs_block.get("joint_positions")
+        arms = obs_block.get("arms")
+        images = obs_block.get("images")
+        pose = obs_block.get("pose")
+        with self._lock:
+            self._last_preview_ts = time.monotonic()
+            if isinstance(arms, list) and arms:
+                self._enabled_arms = [str(a) for a in arms]
+            if isinstance(images, list):
+                self._preview_images = [str(i) for i in images]
+            elif isinstance(images, dict):
+                self._preview_images = [str(k) for k in images.keys()]
+            if isinstance(pose, list):
+                self._ee_pose_raw = [_finite(v, 0.0) for v in pose]
+            if isinstance(qpos, dict):
+                for k, v in qpos.items():
+                    if k in self._positions:
+                        self._positions[k] = round(_finite(v, self._positions[k]), 5)
+            elif isinstance(qpos, list) and qpos:
+                ordered = self._edge_ordered_joint_names(len(qpos))
+                for idx, jname in enumerate(ordered):
+                    if idx < len(qpos) and jname in self._positions:
+                        self._positions[jname] = round(_finite(qpos[idx], self._positions[jname]), 5)
+
+    def _edge_ordered_joint_names(self, expected_len: int | None = None) -> list[str]:
+        """Map Edge action/qpos layout to canonical robot joint names.
+
+        Supports:
+          - R1 Pro dual-arm 16D: left_arm_1..7, left_gripper, right_arm_1..7, right_gripper
+          - Piper Dual-Arm 14D: left_j1..6, left_gripper, right_j1..6, right_gripper
+          - Piper Single-Arm 7D (enabled_arms=['right'] or ['left']): <side>_j1..6, <side>_gripper
+        """
         names = [j.name for j in self.descriptor.joints]
         if "left_arm_7" in names and "right_arm_7" in names:
-            return [
-                *(f"left_arm_{i}" for i in range(1, 8)),
-                "left_gripper",
-                *(f"right_arm_{i}" for i in range(1, 8)),
-                "right_gripper",
-            ]
+            left_seq = [*(f"left_arm_{i}" for i in range(1, 8)), "left_gripper"]
+            right_seq = [*(f"right_arm_{i}" for i in range(1, 8)), "right_gripper"]
+            if self._enabled_arms == ["left"] or expected_len == 8:
+                return left_seq if self._enabled_arms != ["right"] else right_seq
+            if self._enabled_arms == ["right"]:
+                return right_seq
+            return left_seq + right_seq
+
+        if "left_j6" in names and "right_j6" in names:
+            left_seq = [*(f"left_j{i}" for i in range(1, 7)), "left_gripper"]
+            right_seq = [*(f"right_j{i}" for i in range(1, 7)), "right_gripper"]
+            if self._enabled_arms == ["right"]:
+                return right_seq
+            if self._enabled_arms == ["left"]:
+                return left_seq
+            if expected_len == 7:
+                return right_seq if self._enabled_arms == ["right"] else left_seq
+            return left_seq + right_seq
+
         return names
 
     def _require_writable(self, op_name: str) -> None:
@@ -309,28 +782,126 @@ class EdgeConnector(RobotConnector):
                 f"EdgeConnector '{self.descriptor.id}' 当前处于只读保护模式 (readonly_only=True)，禁止执行 {op_name}。",
             )
 
-    def _post(self, path: str, payload: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        include_lease_header: bool = True,
+    ) -> dict[str, Any]:
         ok, err = is_allowed_bridge_url(self.base_url)
         if not ok:
             raise SafetyError(400, "edge_url_blocked", err)
         req_headers = {"Content-Type": "application/json", **(headers or {})}
-        if self._edge_lease_id:
+        if include_lease_header and self._edge_lease_id:
             req_headers.setdefault("X-Lease-Id", self._edge_lease_id)
         try:
-            resp = self._http.post(f"{self.base_url}{path}", json=payload or {}, headers=req_headers)
+            resp = self._http.request(
+                method,
+                f"{self.base_url}{path}",
+                json=payload if method in ("POST", "PUT", "PATCH") else None,
+                params=params,
+                headers=req_headers,
+            )
         except Exception as exc:
             raise SafetyError(502, "edge_unreachable", f"无法请求 {self.base_url}{path}: {exc}") from exc
         try:
             body = resp.json()
         except Exception:
-            body = {"detail": resp.text[:200]}
+            body = {"detail": resp.text[:240]}
         if resp.status_code >= 400:
+            code = "edge_rejected"
+            if resp.status_code == 409:
+                code = "edge_conflict"
+            elif resp.status_code == 410:
+                code = "edge_lease_expired"
             raise SafetyError(
-                resp.status_code if resp.status_code in (400, 403, 409, 422, 503) else 502,
-                "edge_rejected",
-                str(body.get("detail") or body.get("message") or f"HTTP {resp.status_code}"),
+                resp.status_code if resp.status_code in (400, 403, 404, 409, 410, 422, 501, 503) else 502,
+                code,
+                str(body.get("detail") or body.get("error") or body.get("message") or f"HTTP {resp.status_code}"),
             )
-        return body
+        return body if isinstance(body, dict) else {"result": body}
+
+    def _post(
+        self,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        include_lease_header: bool = True,
+    ) -> dict[str, Any]:
+        return self._request("POST", path, payload=payload or {}, headers=headers, include_lease_header=include_lease_header)
+
+    def _send_edge_command(self, capability: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Submit canonical `motrix-edge` CommandRequest to POST /v1/commands and check receipt status."""
+        req_body = {
+            "command_id": f"cmd-{uuid.uuid4().hex[:12]}",
+            "lease_id": self._edge_lease_id or None,
+            "capability": capability,
+            "params": params or {},
+        }
+        res = self._post("/v1/commands", req_body, include_lease_header=True)
+        status = str(res.get("status") or "").lower()
+        if status in ("rejected", "error"):
+            err_msg = str(res.get("error") or f"Edge 命令 {capability} 被拒绝")
+            err_code = str(res.get("code") or "edge_command_rejected")
+            http_status = 400 if status == "rejected" else 502
+            raise SafetyError(http_status, err_code, err_msg)
+        return res
+
+    def get_edge_status(self) -> dict[str, Any]:
+        """Detailed Edge runtime diagnostics for /api/robots/{id}/edge/status."""
+        with self._lock:
+            now = time.monotonic()
+            age_ms = round(max(0.0, now - self._last_ok_ts) * 1000.0, 1) if self._last_ok_ts > 0 else 9999.0
+            lease_rem_s = round(max(0.0, self._edge_lease_expires_mono - now), 2) if self._edge_lease_id else 0.0
+            return {
+                "robot_id": self.descriptor.id,
+                "base_url": self.base_url,
+                "edge_mode": self._resolved_mode,
+                "edge_id": self._edge_id,
+                "edge_version": self._edge_version,
+                "connected": self._connected and age_ms < 4000.0,
+                "ready": self._ready,
+                "node_state": self._node_state,
+                "safe_stopped": self._safe_stopped,
+                "health_detail": self._health_detail,
+                "feedback_age_ms": age_ms,
+                "consecutive_errors": self._consecutive_errors,
+                "reconnect_count": self._reconnect_count,
+                "last_error": self._last_error,
+                "edge_lease": {
+                    "active": bool(self._edge_lease_id),
+                    "lease_id": self._edge_lease_id,
+                    "lease_version": self._edge_lease_version,
+                    "holder": self._edge_lease_holder,
+                    "remaining_s": lease_rem_s,
+                    "remote_status": dict(self._remote_lease_status),
+                },
+                "adapter": dict(self._discover_meta),
+                "adapter_current": dict(self._adapter_current),
+                "enabled_arms": list(self._enabled_arms),
+                "enabled_cameras": list(self._enabled_cameras),
+                "action_dim": self._action_dim,
+                "preview_images": list(self._preview_images),
+                "ee_pose_raw": list(self._ee_pose_raw),
+                "policies_catalog": list(self._policies_catalog),
+                "infer_snapshot": dict(self._infer_snapshot),
+                "capture_snapshot": dict(self._capture_snapshot),
+                "last_remote_stop_confirmed": self.last_remote_stop_confirmed,
+            }
+
+    def webrtc_offer(self, sdp: str, sdp_type: str = "offer") -> dict[str, Any]:
+        """Forward WebRTC SDP offer to `motrix-edge` POST /v1/webrtc/offer (requires active Edge lease)."""
+        if self._resolved_mode != "motrix_edge":
+            raise SafetyError(501, "edge_webrtc_unsupported", f"当前模式 {self._resolved_mode} 不支持 /v1/webrtc/offer。")
+        if not self._edge_lease_id:
+            raise SafetyError(409, "edge_lease_required", "WebRTC 推流需要有效的 Edge 租约，请先申请控制权。")
+        res = self._post("/v1/webrtc/offer", {"sdp": sdp, "type": sdp_type}, include_lease_header=True)
+        with self._lock:
+            cams = list(self._preview_images or self._enabled_cameras)
+        return {**res, "cameras": cams}
 
     # ---- RobotConnector Interface ----
 
@@ -338,8 +909,26 @@ class EdgeConnector(RobotConnector):
         return None
 
     def get_observation(self) -> ObservationSnapshot:
-        age = round(max(0.0, time.monotonic() - self._last_ok_ts), 3) if self._last_ok_ts > 0 else 999.0
-        fresh = self._connected and age < 4.0
+        with self._lock:
+            now = time.monotonic()
+            age = round(max(0.0, now - self._last_ok_ts), 3) if self._last_ok_ts > 0 else 999.0
+            fresh = self._connected and age < 4.0
+            safe_stopped = self._safe_stopped
+            ready = self._ready
+            node_state = self._node_state
+            detail = self._health_detail
+            last_error = self._last_error
+            positions = dict(self._positions)
+            targets = dict(self._targets)
+            infer_snap = dict(self._infer_snapshot)
+            cap_running = self._capture_running
+            preview_images = list(self._preview_images)
+            enabled_arms = list(self._enabled_arms)
+            action_dim = self._action_dim
+            policies_cat = list(self._policies_catalog)
+            edge_lease_id = self._edge_lease_id
+            resolved_mode = self._resolved_mode
+
         interlocks: list[InterlockItem] = []
         if not fresh:
             interlocks.append(
@@ -347,27 +936,44 @@ class EdgeConnector(RobotConnector):
                     code="edge_disconnected",
                     label="Edge 通信链路",
                     severity="block",
-                    detail=f"Edge ({self._resolved_mode}) 未连接 ({self._last_error or f'age={age:.1f}s'})",
+                    detail=f"Edge ({resolved_mode}) 未连接 ({last_error or f'age={age:.1f}s'})",
                 )
             )
-        elif self._safe_stopped:
+        elif safe_stopped:
             interlocks.append(
                 InterlockItem(
                     code="edge_safe_stopped",
                     label="Edge 安全锁止",
                     severity="block",
-                    detail="Edge Robot Server 已处于 safe_stop 锁止态，需显式 reset 解除。",
+                    detail=f"Edge 处于锁止/ERROR 态 (node_state={node_state})，需排查现场并显式 reset 解除。",
                 )
             )
-        elif not self._ready:
+        elif not ready:
             interlocks.append(
                 InterlockItem(
                     code="edge_not_ready",
                     label="Edge 就绪检查",
                     severity="warn",
-                    detail=self._health_detail or "Edge 等待传感器/相机就绪",
+                    detail=detail or "Edge 等待机器人 Adapter / 传感器就绪",
                 )
             )
+
+        infer_running = bool(infer_snap.get("continuous", False) or infer_snap.get("state") == "RUNNING")
+        active_policy = str(infer_snap.get("policy") or "")
+        prompt_text = str(infer_snap.get("prompt") or "")
+        available_ckpts = [
+            {
+                "id": str(p.get("type") or ""),
+                "name": str(p.get("class") or p.get("type") or ""),
+                "family": str(p.get("type") or "openpi"),
+                "action_dim": action_dim,
+                "path": f"edge://{self._edge_id}/policy/{p.get('type')}",
+                "compatible": True,
+                "note": f"Edge policy adapter ({p.get('module') or ''})",
+            }
+            for p in policies_cat
+            if p.get("type")
+        ]
 
         return ObservationSnapshot(
             robot_id=self.descriptor.id,
@@ -377,71 +983,91 @@ class EdgeConnector(RobotConnector):
             telemetry_source="edge" if fresh else "unavailable",
             feedback_age_ms=round(age * 1000.0, 1) if self._last_ok_ts > 0 else 9999.0,
             measured_hz=self.poll_hz if fresh else 0.0,
-            joint_positions=dict(self._positions) if fresh else {},
-            joint_targets=dict(self._targets) if fresh else {},
-            joint_velocities={k: 0.0 for k in self._positions} if fresh else {},
-            joint_efforts={k: 0.0 for k in self._positions} if fresh else {},
+            joint_positions=positions if fresh else {},
+            joint_targets=targets if fresh else {},
+            joint_velocities={k: 0.0 for k in positions} if fresh else {},
+            joint_efforts={k: 0.0 for k in positions} if fresh else {},
             battery=BatteryState(percentage=0.0, voltage_v=0.0, current_a=0.0, source="edge"),
             navigation=NavigationState(supported=False, mode="MANUAL", navigation_ready=False),
             perception=PerceptionState(
-                logs=[f"[edge:{self._resolved_mode}] ready={self._ready}, safe_stopped={self._safe_stopped}"]
+                logs=[
+                    f"[edge:{resolved_mode}] node={node_state} ready={ready} safe_stopped={safe_stopped} "
+                    f"arms={enabled_arms} dim={action_dim} lease={'on' if edge_lease_id else 'off'} cams={preview_images}"
+                ]
             ),
             policy=PolicyState(
-                connected=fresh,
+                connected=fresh and (bool(infer_snap.get("connected", False)) or ready),
                 endpoint=self.base_url,
-                infer_running=False,
-                task_intent="capturing" if self._capture_running else (self._health_detail or "edge_ready"),
+                active_checkpoint=active_policy,
+                available_checkpoints=available_ckpts,
+                infer_running=infer_running,
+                task_intent=prompt_text or ("capturing" if cap_running else (detail or "edge_ready")),
             ),
             interlocks=interlocks,
             topics=[
-                {"name": f"edge/{self._resolved_mode}", "hz": self.poll_hz if fresh else 0.0, "status": "ok" if fresh else "offline"},
+                {"name": f"edge/{resolved_mode}/health", "hz": self.poll_hz if fresh else 0.0, "status": "ok" if fresh else "offline"},
+                {"name": f"edge/{resolved_mode}/preview", "hz": self.poll_hz if (fresh and edge_lease_id) else 0.0, "status": "ok" if (fresh and edge_lease_id) else "idle"},
             ],
         )
 
     def get_camera_svg(self, stream_key: str) -> str:
         safe_key = html.escape(str(stream_key), quote=True)
+        state_line = f"node={self._node_state} · lease={'active' if self._edge_lease_id else 'none'}"
         return (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">'
             f'<rect width="640" height="360" fill="#0f172a"/>'
-            f'<text x="320" y="160" text-anchor="middle" fill="#38bdf8" font-family="monospace" font-size="18">'
+            f'<text x="320" y="150" text-anchor="middle" fill="#38bdf8" font-family="monospace" font-size="18">'
             f'Edge Camera ({self._resolved_mode}): {safe_key}</text>'
-            f'<text x="320" y="195" text-anchor="middle" fill="#94a3b8" font-family="sans-serif" font-size="13">'
-            f'在线视觉由 motrix-edge WebRTC / SHM 提供</text>'
+            f'<text x="320" y="185" text-anchor="middle" fill="#cbd5e1" font-family="monospace" font-size="13">'
+            f'{html.escape(state_line)}</text>'
+            f'<text x="320" y="215" text-anchor="middle" fill="#94a3b8" font-family="sans-serif" font-size="12">'
+            f'实时视频经 POST /api/robots/{html.escape(self.descriptor.id)}/edge/webrtc/offer 走 WebRTC 推流</text>'
             f'</svg>'
         )
 
     def send_joint_targets(self, targets: dict[str, float], duration_s: float = 1.2) -> dict[str, Any]:
         self._require_writable("send_joint_targets")
-        for k, v in targets.items():
-            fv = _finite(v, float("nan"))
-            if not math.isfinite(fv):
-                raise SafetyError(400, "invalid_number", f"关节 {k} 含非法数值 (NaN/Inf)")
-            if k in self._targets:
-                self._targets[k] = fv
+        with self._lock:
+            for k, v in targets.items():
+                fv = _finite(v, float("nan"))
+                if not math.isfinite(fv):
+                    raise SafetyError(400, "invalid_number", f"关节 {k} 含非法数值 (NaN/Inf)")
+                if k in self._targets:
+                    self._targets[k] = fv
+            ordered = self._edge_ordered_joint_names(self._action_dim if self._resolved_mode == "motrix_edge" else None)
+            vec = [round(float(self._targets.get(j, self._positions.get(j, 0.0))), 6) for j in ordered]
 
-        ordered = self._edge_ordered_joint_names()
-        vec = [round(float(self._targets.get(j, self._positions.get(j, 0.0))), 6) for j in ordered]
         if self._resolved_mode == "r1pro_edge_bridge":
-            # r1pro_edge_bridge ee2674ad expects 16D (7+1 per arm) with layout="joint+gripper"
             return self._post(
                 "/v1/execute",
                 {"action": vec, "layout": "joint+gripper", "arms": ["left", "right"]},
             )
-        return self._post(
-            "/v1/commands",
-            {"command": "robot/execute", "payload": {"action": vec, "layout": "joint+gripper", "duration_s": float(duration_s)}},
-        )
+        # Canonical motrix-edge POST /v1/commands: capability="robot/execute", params={"qpos": "v1,v2,..."}
+        qpos_str = ",".join(f"{v:.6f}" for v in vec)
+        return self._send_edge_command("robot/execute", {"qpos": qpos_str})
 
     def reset_safe_stop(self) -> dict[str, Any]:
-        """Explicitly clear r1pro_edge_bridge safe_stop latch (requires writable + lease)."""
+        """Explicitly clear Edge safe_stop / ERROR state (requires writable + lease)."""
         self._require_writable("reset_safe_stop")
         if self._resolved_mode == "r1pro_edge_bridge":
             res = self._post("/v1/reset", {})
-            self._safe_stopped = False
+            with self._lock:
+                self._safe_stopped = False
             return res
-        res = self._post("/v1/commands", {"command": "robot/reset", "payload": {}})
-        self._safe_stopped = False
-        return res
+        # On motrix-edge: ERROR state requires `node/reset` (ERROR -> IDLE), then `robot/reset` when READY
+        results: dict[str, Any] = {}
+        if self._node_state == "ERROR" or self._safe_stopped:
+            results["node_reset"] = self._send_edge_command("node/reset", {})
+        try:
+            results["robot_reset"] = self._send_edge_command("robot/reset", {})
+        except SafetyError as exc:
+            # If node just transitioned ERROR -> IDLE and is re-binding adapter, node_reset itself succeeded
+            if "node_reset" not in results:
+                raise
+            results["robot_reset_deferred"] = exc.message
+        with self._lock:
+            self._safe_stopped = False
+        return {"ok": True, **results}
 
     def send_ee_step(
         self, arm: str, dx: float, dy: float, dz: float, droll_deg: float, dpitch_deg: float, dyaw_deg: float
@@ -449,7 +1075,7 @@ class EdgeConnector(RobotConnector):
         raise SafetyError(501, "edge_ee_step_via_ik", "Edge 通道仅接收高层关节动作；请先经前端/URDF IK 解算后再下发 send_joint_targets。")
 
     def send_chassis_velocity(self, vx: float, vy: float, omega: float, duration_s: float = 0.4) -> dict[str, Any]:
-        raise SafetyError(501, "edge_no_chassis", "当前 Edge 协议 (r1pro_edge_bridge ee2674ad) 不含底盘通道，请走同域 ROS 2 导航连接器。")
+        raise SafetyError(501, "edge_no_chassis", "当前 Edge 协议不含底盘通道，请走同域 ROS 2 导航连接器。")
 
     def set_navigation_mode(self, mode: str) -> dict[str, Any]:
         raise SafetyError(501, "edge_no_navigation", "当前 Edge 协议不含底盘导航模式，请走同域 ROS 2 导航连接器。")
@@ -479,22 +1105,121 @@ class EdgeConnector(RobotConnector):
             }
             if action in cap_map:
                 res = self._post(cap_map[action], payload if action == "capture_sync" else {})
-                if action == "capture_start":
-                    self._capture_running = True
-                elif action in ("capture_end", "capture_cancel"):
-                    self._capture_running = False
+                with self._lock:
+                    if action == "capture_start":
+                        self._capture_running = True
+                    elif action in ("capture_end", "capture_cancel"):
+                        self._capture_running = False
                 return res
             raise SafetyError(400, "edge_bridge_policy_unsupported", f"r1pro_edge_bridge 仅支持 capture_*，不支持 '{action}'")
-        if action in ("start_infer", "stop_infer"):
-            return self._post("/v1/infers", {"action": action, **payload})
-        if action in ("capture_start", "capture_end", "capture_cancel"):
-            return self._post("/v1/captures", {"action": action, **payload})
+
+        # ---- Canonical `motrix-edge` /v1 session, infer, capture & teleop mapping ----
+        if action == "enter_infer":
+            body: dict[str, Any] = {}
+            if payload.get("policy_type"):
+                body["policy_type"] = str(payload["policy_type"])
+            if isinstance(payload.get("config"), dict):
+                body["config"] = payload["config"]
+            return self._post("/v1/infers", body)
+
+        if action == "connect_infer":
+            return self._post("/v1/infers/connect", {})
+
+        if action in ("single_infer", "rollout_single"):
+            return self._post("/v1/infers/rollout", {"mode": "single"})
+
+        if action in ("start_infer", "rollout_continuous"):
+            # If not already in infer session, enter infer session first when policy_type/config provided
+            res_steps: dict[str, Any] = {}
+            if self._infer_snapshot.get("session_type") != "infer" and (payload.get("policy_type") or payload.get("config")):
+                enter_body: dict[str, Any] = {}
+                if payload.get("policy_type"):
+                    enter_body["policy_type"] = str(payload["policy_type"])
+                if isinstance(payload.get("config"), dict):
+                    enter_body["config"] = payload["config"]
+                res_steps["enter"] = self._post("/v1/infers", enter_body)
+            if payload.get("prompt"):
+                res_steps["prompt"] = self._post("/v1/infers/prompt", {"prompt": str(payload["prompt"])})
+            mode = str(payload.get("mode") or "continuous")
+            res_steps["rollout"] = self._post("/v1/infers/rollout", {"mode": mode})
+            return res_steps if len(res_steps) > 1 else res_steps["rollout"]
+
+        if action in ("stop_infer", "rollout_stop"):
+            return self._post("/v1/infers/rollout/stop", {})
+
+        if action == "exit_infer":
+            return self._request("DELETE", "/v1/infers", params={"lease_id": self._edge_lease_id})
+
+        if action == "set_prompt":
+            prompt_str = str(payload.get("prompt") or "")
+            try:
+                return self._post("/v1/infers/prompt", {"prompt": prompt_str})
+            except SafetyError as exc:
+                if exc.status_code == 404:
+                    return self._post("/v1/infers/config", {"config": {"prompt": prompt_str}})
+                raise
+
+        if action == "set_rtc":
+            return self._post("/v1/infers/rtc", dict(payload))
+
+        if action == "set_policy_config":
+            cfg = payload.get("config") if isinstance(payload.get("config"), dict) else dict(payload)
+            return self._post("/v1/infers/config", {"config": cfg})
+
+        if action == "capture_enter":
+            return self._post("/v1/captures", {})
+
+        if action == "capture_start":
+            res_steps = {}
+            if self._capture_snapshot.get("session_type") != "capture":
+                res_steps["enter"] = self._post("/v1/captures", {})
+            if isinstance(payload.get("meta"), dict) and payload["meta"]:
+                res_steps["sync"] = self._post("/v1/captures/sync", {"meta": payload["meta"]})
+            res_steps["episode_start"] = self._send_edge_command("capture/episode/start", {})
+            with self._lock:
+                self._capture_running = True
+            return res_steps
+
+        if action in ("capture_end", "capture_cancel"):
+            res = self._send_edge_command("capture/episode/end", {})
+            with self._lock:
+                self._capture_running = False
+            if payload.get("exit_session"):
+                self._request("DELETE", "/v1/captures", params={"lease_id": self._edge_lease_id})
+            return res
+
+        if action == "capture_exit":
+            with self._lock:
+                self._capture_running = False
+            return self._request("DELETE", "/v1/captures", params={"lease_id": self._edge_lease_id})
+
+        if action == "capture_sync":
+            meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else dict(payload)
+            return self._post("/v1/captures/sync", {"meta": meta})
+
+        if action == "teleop":
+            params: dict[str, Any] = {"enabled": bool(payload.get("enabled", False))}
+            if payload.get("mode"):
+                params["mode"] = str(payload["mode"])
+            return self._send_edge_command("robot/teleop", params)
+
+        if action in ("homing", "robot_reset"):
+            return self._send_edge_command("robot/reset", {})
+
         raise SafetyError(400, "edge_policy_unsupported", f"EdgeConnector 暂不支持策略动作 '{action}'")
 
     def safe_stop(self, reason: str) -> None:
-        """Lease-free immediate stop: calls Edge /v1/safe_stop (or robot/estop) + coupled chassis stop hook."""
-        self.last_local_stop_reason = reason
-        self._safe_stopped = True
+        """Immediate stop: calls Edge /v1/safe_stop or canonical `robot/estop` + coupled chassis stop hook.
+
+        Honestly records `self.last_remote_stop_confirmed` based on actual HTTP 2xx acknowledgement.
+        """
+        with self._lock:
+            self.last_local_stop_reason = reason
+            self._safe_stopped = True
+            self.last_remote_stop_confirmed = False
+            lease_id = self._edge_lease_id
+            mode = self._resolved_mode
+
         if self._coupled_stop_hook is not None:
             try:
                 self._coupled_stop_hook(f"edge_estop:{reason}")
@@ -504,16 +1229,28 @@ class EdgeConnector(RobotConnector):
         if not ok:
             return
         try:
-            if self._resolved_mode == "r1pro_edge_bridge":
-                self._http.post(f"{self.base_url}/v1/safe_stop", json={}, timeout=1.2)
+            if mode == "r1pro_edge_bridge":
+                resp = self._http.post(f"{self.base_url}/v1/safe_stop", json={}, timeout=1.5)
+                self.last_remote_stop_confirmed = 200 <= resp.status_code < 300
             else:
-                self._http.post(
+                req_body = {
+                    "command_id": f"estop-{uuid.uuid4().hex[:10]}",
+                    "lease_id": lease_id or None,
+                    "capability": "robot/estop",
+                    "params": {"reason": reason},
+                }
+                headers = {"Content-Type": "application/json"}
+                if lease_id:
+                    headers["X-Lease-Id"] = lease_id
+                resp = self._http.post(
                     f"{self.base_url}/v1/commands",
-                    json={"command": "robot/estop", "payload": {"reason": reason}},
-                    timeout=1.2,
+                    json=req_body,
+                    headers=headers,
+                    timeout=1.5,
                 )
+                self.last_remote_stop_confirmed = 200 <= resp.status_code < 300
         except Exception:
-            pass
+            self.last_remote_stop_confirmed = False
 
     def contract_mapping(self) -> dict[str, str]:
         if self._resolved_mode == "r1pro_edge_bridge":
@@ -530,11 +1267,11 @@ class EdgeConnector(RobotConnector):
         return {
             "mode": "motrix_edge",
             "health": f"GET {self.base_url}/v1/health",
-            "preview": f"GET {self.base_url}/v1/preview",
-            "leases": f"POST {self.base_url}/v1/leases",
-            "commands": f"POST {self.base_url}/v1/commands",
-            "estop_bypass": f"POST {self.base_url}/v1/commands (command=robot/estop, lease-free)",
-            "webrtc": f"POST {self.base_url}/v1/webrtc/offer",
-            "infers": f"GET/POST {self.base_url}/v1/infers",
-            "captures": f"GET/POST {self.base_url}/v1/captures",
+            "adapter_current": f"GET {self.base_url}/v1/adapters/current",
+            "preview": f"GET {self.base_url}/v1/preview (X-Lease-Id)",
+            "leases": f"POST {self.base_url}/v1/leases | :renew | :revoke",
+            "commands": f"POST {self.base_url}/v1/commands (capability=robot/execute|robot/reset|robot/teleop|robot/estop|node/reset)",
+            "webrtc": f"POST {self.base_url}/v1/webrtc/offer (X-Lease-Id)",
+            "infers": f"GET/POST/DELETE {self.base_url}/v1/infers[/connect|/rollout|/rollout/stop|/prompt|/rtc|/config]",
+            "captures": f"GET/POST/DELETE {self.base_url}/v1/captures[/sync]",
         }

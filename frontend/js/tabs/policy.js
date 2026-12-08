@@ -25,7 +25,7 @@ export function initPolicyTab(container) {
           <button class="btn btn-sm" id="btnVlaSingleInfer" title="触发单步推理预览而不执行硬件运动">单步 Infer</button>
           <button class="btn btn-sm" id="btnEdgeCapStart" style="display:none;" title="开始 Edge MCAP 采集录制（需 Lease）">开始 MCAP 采集</button>
           <button class="btn btn-sm" id="btnEdgeCapEnd" style="display:none;" title="正常结束并保存 MCAP 采集">结束采集</button>
-          <button class="btn btn-sm" id="btnEdgeResetSafeStop" style="display:none; color:var(--warning);" title="排查现场安全后解除 r1pro_edge_bridge safe_stop 锁存（需 Lease）">解除 Edge 锁存</button>
+          <button class="btn btn-sm" id="btnEdgeResetSafeStop" style="display:none; color:var(--warning);" title="排查现场安全后解除 Edge ERROR / safe_stop 锁存并复位（需 Lease）">解除 Edge 锁存 / 复位</button>
           <button class="btn btn-sm btn-danger" id="policyStopInferBtn" disabled>停止推理</button>
         </div>
       </div>
@@ -33,8 +33,83 @@ export function initPolicyTab(container) {
 
     <!-- Main Grid: Left Checkpoints & 6-Step Safety Wizard; Right Offline Eval & Loop Chain Registry -->
     <div class="grid-2" style="grid-template-columns: 1fr 1fr; align-items:start;">
-      <!-- Left Column: Checkpoint Selection, Config & Piper 6-Step Safety Wizard -->
+      <!-- Left Column: Checkpoint Selection, Edge Policy Server & Piper 6-Step Safety Wizard -->
       <div style="display:flex; flex-direction:column; gap:16px;">
+        <!-- Dynamic motrix-edge Policy Server Endpoint & Session Panel (OpenPI / LeRobot-ACT) -->
+        <div class="card" id="edgePolicyConfigCard" style="margin-bottom:0; display:none; border-left:4px solid var(--accent);">
+          <div class="card-header" style="margin-bottom:8px; flex-wrap:wrap; gap:8px;">
+            <span class="card-title">Edge 策略服务节点配置 (motrix-edge /v1/infers)</span>
+            <div style="display:flex; gap:6px; align-items:center;">
+              <span class="badge badge-no_result" id="edgeInferSessionBadge">会话: IDLE</span>
+              <button type="button" class="btn btn-sm" id="btnEdgeRefreshStatus" title="刷新 /api/robots/{id}/edge/status">↻ 刷新状态</button>
+            </div>
+          </div>
+          <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+            动态指定 <code>openpi</code>（如 <code>omah 100.110.164.96:18100</code>）或 <code>lerobot-act</code> 推理节点 <code>host:port</code> 并执行 <strong>进入会话 → 异步预热 → 单步 / 持续 Rollout → 停止 / 退出</strong>（需持有 Edge Lease）。
+          </div>
+
+          <div style="display:grid; grid-template-columns: 125px 1fr 86px 76px; gap:8px; margin-bottom:8px;">
+            <div>
+              <label class="form-label" for="edgePolicyTypeSelect" style="font-size:11px;">策略类型</label>
+              <select id="edgePolicyTypeSelect" class="form-select" style="padding:4px 6px; font-size:12px; font-family:var(--font-mono);">
+                <option value="openpi" selected>openpi</option>
+                <option value="lerobot-act">lerobot-act</option>
+              </select>
+            </div>
+            <div>
+              <label class="form-label" for="edgePolicyHostInput" style="font-size:11px;">推理节点 Host / WS</label>
+              <input type="text" id="edgePolicyHostInput" class="form-input" value="100.110.164.96" placeholder="100.110.164.96 或 ws://host:port" style="padding:4px 8px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="edgePolicyPortInput" style="font-size:11px;">端口 Port</label>
+              <input type="number" id="edgePolicyPortInput" class="form-input" value="18100" min="1" max="65535" step="1" style="padding:4px 6px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="edgePolicyImageSizeInput" style="font-size:11px;">图像尺寸</label>
+              <input type="number" id="edgePolicyImageSizeInput" class="form-input" value="224" min="64" max="1024" step="1" style="padding:4px 6px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+          </div>
+
+          <div id="edgeLerobotExtraRow" style="display:none; grid-template-columns: 1fr 84px 84px; gap:8px; margin-bottom:8px;">
+            <div>
+              <label class="form-label" for="edgePolicyModelPathInput" style="font-size:11px;">Checkpoint 路径 (pretrained_name_or_path)</label>
+              <input type="text" id="edgePolicyModelPathInput" class="form-input" value="" placeholder="/path/to/pretrained_model" style="padding:4px 8px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="edgePolicyDeviceInput" style="font-size:11px;">Device</label>
+              <input type="text" id="edgePolicyDeviceInput" class="form-input" value="cuda" placeholder="cuda" style="padding:4px 6px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+            <div>
+              <label class="form-label" for="edgePolicyChunkInput" style="font-size:11px;">Chunk K</label>
+              <input type="number" id="edgePolicyChunkInput" class="form-input" value="50" min="1" max="500" step="1" style="padding:4px 6px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1fr auto; gap:8px; align-items:end; margin-bottom:8px;">
+            <div>
+              <label class="form-label" for="edgePolicyPromptInput" style="font-size:11px;">语言指令 Prompt (openpi 必填，会话内可热更新)</label>
+              <input type="text" id="edgePolicyPromptInput" class="form-input" value="put the plate on the rack" placeholder="如：put the plate on the rack" style="padding:4px 8px; font-size:12px; font-family:var(--font-mono);">
+            </div>
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:11px; color:var(--text-muted); padding-bottom:6px; cursor:pointer;">
+              <input type="checkbox" id="edgePolicyWarmupChk" checked style="accent-color:var(--accent);"> 必须先预热
+            </label>
+          </div>
+
+          <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnEdgeInferEnter" title="POST /v1/infers 携带 policy_type 与 host/port/prompt 进入推理会话">1. 进入推理会话</button>
+            <button type="button" class="btn btn-sm" id="btnEdgeInferConnect" title="POST /v1/infers/connect 异步预热（不下发机械臂动作）">2. 异步预热</button>
+            <button type="button" class="btn btn-sm" id="btnEdgeInferUpdatePrompt" title="POST /v1/infers/prompt 会话内热更新文本指令">更新 Prompt</button>
+            <button type="button" class="btn btn-sm" id="btnEdgeInferSingle" title="POST /v1/infers/rollout (mode=single)">单步 Rollout</button>
+            <button type="button" class="btn btn-sm btn-primary" id="btnEdgeInferContinuous" title="POST /v1/infers/rollout (mode=continuous)">持续 Rollout</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnEdgeInferRolloutStop" title="POST /v1/infers/rollout/stop 停止持续推理但保留会话">停 Rollout</button>
+            <button type="button" class="btn btn-sm" id="btnEdgeInferExit" title="DELETE /v1/infers 退出推理会话回到 READY">退出会话</button>
+          </div>
+
+          <div id="edgeInferStatusBox" style="background:var(--bg-subtle); padding:8px 10px; border-radius:var(--radius-sm); border:1px solid var(--border); font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">
+            等待同步 motrix-edge 推理会话状态…
+          </div>
+        </div>
+
         <!-- Checkpoint Selector & Layout Pre-check -->
         <div class="card" style="margin-bottom:0;">
           <div class="card-header" style="margin-bottom:10px;">
@@ -677,10 +752,136 @@ export function initPolicyTab(container) {
     try {
       await api.resetEdgeSafeStop();
       renderPolicy(await api.getState());
-      notify("已向 Edge 发送 /v1/reset，safe_stop 锁存已解除", "success");
+      notify("已向 Edge 发送复位指令（node/reset + robot/reset 或 /v1/reset），锁存已解除", "success");
     } catch (err) {
       notify(`解除 Edge 锁存失败: ${err.message}`, "error");
     }
+  });
+
+  // Dynamic motrix-edge Policy Server (openpi / lerobot-act) Controls
+  const edgePolicyCard = container.querySelector("#edgePolicyConfigCard");
+  const edgePolicyTypeSel = container.querySelector("#edgePolicyTypeSelect");
+  const edgeLerobotRow = container.querySelector("#edgeLerobotExtraRow");
+  const edgeInferBadge = container.querySelector("#edgeInferSessionBadge");
+  const edgeInferStatusBox = container.querySelector("#edgeInferStatusBox");
+  let lastEdgeStatusFetchTs = 0;
+
+  function syncEdgePolicyTypeFields() {
+    if (!edgeLerobotRow || !edgePolicyTypeSel) return;
+    edgeLerobotRow.style.display = edgePolicyTypeSel.value === "lerobot-act" ? "grid" : "none";
+  }
+  edgePolicyTypeSel?.addEventListener("change", syncEdgePolicyTypeFields);
+  syncEdgePolicyTypeFields();
+
+  function buildEdgeInferConfig() {
+    const policy_type = edgePolicyTypeSel?.value || "openpi";
+    const host = container.querySelector("#edgePolicyHostInput")?.value.trim() || "";
+    const portVal = parseInt(container.querySelector("#edgePolicyPortInput")?.value || "", 10);
+    const imageSize = parseInt(container.querySelector("#edgePolicyImageSizeInput")?.value || "224", 10);
+    const prompt = container.querySelector("#edgePolicyPromptInput")?.value.trim() || "";
+    const warmup_required = Boolean(container.querySelector("#edgePolicyWarmupChk")?.checked);
+    const config = { warmup_required };
+    if (host) config.host = host;
+    if (Number.isFinite(portVal) && portVal >= 1 && portVal <= 65535) config.port = portVal;
+    if (Number.isFinite(imageSize) && imageSize >= 64) config.image_size = imageSize;
+    if (policy_type === "openpi") {
+      if (prompt) config.prompt = prompt;
+    } else if (policy_type === "lerobot-act") {
+      const modelPath = container.querySelector("#edgePolicyModelPathInput")?.value.trim() || "";
+      const device = container.querySelector("#edgePolicyDeviceInput")?.value.trim() || "cuda";
+      const chunkK = parseInt(container.querySelector("#edgePolicyChunkInput")?.value || "50", 10);
+      if (modelPath) config.pretrained_name_or_path = modelPath;
+      if (device) config.device = device;
+      if (Number.isFinite(chunkK) && chunkK >= 1) config.actions_per_chunk = chunkK;
+    }
+    return { policy_type, config, prompt };
+  }
+
+  async function refreshEdgeInferStatus(force = false) {
+    const now = Date.now();
+    if (!force && now - lastEdgeStatusFetchTs < 2500) return;
+    lastEdgeStatusFetchTs = now;
+    try {
+      const st = await api.getEdgeStatus();
+      const inf = st?.infer_snapshot || {};
+      const nodeState = st?.node_state || "UNKNOWN";
+      const sessionType = inf.session_type || "none";
+      const warmed = Boolean(inf.warmed_up);
+      const warming = Boolean(inf.warming);
+      const continuous = Boolean(inf.continuous);
+      const pCfg = inf.policy_config || {};
+      const epStr = pCfg.host ? `${pCfg.host}${pCfg.port ? `:${pCfg.port}` : ""}` : (inf.endpoint || "--");
+      if (edgeInferBadge) {
+        if (continuous) {
+          edgeInferBadge.textContent = "Rollout: 运行中";
+          edgeInferBadge.className = "badge badge-running";
+        } else if (sessionType === "infer" && warmed) {
+          edgeInferBadge.textContent = "推理会话: 已预热";
+          edgeInferBadge.className = "badge badge-passed";
+        } else if (warming) {
+          edgeInferBadge.textContent = "推理会话: 预热中…";
+          edgeInferBadge.className = "badge badge-pending";
+        } else if (sessionType === "infer") {
+          edgeInferBadge.textContent = "推理会话: ACTIVE";
+          edgeInferBadge.className = "badge badge-info";
+        } else {
+          edgeInferBadge.textContent = `节点: ${nodeState}`;
+          edgeInferBadge.className = nodeState === "READY" ? "badge badge-passed" : nodeState === "ERROR" ? "badge badge-failed" : "badge badge-no_result";
+        }
+      }
+      if (edgeInferStatusBox) {
+        const arms = Array.isArray(st?.enabled_arms) ? st.enabled_arms.join(",") : "--";
+        const errPart = inf.warmup_error ? ` | warmup_error=${inf.warmup_error}` : "";
+        edgeInferStatusBox.textContent = `edge=${st?.edge_id || "--"} | node=${nodeState} | arms=[${arms}] (${st?.action_dim || "--"}D) | session=${sessionType} | policy=${inf.policy || "--"} @ ${epStr} | warmed_up=${warmed} | continuous=${continuous}${errPart}`;
+      }
+    } catch (err) {
+      if (edgeInferStatusBox) edgeInferStatusBox.textContent = `Edge 状态读取失败: ${err.message}`;
+    }
+  }
+
+  container.querySelector("#btnEdgeRefreshStatus")?.addEventListener("click", () => refreshEdgeInferStatus(true));
+  container.querySelector("#btnEdgeInferEnter")?.addEventListener("click", async () => {
+    const { policy_type, config } = buildEdgeInferConfig();
+    if (policy_type === "openpi" && !config.prompt) {
+      notify("openpi 策略进入会话前请填写 Prompt 文本指令。", "error");
+      return;
+    }
+    if (policy_type === "lerobot-act" && !config.pretrained_name_or_path) {
+      notify("lerobot-act 策略请填写 Checkpoint 路径 (pretrained_name_or_path)。", "error");
+      return;
+    }
+    await mutatePolicy("enter_infer", { policy_type, config }, `已进入 ${policy_type} 推理会话 (${config.host || "edge.yml 默认"}${config.port ? `:${config.port}` : ""})`);
+    await refreshEdgeInferStatus(true);
+  });
+  container.querySelector("#btnEdgeInferConnect")?.addEventListener("click", async () => {
+    await mutatePolicy("connect_infer", {}, "已触发推理节点异步预热 (POST /v1/infers/connect，不产生运动)");
+    await refreshEdgeInferStatus(true);
+  });
+  container.querySelector("#btnEdgeInferUpdatePrompt")?.addEventListener("click", async () => {
+    const prompt = container.querySelector("#edgePolicyPromptInput")?.value.trim() || "";
+    if (!prompt) {
+      notify("Prompt 不能为空。", "error");
+      return;
+    }
+    await mutatePolicy("set_prompt", { prompt }, `已热更新推理 Prompt: ${prompt}`);
+    await refreshEdgeInferStatus(true);
+  });
+  container.querySelector("#btnEdgeInferSingle")?.addEventListener("click", async () => {
+    await mutatePolicy("single_infer", { mode: "single" }, "已下发单步推理 Rollout");
+    await refreshEdgeInferStatus(true);
+  });
+  container.querySelector("#btnEdgeInferContinuous")?.addEventListener("click", async () => {
+    const { policy_type, config, prompt } = buildEdgeInferConfig();
+    await mutatePolicy("start_infer", { policy_type, config, prompt, mode: "continuous" }, "已启动持续推理 Rollout");
+    await refreshEdgeInferStatus(true);
+  });
+  container.querySelector("#btnEdgeInferRolloutStop")?.addEventListener("click", async () => {
+    await mutatePolicy("stop_infer", {}, "已停止持续 Rollout（推理会话保持连接）");
+    await refreshEdgeInferStatus(true);
+  });
+  container.querySelector("#btnEdgeInferExit")?.addEventListener("click", async () => {
+    await mutatePolicy("exit_infer", {}, "已退出推理会话并回到 READY");
+    await refreshEdgeInferStatus(true);
   });
 
   // VLA Dataset / Episode / Frame / MCAP Channels / Eval Execute / Raw Playback (pc10 Full Parity)
@@ -978,6 +1179,8 @@ export function initPolicyTab(container) {
       renderPolicy(state);
 
       const isEdge = desc.connector_type === "edge";
+      if (edgePolicyCard) edgePolicyCard.style.display = isEdge ? "block" : "none";
+      if (isEdge) refreshEdgeInferStatus(false);
       for (const id of ["#btnEdgeCapStart", "#btnEdgeCapEnd", "#btnEdgeResetSafeStop"]) {
         const el = container.querySelector(id);
         if (el) el.style.display = isEdge ? "inline-flex" : "none";

@@ -13,17 +13,25 @@ test('each of the 3 robots maps strictly to its own authentic URDF and never cro
  assert.equal(r1.url, '/assets/urdf/galaxea_r1pro/robot.urdf');
  assert.equal(piper.url, '/assets/urdf/piper_dual_d405/robot.urdf');
  assert.equal(new Set([w1.url, r1.url, piper.url]).size, 3);
- for (const descriptor of [
-   {id:'piper-dual-mock',robot_type:'dexforce_w1'},
-   {id:'dex-w1-mock',robot_type:'piper_dual'},
-   {id:'r1pro-mock',robot_type:'dexforce_w1'},
-   {id:'dex-w1-mock',robot_type:'r1pro'},
-   {id:'r1pro-mock',robot_type:'piper_dual'},
-   {id:'unknown-robot',robot_type:'r1pro'},
-   null,
- ]) {
-   assert.equal(modelForDescriptor(descriptor), null);
- }
+  for (const descriptor of [
+    {id:'piper-dual-mock',robot_type:'dexforce_w1'},
+    {id:'dex-w1-mock',robot_type:'piper_dual'},
+    {id:'r1pro-mock',robot_type:'dexforce_w1'},
+    {id:'dex-w1-mock',robot_type:'r1pro'},
+    {id:'r1pro-mock',robot_type:'piper_dual'},
+    {id:'unknown-robot',robot_type:'r1pro'},
+    {id:'piper-edge-wrong-url',robot_type:'piper_dual',urdf_url:'/assets/urdf/galaxea_r1pro/robot.urdf'},
+    null,
+  ]) {
+    assert.equal(modelForDescriptor(descriptor), null);
+  }
+  const piperEdge = modelForDescriptor({
+    id: 'piper-edge-live',
+    robot_type: 'piper_dual',
+    urdf_url: '/assets/urdf/piper_dual_d405/robot.urdf',
+  });
+  assert.ok(piperEdge);
+  assert.equal(piperEdge.url, '/assets/urdf/piper_dual_d405/robot.urdf');
 });
 
 test('custom imported robots resolve dynamically from descriptor.model_profile without code edits', () => {
