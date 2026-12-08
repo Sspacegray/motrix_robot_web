@@ -97,12 +97,22 @@ export function initJointsTab(container) {
           </div>
           <div id="motrixSimStreamBox" style="display:none; margin-bottom:8px; background:#0b1220; border:1px solid #334155; border-radius:var(--radius-sm); overflow:hidden;">
             <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 10px; background:#1e293b; flex-wrap:wrap; gap:6px;">
-              <span style="font-size:11px; color:#cbd5e1; font-family:var(--font-mono);" id="motrixSimStreamMeta">MotrixSim Vulkan PBR · 只读同步</span>
-              <div style="display:flex; gap:4px;">
+              <span style="font-size:11px; color:#cbd5e1; font-family:var(--font-mono);" id="motrixSimStreamMeta">MotrixSim Vulkan PBR 720p · 只读同步</span>
+              <div style="display:flex; gap:4px; align-items:center; flex-wrap:wrap;">
+                <select id="motrixSimSceneSelect" class="select-clean" aria-label="切换 MotrixSim PBR 场景" style="background:#0f172a; color:#e2e8f0; border:1px solid #475569; font-size:10px; padding:2px 6px;">
+                  <option value="light_oak" selected>浅橡木 PBR 实验室</option>
+                  <option value="white_lab">白色标准 PBR 实验室</option>
+                  <option value="dark_walnut">深胡桃木 PBR 实验室</option>
+                  <option value="linen_mat">亚麻桌垫 PBR 实验室</option>
+                  <option value="plaid_mat">格子桌垫 PBR 实验室</option>
+                  <option value="urdf_dark">纯双臂 URDF 暗色</option>
+                </select>
                 <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="iso" style="padding:2px 7px; font-size:10px;">等轴</button>
                 <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="front" style="padding:2px 7px; font-size:10px;">正面</button>
                 <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="side" style="padding:2px 7px; font-size:10px;">侧面</button>
                 <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="top" style="padding:2px 7px; font-size:10px;">俯视</button>
+                <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="cam_head" style="padding:2px 7px; font-size:10px;">头顶相机</button>
+                <button type="button" class="btn btn-sm motrix-cam-btn" data-mpreset="cam_right_wrist" style="padding:2px 7px; font-size:10px;">右腕相机</button>
               </div>
             </div>
             <img id="motrixSimStreamImg" alt="MotrixSim Vulkan PBR Mirror Stream" style="width:100%; aspect-ratio:16/9; object-fit:contain; display:block; background:#0b1220;">
@@ -1613,18 +1623,41 @@ export function initJointsTab(container) {
   const motrixSimBaseUrl = `${window.location.protocol}//${window.location.hostname}:8098`;
   let motrixStreamOpen = false;
 
+  const motrixSimSceneSel = container.querySelector("#motrixSimSceneSelect");
+
   async function refreshMotrixSimMeta() {
     if (!motrixStreamOpen || !motrixStreamMeta) return;
     try {
       const r = await fetch(`${motrixSimBaseUrl}/status`);
       if (r.ok) {
         const st = await r.json();
-        motrixStreamMeta.textContent = `MotrixSim Vulkan PBR · ${st.ws_connected ? "WS 已连" : "等待 WS"} · ${st.ws_hz || 0}Hz → ${st.render_fps || 0}fps · ${st.camera_preset || "iso"}`;
+        if (motrixSimSceneSel && st.scene) motrixSimSceneSel.value = st.scene;
+        motrixStreamMeta.textContent = `MotrixSim ${st.pbr_enabled ? "PBR 720p" : "URDF"} · ${st.ws_connected ? "WS 已连" : "等待 WS"} · ${st.ws_hz || 0}Hz → ${st.render_fps || 0}fps · ${st.camera_preset || "iso"}`;
       }
     } catch (_) {
       motrixStreamMeta.textContent = `未检测到 MotrixSim 镜像服务 (${motrixSimBaseUrl})，请运行 scripts/motrixsim_mirror_viewer.py`;
     }
   }
+
+  motrixSimSceneSel?.addEventListener("change", async () => {
+    const scene = motrixSimSceneSel.value;
+    if (motrixStreamMeta) motrixStreamMeta.textContent = `正在切换 MotrixSim PBR 场景至 ${scene}（约 2 秒）…`;
+    try {
+      await fetch(`${motrixSimBaseUrl}/scene`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scene }),
+      });
+      setTimeout(() => {
+        if (motrixStreamOpen && motrixStreamImg) {
+          motrixStreamImg.src = `${motrixSimBaseUrl}/stream.mjpeg?_t=${Date.now()}`;
+        }
+        refreshMotrixSimMeta();
+      }, 2400);
+    } catch (err) {
+      notify(`切换 MotrixSim 场景失败: ${err.message}`, "error");
+    }
+  });
 
   motrixStreamBtn?.addEventListener("click", () => {
     motrixStreamOpen = !motrixStreamOpen;

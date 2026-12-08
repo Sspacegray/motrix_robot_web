@@ -411,6 +411,52 @@ export class RobotApi {
     return `/api/navigation/maps/${encodeURIComponent(mapId)}/export-bundle?robot_id=${encodeURIComponent(this.currentRobotId)}`;
   }
 
+  listBagSlamSources() {
+    return this.get("/api/navigation/bag-slam/sources");
+  }
+
+  async uploadBagSlamFile(file) {
+    const q = new URLSearchParams({ filename: file?.name || "upload.db3" });
+    const res = await fetch(`/api/navigation/bag-slam/upload?${q.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      throw new Error(err.detail || res.statusText);
+    }
+    return res.json();
+  }
+
+  startBagSlam(payload) {
+    return this.post("/api/navigation/bag-slam/start", payload);
+  }
+
+  setBagSlamSpeed(speed) {
+    return this.post("/api/navigation/bag-slam/speed", { speed });
+  }
+
+  pauseBagSlam() {
+    return this.post("/api/navigation/bag-slam/pause", {});
+  }
+
+  resumeBagSlam() {
+    return this.post("/api/navigation/bag-slam/resume", {});
+  }
+
+  stopBagSlam() {
+    return this.post("/api/navigation/bag-slam/stop", {});
+  }
+
+  getBagSlamStatus() {
+    return this.get("/api/navigation/bag-slam/status");
+  }
+
+  saveBagSlamMap(payload = {}) {
+    return this.post("/api/navigation/bag-slam/save", payload);
+  }
+
   listPerceptionAssets() {
     return this.get(`/api/robots/${this.currentRobotId}/perception/assets`);
   }

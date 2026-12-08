@@ -61,6 +61,7 @@ from .schemas import (
     TrajectoryPlanRequest,
     WorkflowDefinition,
 )
+from .bag_slam import BagSlamEngine
 from .map_registry import BUILTIN_MAP_IDS, MapRegistry
 from .storage import LocalStore
 from .workflow_engine import WorkflowRunner, action_produces, action_requires
@@ -75,6 +76,7 @@ class AppContext:
         self.store = LocalStore(data_dir or DEFAULT_DATA_DIR)
         self.importer = RobotPackageManager(self.store.data_dir / "custom_robots")
         self.maps = MapRegistry(FRONTEND_DIR, self.store.data_dir)
+        self.bag_slam = BagSlamEngine(FRONTEND_DIR, self.store.data_dir, self.maps)
         self.motrix_bridge = MotrixReadOnlyBridge()
         self.esdf_cache: dict[str, MapClearanceField] = {}
         self.coupled_estop_peers: dict[str, set[str]] = {}
@@ -1147,6 +1149,74 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 "Cache-Control": "no-store",
             },
         )
+
+    @app.get("/api/navigation/bag-slam/sources")
+    def list_bag_slam_sources() -> dict[str, Any]:
+        return {"ok": True, "sources": ctx.bag_slam.list_sources()}
+
+    @app.post("/api/navigation/bag-slam/upload")
+    async def upload_bag_slam_file(request: Request, filename: str = Query("upload.db3")) -> dict[str, Any]:
+        raw = await request.body()
+        if len(raw) > 250 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="上传文件超过 250 MB 上限")
+        try:
+            return ctx.bag_slam.save_uploaded_bag(filename, raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/navigation/bag-slam/start")
+    def start_bag_slam(body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return ctx.bag_slam.start(
+                source_path=str(body.get("source_path") or ""),
+                speed=float(body.get("speed") or 1.0),
+                resolution=float(body.get("resolution") or 0.05),
+                z_min=float(body.get("z_min") if body.get("z_min") is not None else 0.15),
+                z_max=float(body.get("z_max") if body.get("z_max") is not None else 2.10),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/navigation/bag-slam/speed")
+    def set_bag_slam_speed(body: dict[str, Any]) -> dict[str, Any]:
+        return ctx.bag_slam.set_speed(float(body.get("speed") or 1.0))
+
+    @app.post("/api/navigation/bag-slam/pause")
+    def pause_bag_slam() -> dict[str, Any]:
+        return ctx.bag_slam.pause()
+
+    @app.post("/api/navigation/bag-slam/resume")
+    def resume_bag_slam() -> dict[str, Any]:
+        return ctx.bag_slam.resume()
+
+    @app.post("/api/navigation/bag-slam/stop")
+    def stop_bag_slam() -> dict[str, Any]:
+        return ctx.bag_slam.stop()
+
+    @app.get("/api/navigation/bag-slam/status")
+    def get_bag_slam_status() -> dict[str, Any]:
+        return ctx.bag_slam.status()
+
+    @app.get("/api/navigation/bag-slam/map.png")
+    def get_bag_slam_preview_png() -> Response:
+        png = ctx.bag_slam.get_preview_png()
+        if not png:
+            raise HTTPException(status_code=404, detail="尚未生成 Bag-SLAM 实时建图预览")
+        return Response(content=png, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/navigation/bag-slam/save")
+    def save_bag_slam_to_registry(body: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = body or {}
+        try:
+            saved = ctx.bag_slam.save_to_registry(
+                map_name=str(body.get("name") or ""),
+                map_id=str(body.get("map_id") or ""),
+            )
+            ctx.esdf_cache.clear()
+            map_entry = saved.get("map") if isinstance(saved, dict) and isinstance(saved.get("map"), dict) else saved
+            return {"ok": True, "map": map_entry}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.put("/api/robots/{robot_id}/navigation/active-map")
     def set_robot_active_map(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:

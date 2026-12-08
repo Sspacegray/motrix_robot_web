@@ -225,6 +225,59 @@ export function initNavigationTab(container) {
             <span style="font-size:12px; color:var(--text-muted);">加载点位...</span>
           </div>
         </div>
+
+        <!-- Live Adjustable-Speed Bag-to-SLAM Mapping Card -->
+        <div class="card" style="margin-bottom:0; border-left:4px solid var(--accent);">
+          <div class="card-header" style="margin-bottom:8px; padding-bottom:6px; flex-wrap:wrap; gap:8px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span class="card-title" style="font-size:13px;">Bag 包回放建图 (Adjustable-Speed Bag SLAM)</span>
+              <span class="badge badge-no_result" id="bagSlamStateBadge">空闲</span>
+            </div>
+            <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+              <span style="font-size:11px; color:var(--text-muted);">回放倍速:</span>
+              <button type="button" class="btn btn-sm bag-speed-btn" data-speed="0.5" style="padding:2px 7px; font-size:11px;">0.5x</button>
+              <button type="button" class="btn btn-sm bag-speed-btn" data-speed="1" style="padding:2px 7px; font-size:11px; background:var(--accent-light); color:var(--accent);">1x</button>
+              <button type="button" class="btn btn-sm bag-speed-btn" data-speed="2" style="padding:2px 7px; font-size:11px;">2x</button>
+              <button type="button" class="btn btn-sm bag-speed-btn" data-speed="4" style="padding:2px 7px; font-size:11px;">4x</button>
+              <button type="button" class="btn btn-sm bag-speed-btn" data-speed="8" style="padding:2px 7px; font-size:11px;">8x</button>
+            </div>
+          </div>
+
+          <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
+            <select id="bagSlamSourceSelect" class="select-clean" aria-label="选择 Bag 或点云建图数据源" style="flex:1; min-width:220px; font-size:12px; padding:4px 8px; font-family:var(--font-mono);">
+              <option value="">正在扫描可用 Bag / PCD 数据源...</option>
+            </select>
+            <input type="file" id="bagSlamFileInput" accept=".db3,.mcap,.pcd" style="display:none;">
+            <button type="button" class="btn btn-sm" id="btnBagSlamUpload" title="上传本地 ROS 2 .db3 Bag、.mcap 或 .pcd 文件">上传 Bag/PCD</button>
+            <button type="button" class="btn btn-sm" id="btnBagSlamRefresh" title="重新扫描数据源">↻</button>
+            <label style="display:inline-flex; align-items:center; gap:4px; font-size:11px; color:var(--text-muted);">
+              分辨率
+              <input type="number" id="bagSlamResInput" value="0.05" min="0.02" max="0.25" step="0.01" style="width:58px; padding:3px 5px; font-size:11px; border:1px solid var(--border); border-radius:4px; font-family:var(--font-mono);">m
+            </label>
+          </div>
+
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:10px;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamStart">▶ 开始建图</button>
+            <button type="button" class="btn btn-sm" id="btnBagSlamPause">⏸ 暂停</button>
+            <button type="button" class="btn btn-sm btn-danger" id="btnBagSlamStop">■ 停止</button>
+            <input type="text" id="bagSlamSaveName" class="form-input" placeholder="保存地图名（可选）" style="width:180px; padding:3px 8px; font-size:11px; font-family:var(--font-mono); margin-left:auto;">
+            <button type="button" class="btn btn-sm btn-primary" id="btnBagSlamSave" title="将当前建图结果固化到地图库并立即在顶部自选地图切换">固化至自选地图</button>
+          </div>
+
+          <div style="background:#0f172a; border:1px solid #334155; border-radius:var(--radius-sm); overflow:hidden; margin-bottom:6px; min-height:190px; display:flex; align-items:center; justify-content:center; position:relative;">
+            <img id="bagSlamPreviewImg" alt="Live Bag SLAM Map" style="display:none; width:100%; max-height:300px; object-fit:contain;">
+            <div id="bagSlamPlaceholder" style="color:#94a3b8; font-size:12px; padding:24px; text-align:center;">
+              选择 ROS 2 <code>.db3</code> Bag 或 LiDAR <code>.pcd</code> 数据源并点击「开始建图」，运行过程中可随时切换 <code>0.5x ~ 8x</code> 倍速。
+            </div>
+          </div>
+
+          <div style="height:6px; background:var(--bg-subtle); border-radius:3px; overflow:hidden; margin-bottom:6px;">
+            <div id="bagSlamProgressBar" style="width:0%; height:100%; background:var(--accent); transition:width 0.15s ease;"></div>
+          </div>
+          <div id="bagSlamStatsText" style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">
+            就绪 · 支持 ROS 2 .db3 (LaserScan/PointCloud2 + Odometry) 与 LiDAR .pcd 渐进建图
+          </div>
+        </div>
       </div>
 
       <!-- Right: Navigation Mode State Machine & Chassis Teleop -->
@@ -4151,6 +4204,177 @@ export function initNavigationTab(container) {
     }
   }
 
+  // ---- Adjustable-Speed Bag-to-SLAM Mapping Panel ----
+  const bagSourceSel = container.querySelector("#bagSlamSourceSelect");
+  const bagFileInput = container.querySelector("#bagSlamFileInput");
+  const bagStateBadge = container.querySelector("#bagSlamStateBadge");
+  const bagPreviewImg = container.querySelector("#bagSlamPreviewImg");
+  const bagPlaceholder = container.querySelector("#bagSlamPlaceholder");
+  const bagProgressBar = container.querySelector("#bagSlamProgressBar");
+  const bagStatsText = container.querySelector("#bagSlamStatsText");
+  const bagSpeedBtns = container.querySelectorAll(".bag-speed-btn");
+  let bagSelectedSpeed = 1.0;
+  let bagSlamPollTimer = null;
+  let bagSourcesLoaded = false;
+
+  function stopBagSlamPoll() {
+    if (bagSlamPollTimer) {
+      clearInterval(bagSlamPollTimer);
+      bagSlamPollTimer = null;
+    }
+  }
+
+  function highlightBagSpeed(spd) {
+    bagSelectedSpeed = Number(spd) || 1.0;
+    bagSpeedBtns.forEach((b) => {
+      const active = Math.abs(Number(b.dataset.speed) - bagSelectedSpeed) < 0.05;
+      b.style.background = active ? "var(--accent-light)" : "";
+      b.style.color = active ? "var(--accent)" : "";
+    });
+  }
+
+  async function refreshBagSources(selectPath = null) {
+    if (!bagSourceSel) return;
+    try {
+      const res = await api.listBagSlamSources();
+      const list = Array.isArray(res?.sources) ? res.sources : [];
+      bagSourcesLoaded = true;
+      if (!list.length) {
+        bagSourceSel.innerHTML = `<option value="">暂无可用 Bag/PCD，点击右侧「上传 Bag/PCD」</option>`;
+        return;
+      }
+      bagSourceSel.innerHTML = list
+        .map((s) => `<option value="${escapeHtml(s.path)}">[${escapeHtml(s.format.toUpperCase())}] ${escapeHtml(s.name)} (${s.size_mb} MB · ${escapeHtml(s.category)})</option>`)
+        .join("");
+      if (selectPath) bagSourceSel.value = selectPath;
+    } catch (err) {
+      bagSourceSel.innerHTML = `<option value="">扫描失败: ${escapeHtml(err.message)}</option>`;
+    }
+  }
+
+  function renderBagSlamStatus(st) {
+    if (!st) return;
+    const s = st.state || "idle";
+    if (bagStateBadge) {
+      const mapLbl = { idle: "空闲", loading: "解码中…", running: `建图中 ${st.speed}x`, paused: "已暂停", completed: "建图完成", error: "失败" };
+      const mapCls = { idle: "badge-no_result", loading: "badge-pending", running: "badge-running", paused: "badge-pending", completed: "badge-passed", error: "badge-failed" };
+      bagStateBadge.textContent = mapLbl[s] || s;
+      bagStateBadge.className = `badge ${mapCls[s] || "badge-info"}`;
+    }
+    if (bagProgressBar) bagProgressBar.style.width = `${Math.min(100, Math.max(0, Number(st.progress_pct || 0)))}%`;
+    if (st.has_preview && bagPreviewImg) {
+      bagPreviewImg.src = `/api/navigation/bag-slam/map.png?_t=${Date.now()}`;
+      bagPreviewImg.style.display = "block";
+      if (bagPlaceholder) bagPlaceholder.style.display = "none";
+    }
+    if (bagStatsText) {
+      if (s === "error") {
+        bagStatsText.textContent = `建图报错: ${st.last_error || "未知错误"}`;
+      } else {
+        bagStatsText.textContent =
+          `源=${st.source_name || "--"} (${st.source_format || "--"}) | 进度=${st.frames_done}/${st.frames_total} (${st.progress_pct}%) | ` +
+          `模拟时长=${st.sim_time_s}s/${st.sim_duration_s}s | 倍速=${st.speed}x | 累积3D点=${st.points_accumulated} | 栅格=${st.grid_width}x${st.grid_height} (${st.resolution}m)`;
+      }
+    }
+    const pauseBtn = container.querySelector("#btnBagSlamPause");
+    if (pauseBtn) pauseBtn.textContent = s === "paused" ? "▶ 继续" : "⏸ 暂停";
+    if (s === "completed" || s === "error" || s === "idle") {
+      stopBagSlamPoll();
+    }
+  }
+
+  function startBagSlamPoll() {
+    stopBagSlamPoll();
+    bagSlamPollTimer = setInterval(async () => {
+      try {
+        renderBagSlamStatus(await api.getBagSlamStatus());
+      } catch (_) {}
+    }, 260);
+  }
+
+  bagSpeedBtns.forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const spd = Number(btn.dataset.speed) || 1.0;
+      highlightBagSpeed(spd);
+      try {
+        const st = await api.setBagSlamSpeed(spd);
+        renderBagSlamStatus(st);
+        notify(`Bag 回放建图倍速已切换为 ${spd}x`, "info");
+      } catch (err) {
+        notify(`切换倍速失败: ${err.message}`, "error");
+      }
+    });
+  });
+
+  container.querySelector("#btnBagSlamRefresh")?.addEventListener("click", () => refreshBagSources());
+  container.querySelector("#btnBagSlamUpload")?.addEventListener("click", () => bagFileInput?.click());
+  bagFileInput?.addEventListener("change", async () => {
+    const file = bagFileInput.files?.[0];
+    if (!file) return;
+    try {
+      notify(`正在上传 ${file.name} (${(file.size / 1048576).toFixed(1)} MB)...`, "info");
+      const up = await api.uploadBagSlamFile(file);
+      await refreshBagSources(up.path);
+      notify(`已上传建图源 ${up.name}，点击「开始建图」即可回放`, "success");
+    } catch (err) {
+      notify(`上传 Bag 失败: ${err.message}`, "error");
+    } finally {
+      bagFileInput.value = "";
+    }
+  });
+
+  container.querySelector("#btnBagSlamStart")?.addEventListener("click", async () => {
+    const srcPath = bagSourceSel?.value || "";
+    if (!srcPath) {
+      notify("请先选择一个 Bag/PCD 数据源或点击上传。", "error");
+      return;
+    }
+    const res = parseFloat(container.querySelector("#bagSlamResInput")?.value || "0.05") || 0.05;
+    try {
+      const st = await api.startBagSlam({ source_path: srcPath, speed: bagSelectedSpeed, resolution: res });
+      renderBagSlamStatus(st);
+      startBagSlamPoll();
+      notify(`已启动 Bag 建图（${bagSelectedSpeed}x 倍速，${res}m/pix）`, "success");
+    } catch (err) {
+      notify(`启动建图失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnBagSlamPause")?.addEventListener("click", async () => {
+    try {
+      const cur = await api.getBagSlamStatus();
+      const next = cur.state === "paused" ? await api.resumeBagSlam() : await api.pauseBagSlam();
+      renderBagSlamStatus(next);
+      if (next.state === "running") startBagSlamPoll();
+    } catch (err) {
+      notify(`操作失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnBagSlamStop")?.addEventListener("click", async () => {
+    try {
+      renderBagSlamStatus(await api.stopBagSlam());
+      stopBagSlamPoll();
+      notify("已停止 Bag 建图回放", "info");
+    } catch (err) {
+      notify(`停止失败: ${err.message}`, "error");
+    }
+  });
+
+  container.querySelector("#btnBagSlamSave")?.addEventListener("click", async () => {
+    const customName = container.querySelector("#bagSlamSaveName")?.value.trim() || "";
+    try {
+      const res = await api.saveBagSlamMap({ name: customName });
+      const mid = res?.map?.id;
+      notify(`已固化建图结果到地图库 (${mid || "custom"})`, "success");
+      await refreshMapCatalog(api.currentRobotId, mid || null);
+    } catch (err) {
+      notify(`固化地图失败: ${err.message}`, "error");
+    }
+  });
+
+  refreshBagSources();
+
   return {
     update(state) {
       if (!state) return;
@@ -4302,6 +4526,7 @@ export function initNavigationTab(container) {
       syncCloudOverlays();
     },
     destroy() {
+      stopBagSlamPoll();
       stopHold();
       stopJoystick(false);
       clearInterval(gamepadPollTimer);
