@@ -231,3 +231,35 @@ def test_sim_slam_http_routes(tmp_path: Path, monkeypatch) -> None:
         assert r.status_code == 404
         r = client.post("/api/navigation/bag-slam/stop", json={"hard": True})
         assert r.status_code == 200 and r.json()["state"] == "idle"
+
+
+def test_motrixsim_lidar_layout_parser_handles_v1_4float_and_legacy_3float() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("motrixsim_slam_sim_worker", REPO_ROOT / "scripts" / "motrixsim_slam_sim_worker.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ref = (-0.6, -4.3, 0.3)
+    # MotrixSim 1.0 layout: [dist, wx, wy, wz] with total float count divisible by BOTH 3 and 4 (60*4 = 240)
+    v1_flat: list[float] = [0.0, 0.0, 0.0, 0.0]  # first ray invalid/miss
+    v0_flat: list[float] = []
+    for k in range(60):
+        ang = 2.0 * math.pi * k / 60.0
+        wx = ref[0] + 5.0 * math.cos(ang)
+        wy = ref[1] + 5.0 * math.sin(ang)
+        wz = 0.8
+        v0_flat.extend((wx, wy, wz))
+        if k > 0:
+            dist = math.sqrt((wx - ref[0]) ** 2 + (wy - ref[1]) ** 2 + (wz - ref[2]) ** 2)
+            v1_flat.extend((dist, wx, wy, wz))
+
+    pts1, s4_1 = mod.parse_lidar_world_pts(v1_flat, ref)
+    assert s4_1 is True and len(pts1) == 59
+    assert max(abs(float(p[2]) - 0.8) for p in pts1) < 1e-6
+
+    # Legacy MotrixSim 0.10.x layout: [wx, wy, wz] (60*3 = 180, also divisible by 4!)
+    pts0, s4_0 = mod.parse_lidar_world_pts(v0_flat, ref)
+    assert s4_0 is False and len(pts0) == 60
+    assert max(abs(float(p[2]) - 0.8) for p in pts0) < 1e-6

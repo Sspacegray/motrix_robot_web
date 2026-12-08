@@ -153,6 +153,66 @@ def _wrap(a: float) -> float:
     return (a + math.pi) % (2.0 * math.pi) - math.pi
 
 
+def detect_lidar_stride4(raw_flat, ref_pos, min_dist: float = 0.14) -> bool:
+    """Return True if raw_flat uses MotrixSim 1.0 [dist, wx, wy, wz] layout, False for [wx, wy, wz]."""
+    n = len(raw_flat)
+    if n < 40 or (n % 4) != 0:
+        return False
+    rx, ry, rz = float(ref_pos[0]), float(ref_pos[1]), float(ref_pos[2])
+    n4 = n // 4
+    step = max(1, n4 // 256)
+    errs: list[float] = []
+    for k in range(0, n4, step):
+        i = 4 * k
+        d = float(raw_flat[i])
+        if not (min_dist < d < 100.0):
+            continue
+        x, y, z = float(raw_flat[i + 1]), float(raw_flat[i + 2]), float(raw_flat[i + 3])
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            continue
+        errs.append(abs(math.sqrt((x - rx) ** 2 + (y - ry) ** 2 + (z - rz) ** 2) - d))
+    if not errs:
+        return False
+    errs.sort()
+    return errs[len(errs) // 2] < 0.15
+
+
+def parse_lidar_world_pts(raw_flat, ref_pos, stride4: bool | None = None, min_dist: float = 0.14):
+    """Parse MotrixSim 1.0 LidarSensor ([dist, wx, wy, wz]) and 0.10.x ([wx, wy, wz]).
+
+    Returns (pts_w_Nx3, detected_stride4_bool). Auto-detection verifies geometric distance
+    consistency `|norm(xyz - ref_pos) - dist|` so both 4-float and 3-float layouts work for
+    any beam count without hardcoding 5760.
+    """
+    s4 = detect_lidar_stride4(raw_flat, ref_pos, min_dist=min_dist) if stride4 is None else bool(stride4)
+    try:
+        import numpy as np
+    except ImportError:
+        out: list[tuple[float, float, float]] = []
+        if s4:
+            for i in range(0, len(raw_flat) - 3, 4):
+                d = float(raw_flat[i])
+                if min_dist < d < 100.0:
+                    x, y, z = float(raw_flat[i + 1]), float(raw_flat[i + 2]), float(raw_flat[i + 3])
+                    if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                        out.append((x, y, z))
+        else:
+            for i in range(0, len(raw_flat) - 2, 3):
+                x, y, z = float(raw_flat[i]), float(raw_flat[i + 1]), float(raw_flat[i + 2])
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z) and math.sqrt(x * x + y * y + z * z) > min_dist:
+                    out.append((x, y, z))
+        return out, s4
+
+    arr1 = np.asarray(raw_flat, dtype=np.float64).ravel()
+    if s4:
+        a4 = arr1.reshape(-1, 4)
+        ok = (a4[:, 0] > min_dist) & (a4[:, 0] < 100.0) & np.isfinite(a4).all(axis=1)
+        return a4[ok, 1:4], True
+    a3 = arr1.reshape(-1, 3)
+    ok = (np.linalg.norm(a3, axis=1) > min_dist) & np.isfinite(a3).all(axis=1)
+    return a3[ok], False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list-scenes", action="store_true")
@@ -165,6 +225,8 @@ def main() -> int:
     ap.add_argument("--max-time", type=float, default=900.0, help="Max simulated seconds")
     ap.add_argument("--record-db3", default="", help="Optional ROS 2 .db3 output path (Mode B)")
     ap.add_argument("--lidar-pattern", default="mid360_24ring")
+    ap.add_argument("--explore-range", type=float, default=4.0,
+                    help="Close-range mapping radius (m): cells only count as mapped for exploration within this range, while nav free-space still reaches 12 m")
     ap.add_argument("--planner", choices=("robust_nav", "builtin"), default="robust_nav",
                     help="robust_nav = real C++ NavPipeline (global planner + holonomic MPC/MPPI + safety); builtin = simple Python follower")
     ap.add_argument("--nav-controller", choices=("holonomic_mpc", "mppi", "mpc", "pure_pursuit_ff"), default="holonomic_mpc")
@@ -608,13 +670,16 @@ def main() -> int:
             log(f"db3 recorder disabled: {exc}")
             rec = None
 
-    # ---- Frontier-exploration occupancy grid (driven by simulator GT, for autopilot only) ----
+    # ---- Frontier-exploration occupancy grid (nav free-space out to 12 m; mapping coverage out to EXPLORE_RANGE) ----
     RES = 0.10
+    NAV_FREE_RANGE = 12.0
+    EXPLORE_RANGE = max(2.0, min(12.0, float(args.explore_range)))
     HALF = 90.0
     N = int(2 * HALF / RES)
     gox, goy = bx0 - HALF, by0 - HALF
     logodds = np.zeros((N, N), dtype=np.float32)
     hits = np.zeros((N, N), dtype=np.uint8)  # static scene: cells hit >= 2x stay occupied (no grazing-ray erosion)
+    mapped = np.zeros((N, N), dtype=bool)  # close-range high-density mapping coverage (<= EXPLORE_RANGE)
     known_min = [N, N]
     known_max = [0, 0]
 
@@ -634,23 +699,30 @@ def main() -> int:
         p, rz, d, r = p[ok], rz[ok], d[ok], r[ok]
         if len(p) == 0:
             return
-        # Free-space rays (subsampled)
+        # Free-space rays (subsampled): nav free-space up to NAV_FREE_RANGE, mapping coverage up to EXPLORE_RANGE
         sel = np.arange(len(p))
         if len(sel) > 1100:
             sel = np.random.default_rng(len(p)).choice(len(p), 1100, replace=False)
         rr = r[sel]
         uu = d[sel] / rr[:, None]
-        steps = np.arange(0.0, float(rr.max()), RES * 0.9, dtype=np.float32)
+        steps = np.arange(0.0, float(min(rr.max(), NAV_FREE_RANGE + 0.1)), RES * 0.9, dtype=np.float32)
         tt = steps[None, :]
-        mask = tt < (rr[:, None] - 0.25)
+        mask_nav = tt < np.minimum(rr[:, None] - 0.25, NAV_FREE_RANGE)
         fx = sensor_xyz[0] + uu[:, 0:1] * tt
         fy = sensor_xyz[1] + uu[:, 1:2] * tt
-        gi = np.floor((fx[mask] - gox) / RES).astype(np.int32)
-        gj = np.floor((fy[mask] - goy) / RES).astype(np.int32)
+        gi = np.floor((fx[mask_nav] - gox) / RES).astype(np.int32)
+        gj = np.floor((fy[mask_nav] - goy) / RES).astype(np.int32)
         inb = (gi >= 0) & (gi < N) & (gj >= 0) & (gj < N)
         if inb.any():
             flat = np.unique(gi[inb].astype(np.int64) * N + gj[inb])
             logodds.ravel()[flat] -= 0.40
+        mask_map = mask_nav & (tt < EXPLORE_RANGE)
+        if mask_map.any():
+            mi = np.floor((fx[mask_map] - gox) / RES).astype(np.int32)
+            mj = np.floor((fy[mask_map] - goy) / RES).astype(np.int32)
+            inbm = (mi >= 0) & (mi < N) & (mj >= 0) & (mj < N)
+            if inbm.any():
+                mapped.ravel()[mi[inbm].astype(np.int64) * N + mj[inbm]] = True
         # Obstacle hits in robot clearance band
         ob = (rz > 0.14) & (rz < 1.9)
         if ob.any():
@@ -661,7 +733,7 @@ def main() -> int:
                 logodds.ravel()[flat2] += 1.10
                 hv = hits.ravel()
                 hv[flat2] = np.minimum(hv[flat2].astype(np.int32) + 1, 250).astype(np.uint8)
-        # Robot footprint is free space by definition (the LiDAR cannot see under itself)
+        # Robot footprint is free & mapped by definition (the LiDAR cannot see under itself)
         ri = int((robot_xy[0] - gox) / RES)
         rj = int((robot_xy[1] - goy) / RES)
         rad = 8
@@ -671,6 +743,7 @@ def main() -> int:
         foot = (ii - ri) ** 2 + (jj - rj) ** 2 <= rad * rad
         sub = logodds[i0:i1, j0:j1]
         sub[foot] = np.minimum(sub[foot], -1.0)
+        mapped[i0:i1, j0:j1][foot] = True
         np.clip(logodds, -3.0, 4.0, out=logodds)
         allg = np.concatenate([gi[inb], [ri]]) if inb.any() else np.array([ri])
         allh = np.concatenate([gj[inb], [rj]]) if inb.any() else np.array([rj])
@@ -693,7 +766,7 @@ def main() -> int:
     PR = 2  # planning cells = 2 x 0.1 m = 0.2 m
     R_SAFE = 0.45  # R1 Pro half-width 0.34 m + margin; lets the explorer pass 0.9 m office doors
     if args.planner == "robust_nav":
-        R_SAFE = 0.58  # match robust_nav inflation (robot_radius 0.42 + safety_margin 0.13) so goals are plannable
+        R_SAFE = 0.48  # keep office doorways connected in explorer graph; nav_safe_goal + robust_nav enforce 0.55 m safety
 
     def clearance_at(x: float, y: float):
         dist = planner["dist"]
@@ -725,32 +798,42 @@ def main() -> int:
         L = logodds[i0:i1, j0:j1]
         occ = (L > 0.6) | (hits[i0:i1, j0:j1] >= 2)
         free = (L < -0.3) & ~occ
+        mp = mapped[i0:i1, j0:j1] & ~occ
         dist = ndimage.distance_transform_edt(~occ).astype(np.float32) * RES
         gxf, gyf = np.gradient(dist)
         planner.update(dist=dist, gx=gxf, gy=gyf, crop=(i0, j0))
-        planner["explored_m2"] = float(free.sum()) * RES * RES
+        planner["explored_m2"] = float(mp.sum()) * RES * RES
         planner["last_occ"] = occ
         planner["last_free"] = free
-        return occ, free, dist, i0, j0
+        return occ, free, mp, dist, i0, j0
 
     def replan(robot_xy, mode: str):
         """mode: 'explore' (nearest frontier) or 'home'. Returns path (K,2) or None."""
-        occ, free, dist, i0, j0 = refresh_field()
+        occ, free, mp, dist, i0, j0 = refresh_field()
         h, w = occ.shape[0] // PR, occ.shape[1] // PR
         if h < 3 or w < 3:
             return None
         occ_c = occ.reshape(h, PR, w, PR).any(axis=(1, 3))
         free_c = free.reshape(h, PR, w, PR).any(axis=(1, 3)) & ~occ_c
-        unk_c = ~occ_c & ~free_c
-        dist_c = dist.reshape(h, PR, w, PR).min(axis=(1, 3))
-        trav = free_c & (dist_c >= R_SAFE)
+        # Close isolated 1-cell unknown ray gaps inside open corridors (same as push_nav_map)
+        free_c = free_c | (ndimage.binary_closing(free_c, structure=np.ones((3, 3), bool)) & ~occ_c)
+        map_c = mp.reshape(h, PR, w, PR).any(axis=(1, 3)) & ~occ_c
         cres = RES * PR
+        if use_rnav:
+            # Exact 0.2 m C-space clearance matching robust_nav (robot_radius 0.42 + safety_margin 0.13 = 0.55 m)
+            dist_c = ndimage.distance_transform_edt(~occ_c).astype(np.float32) * cres
+            trav = free_c & (dist_c >= 0.55)
+        else:
+            dist_c = dist.reshape(h, PR, w, PR).min(axis=(1, 3))
+            trav = free_c & (dist_c >= R_SAFE)
+        unmapped_c = (~occ_c) & (~map_c) & (dist_c >= 0.30)
         if fence["kind"] != "none":
             cci, ccj = np.mgrid[0:h, 0:w]
             cwx = gox + (i0 + cci * PR + PR / 2) * RES
             cwy = goy + (j0 + ccj * PR + PR / 2) * RES
-            trav &= inside_fence(cwx, cwy)
-            unk_c = unk_c & inside_fence(cwx, cwy)
+            inf = inside_fence(cwx, cwy)
+            trav &= inf
+            unmapped_c &= inf
         ri = int((robot_xy[0] - gox) / RES - i0) // PR
         rj = int((robot_xy[1] - goy) / RES - j0) // PR
         if not (0 <= ri < h and 0 <= rj < w):
@@ -787,8 +870,8 @@ def main() -> int:
 
         target = None
         if mode == "explore":
-            unk_d = ndimage.binary_dilation(unk_c, structure=np.ones((3, 3), bool))
-            frontier = trav & unk_d & np.isfinite(cost_grid)
+            unmapped_d = ndimage.binary_dilation(unmapped_c, structure=np.ones((3, 3), bool))
+            frontier = trav & map_c & unmapped_d & np.isfinite(cost_grid)
             lab, nlab = ndimage.label(frontier, structure=np.ones((3, 3), bool))
             planner["frontiers"] = int(nlab)
             cands = []
@@ -811,7 +894,7 @@ def main() -> int:
                     cw = gox + (i0 + cells[:, 0] * PR + PR / 2) * RES
                     ch = goy + (j0 + cells[:, 1] * PR + PR / 2) * RES
                     score = float(cc[m]) - 0.06 * float(sizes[k - 1])
-                    cands.append((score, int(ci_), int(cj_), wx, wy, cw, ch))
+                    cands.append((score, int(ci_), int(cj_), wx, wy, cw, ch, float(cc[m])))
             best = None
             g_prev = planner.get("goal") if planner.get("goal_mode") == "explore" else None
             if g_prev is not None:
@@ -828,9 +911,10 @@ def main() -> int:
                 planner["goal_mode"] = None
                 return None
             if g_prev is None or math.hypot(best[3] - g_prev[0], best[4] - g_prev[1]) > 1.5:
-                planner["goal_since"] = (t_sim, planner["explored_m2"])
+                planner["goal_since"] = (t_sim, planner["explored_m2"], best[7])
             target = (best[1], best[2])
             planner["goal"] = (best[3], best[4])
+            planner["goal_cost"] = best[7]
             planner["goal_mode"] = "explore"
         else:
             hi = int((bx0 - gox) / RES - i0) // PR
@@ -1061,12 +1145,48 @@ def main() -> int:
         h, w = occ.shape[0] // PR, occ.shape[1] // PR
         occ_c = occ[: h * PR, : w * PR].reshape(h, PR, w, PR).any(axis=(1, 3))
         free_c = free[: h * PR, : w * PR].reshape(h, PR, w, PR).any(axis=(1, 3)) & ~occ_c
+        # Close isolated 1-cell ray-sampling unknown speckles inside open corridors (never clearing obstacles)
+        free_c = free_c | (ndimage.binary_closing(free_c, structure=np.ones((3, 3), bool)) & ~occ_c)
         grid_xy = np.full((h, w), -1, dtype=np.int8)
         grid_xy[free_c] = 0
         grid_xy[occ_c] = 100
+        cres = RES * PR
+        # Exact distance to non-free (obstacle OR unknown) on the same 0.2 m grid handed to robust_nav
+        planner["nav_dist"] = ndimage.distance_transform_edt(grid_xy == 0).astype(np.float32) * cres
+        planner["nav_origin"] = (gox + i0 * RES, goy + j0 * RES)
         # explorer arrays are [x, y]; ROS OccupancyGrid is row-major [y, x]
-        rnav.load_map_2d(np.ascontiguousarray(grid_xy.T), RES * PR, gox + i0 * RES, goy + j0 * RES)
+        rnav.load_map_2d(np.ascontiguousarray(grid_xy.T), cres, gox + i0 * RES, goy + j0 * RES)
         return True
+
+    def nav_safe_goal(path_pts, robot_xy, frontier_xy):
+        """Match robust_nav's GROUND-mode inflation (~0.55 m around obstacles & unknown) on the exact 0.2 m
+        grid just uploaded to robust_nav. Walks along the explorer path and picks the farthest safe goal
+        before any narrow/unscanned pinch so the robot approaches doorways to clear them instead of failing."""
+        nd = planner.get("nav_dist")
+        org = planner.get("nav_origin")
+        if nd is None or org is None or path_pts is None or len(path_pts) < 2:
+            return frontier_xy
+        cres = RES * PR
+        ox_n, oy_n = org
+        best = None
+        best_loose = None
+        for k, (px, py) in enumerate(path_pts):
+            ci = int((px - ox_n) / cres)
+            cj = int((py - oy_n) / cres)
+            if ci < 0 or cj < 0 or ci >= nd.shape[0] or cj >= nd.shape[1]:
+                break
+            d = float(nd[ci, cj])
+            # Stop at an unscanned/narrow pinch so we drive up to it and clear it with closer scans
+            if k >= 4 and d < 0.55:
+                break
+            if d >= 0.65:
+                best = (float(px), float(py))
+            if d >= 0.56:
+                best_loose = (float(px), float(py))
+        cand = best or best_loose
+        if cand is None or math.hypot(cand[0] - robot_xy[0], cand[1] - robot_xy[1]) < 0.6:
+            return frontier_xy
+        return cand
 
     # ---- Main loop ----
     stream.meta(float(args.max_time))
@@ -1106,10 +1226,21 @@ def main() -> int:
     wheel_scale = 1.0 + 0.01
     wheel_prev = None
     nav_goal = None
+    goal_fail: dict = {}
+    empty_explore = 0
     home_fail = 0
     nav_every = max(1, int(round(0.02 / dt)))  # robust_nav control @ 50 Hz
     _Rl0 = Rot.from_quat(_sp0[3:7]).as_matrix()
     R_bl = _Rb0.T @ _Rl0  # lidar -> base rotation (from the scene)
+    _lidar_stride4: list[bool | None] = [None]
+
+    def extract_lidar_world_pts(raw_flat: np.ndarray, ref_pos: np.ndarray, min_dist: float = 0.14) -> np.ndarray:
+        was_none = _lidar_stride4[0] is None
+        pts, s4 = parse_lidar_world_pts(raw_flat, ref_pos, stride4=_lidar_stride4[0], min_dist=min_dist)
+        if was_none:
+            _lidar_stride4[0] = s4
+            log(f"mid360_lidar layout: {'MotrixSim 1.0 [dist,x,y,z] x ' + str(raw_flat.size // 4) if s4 else '[x,y,z] x ' + str(raw_flat.size // 3)}")
+        return pts
 
     def write_status(force: bool = False) -> None:
         nonlocal last_status
@@ -1226,11 +1357,14 @@ def main() -> int:
                 site_pose = imu_site.get_pose(data)
                 site_pos = np.asarray(site_pose[:3], dtype=np.float64)
                 R_wl = Rot.from_quat(site_pose[3:7]).as_matrix()
-                raw = np.asarray(model.get_sensor_value("mid360_lidar", data), dtype=np.float64).reshape(-1, 3)
-                valid = np.linalg.norm(raw, axis=1) > 0.12
-                pts_w = raw[valid]
+                raw_flat = np.asarray(model.get_sensor_value("mid360_lidar", data), dtype=np.float64).ravel()
+                pts_w = extract_lidar_world_pts(raw_flat, site_pos, min_dist=0.14)
                 if len(pts_w) > 20:
                     pts_l = (pts_w - site_pos) @ R_wl
+                    far_self = np.linalg.norm(pts_l, axis=1) > 0.35
+                    pts_l = pts_l[far_self]
+                    pts_w = pts_w[far_self]
+                if len(pts_w) > 20:
                     rows = np.zeros((len(pts_l), 5), dtype=np.float32)
                     rows[:, :3] = pts_l
                     rows[:, 3] = np.clip(255.0 - 6.0 * np.linalg.norm(pts_l, axis=1), 10.0, 255.0)
@@ -1300,16 +1434,39 @@ def main() -> int:
                     if phase in ("exploring", "returning_home") and need_plan and step % 4 == 0:
                         last_plan_t = t_sim
                         tgt = replan((ex, ey), "explore" if phase == "exploring" else "home")
-                        if tgt is None and phase == "exploring":
+                        if tgt is not None:
+                            empty_explore = 0
+                        elif phase == "exploring":
                             if planner["frontiers"] == 0 or nav_goal is None:
-                                log(f"t={t_sim:.1f}s exploration complete ({planner['explored_m2']:.0f} m^2) -> robust_nav return home")
-                                phase = "returning_home"
-                                tgt = replan((ex, ey), "home")
-                        if tgt is not None and planner.get("goal"):
+                                empty_explore += 1
+                                if empty_explore >= 2:
+                                    log(f"t={t_sim:.1f}s exploration complete ({planner['explored_m2']:.0f} m^2) -> robust_nav return home")
+                                    phase = "returning_home"
+                                    tgt = replan((ex, ey), "home")
+                        if phase == "returning_home" and math.hypot(ex - bx0, ey - by0) < 0.65:
+                            phase = "done"
+                            done_t = t_sim
+                            nav_goal = None
+                            cmd = (0.0, 0.0, 0.0)
+                            log(f"t={t_sim:.1f}s robust_nav already at home, GT path {path_len_gt:.1f} m")
+                        elif tgt is not None and planner.get("goal"):
                             gx, gy = (bx0, by0) if phase == "returning_home" else planner["goal"]
-                            gyaw = byaw0 if phase == "returning_home" else math.atan2(gy - ey, gx - ex)
+                            fgx, fgy = gx, gy  # frontier goal (for blacklisting / commitment)
                             push_nav_map()
+                            if phase == "exploring":
+                                gx, gy = nav_safe_goal(tgt, (ex, ey), (gx, gy))
+                            gyaw = byaw0 if phase == "returning_home" else math.atan2(gy - ey, gx - ex)
                             ok, pms, _npts = rnav.set_goal(ex, ey, 0.0, eyaw, gx, gy, 0.0, gyaw, t_sim)
+                            if not ok and phase == "exploring" and len(tgt) >= 5:
+                                # Fallback: try an intermediate waypoint along the explorer path to get closer & clear doorways
+                                for frac in (0.65, 0.40):
+                                    mx_, my_ = float(tgt[int(len(tgt) * frac), 0]), float(tgt[int(len(tgt) * frac), 1])
+                                    if math.hypot(mx_ - ex, my_ - ey) < 0.7:
+                                        continue
+                                    ok, pms, _npts = rnav.set_goal(ex, ey, 0.0, eyaw, mx_, my_, 0.0, math.atan2(my_ - ey, mx_ - ex), t_sim)
+                                    if ok:
+                                        gx, gy = mx_, my_
+                                        break
                             nav_info["plans"] += 1
                             if ok:
                                 nav_goal = (gx, gy)
@@ -1321,8 +1478,11 @@ def main() -> int:
                                 nav_info["plan_fail"] += 1
                                 nav_goal = None
                                 if phase == "exploring":
-                                    planner["blacklist"].append((gx, gy))
-                                    planner["goal_mode"] = None
+                                    fk = (round(fgx, 1), round(fgy, 1))
+                                    goal_fail[fk] = goal_fail.get(fk, 0) + 1
+                                    if goal_fail[fk] >= 2:
+                                        planner["blacklist"].append((fgx, fgy))
+                                        planner["goal_mode"] = None
                                 else:
                                     home_fail += 1
                                     if home_fail >= 6:
@@ -1370,14 +1530,17 @@ def main() -> int:
                             progress_ref = (rx, ry, t_sim)
                         gs = planner.get("goal_since")
                         if phase == "exploring" and gs and t_sim - gs[0] > 45.0:
-                            if planner["explored_m2"] - gs[1] < 8.0 and planner.get("goal"):
+                            cur_cost = float(planner.get("goal_cost", float("inf")))
+                            no_gain = (planner["explored_m2"] - gs[1]) < 6.0
+                            no_closer = cur_cost > (gs[2] - 4.0)
+                            if no_gain and no_closer and planner.get("goal"):
                                 g = planner["goal"]
                                 planner["blacklist"].append(g)
                                 planner["goal_mode"] = None
                                 nav_goal = None
                                 path = None
                                 log(f"t={t_sim:.1f}s no exploration gain -> blacklist goal ({g[0]:.1f},{g[1]:.1f})")
-                            planner["goal_since"] = (t_sim, planner["explored_m2"])
+                            planner["goal_since"] = (t_sim, planner["explored_m2"], min(gs[2], cur_cost))
                     if phase == "done":
                         cmd = (0.0, 0.0, 0.0)
                         if ctrl.get("auto_finish", True) and t_sim - done_t > 1.5:
@@ -1419,16 +1582,19 @@ def main() -> int:
                                 log(f"t={t_sim:.1f}s stuck -> blacklist goal ({g[0]:.1f},{g[1]:.1f})")
                             path = None
                             progress_ref = (rx, ry, t_sim)
-                        # Information-gain watchdog: a committed frontier that yields no new area in 45 s is dropped
+                        # Information-gain watchdog: drop a frontier only if neither area grows nor path distance shrinks
                         gs = planner.get("goal_since")
                         if phase == "exploring" and gs and t_sim - gs[0] > 45.0:
-                            if planner["explored_m2"] - gs[1] < 8.0 and planner.get("goal"):
+                            cur_cost = float(planner.get("goal_cost", float("inf")))
+                            no_gain = (planner["explored_m2"] - gs[1]) < 6.0
+                            no_closer = cur_cost > (gs[2] - 4.0)
+                            if no_gain and no_closer and planner.get("goal"):
                                 g = planner["goal"]
                                 planner["blacklist"].append(g)
                                 planner["goal_mode"] = None
                                 path = None
                                 log(f"t={t_sim:.1f}s no exploration gain -> blacklist goal ({g[0]:.1f},{g[1]:.1f})")
-                            planner["goal_since"] = (t_sim, planner["explored_m2"])
+                            planner["goal_since"] = (t_sim, planner["explored_m2"], min(gs[2], cur_cost))
                     elif phase == "done":
                         cmd = (0.0, 0.0, 0.0)
                         # Hold still ~1.5 s so the final scans settle, then end the run (auto-finish)
