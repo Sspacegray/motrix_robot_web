@@ -1057,8 +1057,16 @@ export function initPerceptionTab(container) {
     }
   });
 
-  // Only poll mock camera frames while Perception tab is active & visible (prevents background polling leak!)
-  refreshTimer = setInterval(refreshVisibleFrames, 1200);
+  // Poll camera frames while Perception tab is active & visible:
+  // ~3 fps for Edge read-only pipeline /observe JPEG mirror (coalesced server-side), ~0.8 fps for Mock SVG.
+  let lastFrameTickMs = 0;
+  refreshTimer = setInterval(() => {
+    const now = Date.now();
+    const minGap = currentConnectorType === "edge" && !edgeWebRtcActive ? 340 : 1150;
+    if (now - lastFrameTickMs < minGap) return;
+    lastFrameTickMs = now;
+    refreshVisibleFrames();
+  }, 180);
 
   return {
     destroy() {
@@ -1076,7 +1084,13 @@ export function initPerceptionTab(container) {
       const isEdge = currentConnectorType === "edge";
 
       if (edgeWebRtcBtn) edgeWebRtcBtn.style.display = isEdge ? "inline-flex" : "none";
-      if (edgeWebRtcBadge) edgeWebRtcBadge.style.display = isEdge ? "inline-flex" : "none";
+      if (edgeWebRtcBadge) {
+        edgeWebRtcBadge.style.display = isEdge ? "inline-flex" : "none";
+        if (isEdge && !edgeWebRtcActive && currentConnected) {
+          edgeWebRtcBadge.textContent = "只读镜像: Pipeline 实时帧";
+          edgeWebRtcBadge.className = "badge badge-info";
+        }
+      }
       if (mjpegBtn) mjpegBtn.style.display = isEdge ? "none" : "inline-flex";
 
       if (isEdge && edgeWebRtcActive && !state.authority?.lease_active) {

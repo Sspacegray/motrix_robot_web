@@ -30,9 +30,11 @@ Strict safety & stability invariants:
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
 import math
 import threading
+from urllib.parse import urlparse
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -85,6 +87,19 @@ def _is_motrix_edge_health(health: dict[str, Any]) -> bool:
     if "status" in health and ("adapters" in health or "identity" in health or "version" in health):
         return True
     return False
+
+
+def _derive_pipeline_observer_url(base_url: str) -> str:
+    """Derive companion read-only `robot-pipeline` (:8090) URL on the same LAN host."""
+    try:
+        p = urlparse(base_url)
+    except Exception:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    cand = f"{p.scheme}://{p.hostname}:8090"
+    ok, _ = is_allowed_bridge_url(cand)
+    return cand if ok else ""
 
 
 async def probe_edge_bridge(base_url: str, timeout_s: float = 2.5) -> dict[str, Any]:
@@ -185,8 +200,12 @@ class EdgeConnector(RobotConnector):
         edge_mode: str = "auto",
         poll_hz: float = 5.0,
         lease_ttl_s: float = DEFAULT_EDGE_LEASE_TTL_S,
+        observer_url: str | None = None,
     ) -> None:
         self.base_url = str(base_url or "").rstrip("/")
+        raw_obs_url = str(observer_url).rstrip("/") if observer_url is not None else _derive_pipeline_observer_url(self.base_url)
+        obs_ok, _ = is_allowed_bridge_url(raw_obs_url) if raw_obs_url else (False, "")
+        self._observer_url = raw_obs_url if obs_ok else ""
         self.edge_mode = edge_mode if edge_mode in ("auto", "motrix_edge", "r1pro_edge_bridge") else "auto"
         self._resolved_mode = "motrix_edge" if self.edge_mode == "auto" else self.edge_mode
         self.poll_hz = max(0.5, min(20.0, float(poll_hz)))
@@ -238,6 +257,11 @@ class EdgeConnector(RobotConnector):
         self._capture_running = False
         self._preview_images: list[str] = []
         self._ee_pose_raw: list[float] = []
+        self._observer_lock = threading.Lock()
+        self._observer_jpegs: dict[str, bytes] = {}
+        self._last_observer_ts = 0.0
+        self._observer_backoff_until = 0.0
+        self._observer_available = False
 
         self._positions: dict[str, float] = {j.name: j.default for j in self.descriptor.joints}
         self._targets: dict[str, float] = dict(self._positions)
@@ -404,6 +428,18 @@ class EdgeConnector(RobotConnector):
                         self._handle_remote_lease_lost(f"preview_http_{p_resp.status_code}")
                 except Exception:
                     pass
+            elif self._observer_url:
+                # 3. Read-only companion `robot-pipeline` (:8090/observe) mirror (zero lease, zero interference)
+                now = time.monotonic()
+                if (now - self._last_observer_ts) >= 0.40 and now >= self._observer_backoff_until:
+                    try:
+                        o_resp = await client.get(f"{self._observer_url}/observe", timeout=1.5)
+                        if o_resp.status_code == 200 and isinstance(o_resp.json(), dict):
+                            self._ingest_pipeline_observe(o_resp.json())
+                        else:
+                            self._observer_backoff_until = time.monotonic() + 10.0
+                    except Exception:
+                        self._observer_backoff_until = time.monotonic() + 10.0
         else:
             try:
                 c_resp = await client.get(f"{self.base_url}/v1/capture/status")
@@ -743,6 +779,72 @@ class EdgeConnector(RobotConnector):
                     if idx < len(qpos) and jname in self._positions:
                         self._positions[jname] = round(_finite(qpos[idx], self._positions[jname]), 5)
 
+    def _ingest_pipeline_observe(self, data: dict[str, Any]) -> bool:
+        """Ingest read-only `robot-pipeline` GET /observe payload (qpos, action, pose, JPEG images)."""
+        decoded_jpegs: dict[str, bytes] = {}
+        for k, v in data.items():
+            if isinstance(k, str) and k.startswith("images/") and isinstance(v, str) and len(v) > 32:
+                cam_name = k[len("images/"):]
+                try:
+                    raw = base64.b64decode(v, validate=False)
+                    if raw[:2] == b"\xff\xd8":
+                        decoded_jpegs[cam_name] = raw
+                except Exception:
+                    continue
+        qpos = data.get("qpos")
+        action = data.get("action")
+        pose = data.get("pose")
+        now = time.monotonic()
+        with self._lock:
+            self._last_observer_ts = now
+            self._last_preview_ts = now
+            self._observer_available = True
+            self._observer_backoff_until = 0.0
+            if decoded_jpegs:
+                self._observer_jpegs.update(decoded_jpegs)
+                self._preview_images = list(self._observer_jpegs.keys())
+            if isinstance(pose, list):
+                self._ee_pose_raw = [_finite(v, 0.0) for v in pose]
+            if isinstance(qpos, list) and qpos:
+                ordered = self._edge_ordered_joint_names(len(qpos))
+                for idx, jname in enumerate(ordered):
+                    if idx < len(qpos) and jname in self._positions:
+                        self._positions[jname] = round(_finite(qpos[idx], self._positions[jname]), 5)
+            if isinstance(action, list) and action:
+                ordered = self._edge_ordered_joint_names(len(action))
+                for idx, jname in enumerate(ordered):
+                    if idx < len(action) and jname in self._targets:
+                        self._targets[jname] = round(_finite(action[idx], self._targets[jname]), 5)
+        return bool(decoded_jpegs or qpos)
+
+    def fetch_camera_jpeg(self, stream_key: str) -> bytes | None:
+        """Return live JPEG frame from companion read-only `robot-pipeline` /observe (coalesced across slots)."""
+        key = stream_key[len("images/"):] if stream_key.startswith("images/") else stream_key
+        now = time.monotonic()
+        with self._lock:
+            cached = self._observer_jpegs.get(key)
+            fresh = (now - self._last_observer_ts) < 0.30
+        if cached and fresh:
+            return cached
+        if not self._observer_url or now < self._observer_backoff_until:
+            return cached
+        with self._observer_lock:
+            now2 = time.monotonic()
+            with self._lock:
+                cached2 = self._observer_jpegs.get(key)
+                if cached2 and (now2 - self._last_observer_ts) < 0.30:
+                    return cached2
+            try:
+                resp = self._http.get(f"{self._observer_url}/observe", timeout=1.5)
+                if resp.status_code == 200 and isinstance(resp.json(), dict):
+                    self._ingest_pipeline_observe(resp.json())
+                else:
+                    self._observer_backoff_until = time.monotonic() + 10.0
+            except Exception:
+                self._observer_backoff_until = time.monotonic() + 10.0
+        with self._lock:
+            return self._observer_jpegs.get(key)
+
     def _edge_ordered_joint_names(self, expected_len: int | None = None) -> list[str]:
         """Map Edge action/qpos layout to canonical robot joint names.
 
@@ -885,6 +987,8 @@ class EdgeConnector(RobotConnector):
                 "enabled_cameras": list(self._enabled_cameras),
                 "action_dim": self._action_dim,
                 "preview_images": list(self._preview_images),
+                "observer_url": self._observer_url,
+                "observer_available": self._observer_available,
                 "ee_pose_raw": list(self._ee_pose_raw),
                 "policies_catalog": list(self._policies_catalog),
                 "infer_snapshot": dict(self._infer_snapshot),
