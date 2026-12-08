@@ -273,9 +273,46 @@ struct BestRangeLiveMap {
     ++revision;
   }
 
+  // Never drop new rooms when a huge bag hits kMaxLivePts: uniformly coarsen voxels & keep 100% coverage!
+  void recompactCoarser() {
+    voxel_m = std::min(0.45, voxel_m * 1.35);
+    inv_v = 1.0 / voxel_m;
+    std::vector<LiveVoxelPt> old_pts = std::move(pts);
+    std::vector<LiveVoxelAccum> old_acc = std::move(acc);
+    pts.clear();
+    acc.clear();
+    key2idx.clear();
+    pts.reserve(old_pts.size());
+    acc.reserve(old_acc.size());
+    key2idx.reserve(old_pts.size());
+    const double inv_ceil = 1.0 / std::max(0.22, voxel_m * 2.2);
+
+    for (size_t i = 0; i < old_pts.size(); ++i) {
+      const auto& p = old_pts[i];
+      const auto& a = old_acc[i];
+      const double iv = (a.label == 2) ? inv_ceil : inv_v;
+      const int32_t ix = static_cast<int32_t>(std::floor(p.x * iv));
+      const int32_t iy = static_cast<int32_t>(std::floor(p.y * iv));
+      const int32_t iz = static_cast<int32_t>(std::floor(p.z * iv));
+      const int64_t key = packVoxelKey(ix, iy, iz);
+      auto it = key2idx.find(key);
+      if (it == key2idx.end()) {
+        key2idx.emplace(key, static_cast<uint32_t>(pts.size()));
+        pts.push_back(p);
+        acc.push_back(a);
+      } else if (a.min_r < acc[it->second].min_r) {
+        pts[it->second] = p;
+        acc[it->second] = a;
+      }
+    }
+    ++revision;
+  }
+
   void insertBodyCloud(const SE3d& pose, const PointCloud& cloud, uint8_t label) {
     const double max_r2 = max_range_m * max_range_m;
     const float flabel = static_cast<float>(label);
+    // Keep crisp fine voxels for ground & walls, use coarser voxels for ceiling so 90%+ budget goes to structure
+    const double iv = (label == 2) ? (1.0 / std::max(0.22, voxel_m * 2.2)) : inv_v;
     for (const auto& pt : cloud.points) {
       const double r2 = static_cast<double>(pt.x) * pt.x +
                         static_cast<double>(pt.y) * pt.y +
@@ -283,13 +320,16 @@ struct BestRangeLiveMap {
       if (r2 < 0.25 || r2 > max_r2) continue;
       const float r = static_cast<float>(std::sqrt(r2));
       const Vec3d w = pose.transformPoint({pt.x, pt.y, pt.z});
-      const int32_t ix = static_cast<int32_t>(std::floor(w.x * inv_v));
-      const int32_t iy = static_cast<int32_t>(std::floor(w.y * inv_v));
-      const int32_t iz = static_cast<int32_t>(std::floor(w.z * inv_v));
+      const int32_t ix = static_cast<int32_t>(std::floor(w.x * iv));
+      const int32_t iy = static_cast<int32_t>(std::floor(w.y * iv));
+      const int32_t iz = static_cast<int32_t>(std::floor(w.z * iv));
       const int64_t key = packVoxelKey(ix, iy, iz);
       auto it = key2idx.find(key);
       if (it == key2idx.end()) {
-        if (pts.size() >= kMaxLivePts) continue;
+        if (pts.size() >= kMaxLivePts) {
+          recompactCoarser();
+          return;
+        }
         const uint32_t idx = static_cast<uint32_t>(pts.size());
         key2idx.emplace(key, idx);
         pts.push_back({static_cast<float>(w.x), static_cast<float>(w.y), static_cast<float>(w.z), flabel});
