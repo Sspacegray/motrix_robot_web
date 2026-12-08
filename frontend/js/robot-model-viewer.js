@@ -636,7 +636,9 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
   let descriptor = null;
   let currentConfig = null;
   let feedbackPositions = {};
+  let renderedFeedback = {};
   let targetPositions = {};
+  let lastStepMs = performance.now();
   let displayMode = "target";
   let ghostEnabled = true;
   let trailEnabled = true;
@@ -988,12 +990,13 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
 
   function syncPoses() {
     if (!currentRobot) return;
+    const activeFeedback = Object.keys(renderedFeedback).length ? renderedFeedback : feedbackPositions;
     if (activePlan) {
-      applyModelJoints(currentRobot, descriptor, feedbackPositions);
+      applyModelJoints(currentRobot, descriptor, activeFeedback);
       if (ghostRobot) {
         const movingNames = activePlan.moving?.length
           ? activePlan.moving
-          : diffJointNames(activePlan.start || feedbackPositions, activePlan.goal || {});
+          : diffJointNames(activePlan.start || activeFeedback, activePlan.goal || {});
         updateGhostBranchMask(movingNames);
         const q = samplePlanPose(activePlan, activePlanTime);
         applyModelJoints(ghostRobot, descriptor, q);
@@ -1019,9 +1022,9 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
       return;
     }
 
-    const changed = diffJointNames(feedbackPositions, targetPositions);
+    const changed = diffJointNames(activeFeedback, targetPositions);
     if (displayMode === "feedback") {
-      applyModelJoints(currentRobot, descriptor, feedbackPositions);
+      applyModelJoints(currentRobot, descriptor, activeFeedback);
       if (ghostRobot) {
         ghostRobot.visible = ghostEnabled && changed.length > 0;
         if (ghostRobot.visible) {
@@ -1031,7 +1034,7 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
       }
     } else {
       if (ghostRobot && ghostEnabled && changed.length > 0) {
-        applyModelJoints(currentRobot, descriptor, feedbackPositions);
+        applyModelJoints(currentRobot, descriptor, activeFeedback);
         updateGhostBranchMask(changed);
         applyModelJoints(ghostRobot, descriptor, targetPositions);
         ghostRobot.visible = true;
@@ -1051,6 +1054,8 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
         activePlanTime = 0;
         pendingAutoFocus = false;
         ikMarkerGroup.visible = false;
+        feedbackPositions = {};
+        renderedFeedback = {};
       }
       clearTrailObjects();
       if (currentRobot) {
@@ -1185,6 +1190,10 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
       targetPositions = { ...(nextPositions || {}) };
       if (nextFeedback) feedbackPositions = { ...nextFeedback };
       else if (!Object.keys(feedbackPositions).length) feedbackPositions = { ...targetPositions };
+      // Seed renderedFeedback immediately on first telemetry packet so there is no drift from zero
+      if (!Object.keys(renderedFeedback).length && Object.keys(feedbackPositions).length) {
+        renderedFeedback = { ...feedbackPositions };
+      }
       if (nextMode) displayMode = nextMode;
       syncPoses();
     },
@@ -1274,6 +1283,28 @@ export function createRobotModelViewer({ scene, camera, controls, hud, onLoading
     },
     stepFrame() {
       const now = performance.now();
+      const dt = Math.min(0.05, Math.max(0.001, (now - lastStepMs) / 1000));
+      lastStepMs = now;
+      // Smooth 60 fps interpolation of live feedback joints (tau = 0.042s eliminates discrete SSE stepping)
+      if (currentRobot && Object.keys(feedbackPositions).length) {
+        const alpha = 1 - Math.exp(-dt / 0.042);
+        let moved = false;
+        for (const [k, goalVal] of Object.entries(feedbackPositions)) {
+          if (!Number.isFinite(goalVal)) continue;
+          const curVal = renderedFeedback[k];
+          if (!Number.isFinite(curVal)) {
+            renderedFeedback[k] = goalVal;
+            moved = true;
+          } else {
+            const diff = goalVal - curVal;
+            if (Math.abs(diff) > 1e-4) {
+              renderedFeedback[k] = Math.abs(diff) < 3e-4 ? goalVal : curVal + diff * alpha;
+              moved = true;
+            }
+          }
+        }
+        if (moved) syncPoses();
+      }
       if (camAnim) {
         const elapsed = now - camAnim.startTime;
         const t = Math.min(1, elapsed / camAnim.duration);

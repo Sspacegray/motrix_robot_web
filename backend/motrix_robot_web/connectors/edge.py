@@ -262,9 +262,14 @@ class EdgeConnector(RobotConnector):
         self._last_observer_ts = 0.0
         self._observer_backoff_until = 0.0
         self._observer_available = False
+        self._motion_backoff_until = 0.0
+        self._motion_last_ts = 0.0
+        self._motion_hz = 0.0
 
         self._positions: dict[str, float] = {j.name: j.default for j in self.descriptor.joints}
         self._targets: dict[str, float] = dict(self._positions)
+        self._velocities: dict[str, float] = {j.name: 0.0 for j in self.descriptor.joints}
+        self._efforts: dict[str, float] = {j.name: 0.0 for j in self.descriptor.joints}
         self._coupled_stop_hook: Callable[[str], None] | None = None
         self._on_lease_lost_hook: Callable[[str], None] | None = None
 
@@ -275,6 +280,7 @@ class EdgeConnector(RobotConnector):
             trust_env=False,
         )
         self._task: asyncio.Task[Any] | None = None
+        self._motion_task: asyncio.Task[Any] | None = None
         self._stop_event: asyncio.Event | None = None
 
     def set_coupled_stop_hook(self, hook: Callable[[str], None] | None) -> None:
@@ -298,17 +304,21 @@ class EdgeConnector(RobotConnector):
             return
         self._stop_event = asyncio.Event()
         self._task = loop.create_task(self._poll_loop(), name=f"edge-conn-{self.descriptor.id}")
+        if self._observer_url:
+            self._motion_task = loop.create_task(self._motion_poll_loop(), name=f"edge-motion-{self.descriptor.id}")
 
     async def stop_background(self) -> None:
         if self._stop_event is not None:
             self._stop_event.set()
-        if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+        for t in (self._motion_task, self._task):
+            if t is not None:
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        self._motion_task = None
+        self._task = None
         try:
             if self._resolved_mode == "motrix_edge" and self._edge_lease_id:
                 self.revoke_edge_lease()
@@ -429,9 +439,10 @@ class EdgeConnector(RobotConnector):
                 except Exception:
                     pass
             elif self._observer_url:
-                # 3. Read-only companion `robot-pipeline` (:8090/observe) mirror (zero lease, zero interference)
+                # 3. Fallback to /observe only if fast /v1/motion/state stream is not active
                 now = time.monotonic()
-                if (now - self._last_observer_ts) >= 0.40 and now >= self._observer_backoff_until:
+                motion_live = (now - self._motion_last_ts) < 1.0
+                if not motion_live and (now - self._last_observer_ts) >= 0.40 and now >= self._observer_backoff_until:
                     try:
                         o_resp = await client.get(f"{self._observer_url}/observe", timeout=1.5)
                         if o_resp.status_code == 200 and isinstance(o_resp.json(), dict):
@@ -817,6 +828,86 @@ class EdgeConnector(RobotConnector):
                         self._targets[jname] = round(_finite(action[idx], self._targets[jname]), 5)
         return bool(decoded_jpegs or qpos)
 
+    async def _motion_poll_loop(self) -> None:
+        """High-rate (20 Hz) lightweight read-only joint/velocity/torque poller via :8090/v1/motion/state (~2 KB JSON)."""
+        assert self._stop_event is not None
+        limits = httpx.Limits(max_keepalive_connections=2, max_connections=4, keepalive_expiry=30.0)
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=0.8, read=1.2, write=1.0, pool=0.8),
+            limits=limits,
+            trust_env=False,
+        ) as client:
+            while not self._stop_event.is_set():
+                now = time.monotonic()
+                if now < self._motion_backoff_until or not self._observer_url:
+                    wait_s = min(1.0, max(0.2, self._motion_backoff_until - now))
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                t0 = time.monotonic()
+                try:
+                    resp = await client.get(f"{self._observer_url}/v1/motion/state")
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, dict) and self._ingest_motion_state(data):
+                            pass
+                        else:
+                            self._motion_backoff_until = time.monotonic() + 10.0
+                    else:
+                        self._motion_backoff_until = time.monotonic() + 10.0
+                except Exception:
+                    self._motion_backoff_until = time.monotonic() + 10.0
+                elapsed = time.monotonic() - t0
+                sleep_s = max(0.015, 0.045 - elapsed)  # target ~20–22 Hz smooth 3D mirror
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=sleep_s)
+                except asyncio.TimeoutError:
+                    pass
+
+    def _ingest_motion_state(self, data: dict[str, Any]) -> bool:
+        """Ingest lightweight `GET /v1/motion/state` (2 KB, zero JPEG overhead) for 20 Hz 3D digital twin."""
+        obs = data.get("observation") if isinstance(data.get("observation"), dict) else data
+        qpos = obs.get("observations/qpos") or obs.get("qpos")
+        action = obs.get("action")
+        pose = obs.get("observations/pose") or obs.get("pose")
+        vel = obs.get("observations/joint_velocity")
+        torque = obs.get("observations/torque")
+        if not isinstance(qpos, list) or not qpos:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            prev_ts = self._motion_last_ts
+            if prev_ts > 0 and (now - prev_ts) > 1e-3:
+                inst_hz = 1.0 / (now - prev_ts)
+                self._motion_hz = round(0.8 * self._motion_hz + 0.2 * inst_hz, 1) if self._motion_hz > 0 else round(inst_hz, 1)
+            self._motion_last_ts = now
+            self._last_preview_ts = now
+            self._observer_available = True
+            self._motion_backoff_until = 0.0
+            ordered = self._edge_ordered_joint_names(len(qpos))
+            for idx, jname in enumerate(ordered):
+                if idx < len(qpos) and jname in self._positions:
+                    self._positions[jname] = round(_finite(qpos[idx], self._positions[jname]), 5)
+            if isinstance(action, list) and action:
+                for idx, jname in enumerate(ordered):
+                    if idx < len(action) and jname in self._targets:
+                        self._targets[jname] = round(_finite(action[idx], self._targets[jname]), 5)
+            if isinstance(pose, list):
+                self._ee_pose_raw = [_finite(v, 0.0) for v in pose]
+            # 12D joint_velocity / torque map to non-gripper arm joints in order
+            arm_joints = [j for j in ordered if not j.endswith("_gripper")]
+            if isinstance(vel, list) and vel:
+                for idx, jname in enumerate(arm_joints):
+                    if idx < len(vel) and jname in self._velocities:
+                        self._velocities[jname] = round(_finite(vel[idx], 0.0), 4)
+            if isinstance(torque, list) and torque:
+                for idx, jname in enumerate(arm_joints):
+                    if idx < len(torque) and jname in self._efforts:
+                        self._efforts[jname] = round(_finite(torque[idx], 0.0), 4)
+        return True
+
     def fetch_camera_jpeg(self, stream_key: str) -> bytes | None:
         """Return live JPEG frame from companion read-only `robot-pipeline` /observe (coalesced across slots)."""
         key = stream_key[len("images/"):] if stream_key.startswith("images/") else stream_key
@@ -1079,6 +1170,12 @@ class EdgeConnector(RobotConnector):
             if p.get("type")
         ]
 
+        motion_live = (time.monotonic() - self._motion_last_ts) < 1.5
+        effective_hz = self._motion_hz if (fresh and motion_live and self._motion_hz > 0) else (self.poll_hz if fresh else 0.0)
+        with self._lock:
+            velocities = dict(self._velocities)
+            efforts = dict(self._efforts)
+
         return ObservationSnapshot(
             robot_id=self.descriptor.id,
             timestamp=time.time(),
@@ -1086,11 +1183,11 @@ class EdgeConnector(RobotConnector):
             mode=self.descriptor.mode,
             telemetry_source="edge" if fresh else "unavailable",
             feedback_age_ms=round(age * 1000.0, 1) if self._last_ok_ts > 0 else 9999.0,
-            measured_hz=self.poll_hz if fresh else 0.0,
+            measured_hz=effective_hz,
             joint_positions=positions if fresh else {},
             joint_targets=targets if fresh else {},
-            joint_velocities={k: 0.0 for k in positions} if fresh else {},
-            joint_efforts={k: 0.0 for k in positions} if fresh else {},
+            joint_velocities=velocities if fresh else {},
+            joint_efforts=efforts if fresh else {},
             battery=BatteryState(percentage=0.0, voltage_v=0.0, current_a=0.0, source="edge"),
             navigation=NavigationState(supported=False, mode="MANUAL", navigation_ready=False),
             perception=PerceptionState(
@@ -1110,7 +1207,11 @@ class EdgeConnector(RobotConnector):
             interlocks=interlocks,
             topics=[
                 {"name": f"edge/{resolved_mode}/health", "hz": self.poll_hz if fresh else 0.0, "status": "ok" if fresh else "offline"},
-                {"name": f"edge/{resolved_mode}/preview", "hz": self.poll_hz if (fresh and edge_lease_id) else 0.0, "status": "ok" if (fresh and edge_lease_id) else "idle"},
+                {
+                    "name": f"edge/{resolved_mode}/motion_state" if motion_live else f"edge/{resolved_mode}/preview",
+                    "hz": effective_hz if (fresh and (motion_live or edge_lease_id)) else 0.0,
+                    "status": "ok" if (fresh and (motion_live or edge_lease_id)) else "idle",
+                },
             ],
         )
 

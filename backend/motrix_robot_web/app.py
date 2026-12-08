@@ -494,7 +494,9 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 except HTTPException:
                     break
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                await asyncio.sleep(0.12)
+                conn_obj = ctx.connectors.get(robot_id)
+                is_live_stream = conn_obj is not None and conn_obj.descriptor.connector_type in ("edge", "r1pro", "ros2_bridge")
+                await asyncio.sleep(0.04 if is_live_stream else 0.12)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
 
