@@ -707,7 +707,7 @@ class BagSlamEngine:
         with self._lock:
             return self._preview_png
 
-    def get_live_cloud(self, max_points: int = 45000) -> dict[str, Any]:
+    def get_live_cloud(self, max_points: int = 65000) -> dict[str, Any]:
         """Return compact base64 Float32 3D point cloud + 3D trajectory for live Three.js visualization."""
         cap = max(1000, min(90000, int(max_points)))
         with self._lock:
@@ -719,16 +719,20 @@ class BagSlamEngine:
                 traj = list(self._lio_live_traj)
                 bounds = dict(self._lio_live_bounds)
                 if n > cap:
-                    stride = max(1, n // cap)
+                    # Deterministic coordinate-quantized hash keeps visible points rock-solid without flicker
+                    thresh = int((cap / float(n)) * 0xFFFFFFFF)
                     out_xyz = bytearray()
                     out_lbl = bytearray()
                     mv_x = memoryview(xyz_raw)
                     mv_l = memoryview(lbl_raw)
                     cnt = 0
-                    for i in range(0, n, stride):
-                        out_xyz.extend(mv_x[i * 12 : (i + 1) * 12])
-                        out_lbl.append(mv_l[i])
-                        cnt += 1
+                    for i in range(n):
+                        px, py, pz = struct.unpack_from("<3f", xyz_raw, i * 12)
+                        h = (int(px * 10) * 73856093 ^ int(py * 10) * 19349663 ^ int(pz * 10) * 83492791) & 0xFFFFFFFF
+                        if h <= thresh:
+                            out_xyz.extend(mv_x[i * 12 : (i + 1) * 12])
+                            out_lbl.append(mv_l[i])
+                            cnt += 1
                     xyz_raw = bytes(out_xyz)
                     lbl_raw = bytes(out_lbl)
                     n = cnt

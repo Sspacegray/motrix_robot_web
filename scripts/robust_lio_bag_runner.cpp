@@ -258,18 +258,29 @@ void writeAtomicText(const std::string& path, const std::string& content) {
   std::filesystem::rename(tmp, path, ec);
 }
 
+inline uint32_t splitmixHash32(uint64_t x) {
+  x += 0x9e3779b97f4a7c15ULL;
+  x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+  return static_cast<uint32_t>((x ^ (x >> 31)) & 0xFFFFFFFFULL);
+}
+
 void writeLiveCloudBin(const std::string& path,
                        const std::unordered_map<int64_t, LiveVoxelPt>& voxels,
                        const std::vector<TrajPt>& traj,
-                       size_t max_pts = 85000) {
+                       size_t max_pts = 65000) {
   const std::string tmp = path + ".tmp";
   std::vector<LiveVoxelPt> pts;
   const size_t total = voxels.size();
-  const size_t stride = total > max_pts ? std::max<size_t>(1, total / max_pts) : 1;
-  pts.reserve(std::min(total, max_pts + 1024));
-  size_t idx = 0;
+  // Deterministic spatial-hash threshold: immune to unordered_map rehash order changes -> ZERO flicker/jitter!
+  const uint32_t thresh = (total <= max_pts)
+                              ? 0xFFFFFFFFu
+                              : static_cast<uint32_t>(
+                                    std::min(4294967295.0,
+                                             (static_cast<double>(max_pts) / static_cast<double>(total)) * 4294967295.0));
+  pts.reserve(std::min(total, max_pts + 2048));
   for (const auto& kv : voxels) {
-    if ((idx++ % stride) == 0) {
+    if (total <= max_pts || splitmixHash32(static_cast<uint64_t>(kv.first)) <= thresh) {
       pts.push_back(kv.second);
     }
   }

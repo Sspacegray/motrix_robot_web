@@ -4241,7 +4241,7 @@ export function initNavigationTab(container) {
     if (!force && now - bagSlamLastCloudPoll < 450) return;
     bagSlamLastCloudPoll = now;
     try {
-      const data = await api.getBagSlamCloud(45000);
+      const data = await api.getBagSlamCloud(65000);
       if (!data || !data.count || !data.xyz_b64) return;
       const xyzBytes = decodeB64ToUint8(data.xyz_b64);
       const lblBytes = decodeB64ToUint8(data.labels_b64);
