@@ -287,6 +287,21 @@ export function initNavigationTab(container) {
                 <button type="button" class="btn btn-sm sim-drive-btn" data-drive="auto" style="border:none; border-radius:0; padding:2px 8px; font-size:11px;" title="前沿自主探索：自动选择未知区域边界、避障行驶，探索完成后返航触发回环">🧭 自主探索</button>
                 <button type="button" class="btn btn-sm sim-drive-btn" data-drive="manual" style="border:none; border-left:1px solid var(--border); border-radius:0; padding:2px 8px; font-size:11px;" title="键盘 WASD/QE 或下方方向键手动驾驶仿真 R1 Pro（带防撞安全罩）">🎮 手动遥控</button>
               </div>
+              <label style="display:inline-flex; align-items:center; gap:4px;" title="自主探索的路径规划与控制：默认使用真实 robust_nav C++ NavPipeline（全局规划 + 全向 MPC/MPPI + 安全监督），前沿探索只负责选目标点">规划控制
+                <select id="simSlamPlannerSel" class="select-clean" style="font-size:11px; padding:2px 6px;">
+                  <option value="robust_nav:holonomic_mpc" selected>robust_nav C++ · holonomic_mpc</option>
+                  <option value="robust_nav:mppi">robust_nav C++ · MPPI</option>
+                  <option value="robust_nav:mpc">robust_nav C++ · MPC</option>
+                  <option value="robust_nav:pure_pursuit_ff">robust_nav C++ · Pure Pursuit FF</option>
+                  <option value="builtin:">内置简化跟随器 (Python)</option>
+                </select>
+              </label>
+              <label style="display:inline-flex; align-items:center; gap:4px;" title="导航定位来源：SLAM = LIO 实时位姿 + 轮速计推算（真实闭环）；真值 = 仿真器 GT">导航定位
+                <select id="simSlamNavPoseSel" class="select-clean" style="font-size:11px; padding:2px 6px;">
+                  <option value="slam" selected>SLAM 位姿 + 轮速计</option>
+                  <option value="gt">仿真真值</option>
+                </select>
+              </label>
               <label style="display:inline-flex; align-items:center; gap:4px;">最长仿真
                 <input type="number" id="simSlamMaxTime" value="900" min="30" max="3600" step="30" style="width:62px; padding:2px 4px; font-size:11px; border:1px solid var(--border); border-radius:4px; font-family:var(--font-mono);">s
               </label>
@@ -4828,12 +4843,20 @@ export function initNavigationTab(container) {
     if (bagStatsText && st.state !== "error") {
       const finalRmse = ate && hasMetric(ate.final_rmse_m) ? ` | PGO 后 RMSE=${fmtCm(ate.final_rmse_m)} (最大 ${fmtCm(ate.final_max_m)})` : "";
       const ateTxt = ate ? ` | ATE 实时 RMSE=${fmtCm(ate.rmse_m)} (当前 ${fmtCm(ate.cur_m)} · 最大 ${fmtCm(ate.max_m)})${finalRmse}` : "";
+      const nv = sim.nav || null;
+      let navTxt = "";
+      if (nv && nv.planner) {
+        const poseLbl = nv.pose_source === "gt" ? "真值" : "SLAM";
+        navTxt = nv.planner === "robust_nav"
+          ? ` | 导航=robust_nav C++ · ${nv.controller || "--"} · 定位 ${poseLbl}${hasMetric(nv.pose_err_mean_m) ? ` (误差均 ${fmtCm(nv.pose_err_mean_m)}/最大 ${fmtCm(nv.pose_err_max_m)})` : ""} · 规划 ${nv.plans ?? 0} 次 (失败 ${nv.plan_fail ?? 0}) · 到达 ${nv.goal_reached ?? 0} · 求解 ${nv.solve_ms ?? "--"}ms · 急停 ${nv.estops ?? 0}`
+          : ` | 导航=内置简化跟随器${nv.error ? ` (${nv.error})` : ""}`;
+      }
       bagStatsText.textContent =
         `引擎=MotrixSim 1.0 → C++ Robust-SLAM LIO [${st.config_profile || "sim"}] | 场景=${sim.scene || "--"} | ` +
         `仿真=${Number(sim.sim_time_s || 0).toFixed(1)}s (${Number(sim.rt_factor || 0).toFixed(2)}x 实时 · 设定 ${st.speed >= 16 ? "极速" : `${st.speed}x`}) | ` +
         `关键帧=${st.keyframes || 0} | 回环=${st.loops || 0} | ${Number(st.median_ms || 0).toFixed(1)}ms/帧 | ` +
         `里程 SLAM ${Number(st.path_m || 0).toFixed(1)}m / 真值 ${Number(sim.gt_path_m || 0).toFixed(1)}m${ateTxt} | ` +
-        `已探索 ${Number(sim.explored_m2 || 0).toFixed(0)}m² · 边界 ${sim.frontiers ?? 0} | 接触 ${sim.contacts ?? 0} | 3D点=${st.points_accumulated}`;
+        `已探索 ${Number(sim.explored_m2 || 0).toFixed(0)}m² · 边界 ${sim.frontiers ?? 0} | 接触 ${sim.contacts ?? 0} | 3D点=${st.points_accumulated}${navTxt}`;
     }
   }
 
@@ -5160,6 +5183,9 @@ export function initNavigationTab(container) {
           render: wantRender,
           render_camera: simRenderCam,
           render_fps: Number(simRenderFpsSel?.value) || 30,
+          planner: (container.querySelector("#simSlamPlannerSel")?.value || "robust_nav:holonomic_mpc").split(":")[0],
+          nav_controller: (container.querySelector("#simSlamPlannerSel")?.value || "robust_nav:holonomic_mpc").split(":")[1] || "holonomic_mpc",
+          nav_pose: container.querySelector("#simSlamNavPoseSel")?.value || "slam",
         });
         resetLiveView();
         simDb3Path = "";

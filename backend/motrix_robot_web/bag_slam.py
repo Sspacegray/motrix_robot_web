@@ -1014,6 +1014,9 @@ class BagSlamEngine:
         render: bool = True,
         render_camera: str = "follow",
         render_fps: float = 30.0,
+        planner: str = "robust_nav",
+        nav_controller: str = "holonomic_mpc",
+        nav_pose: str = "slam",
     ) -> dict[str, Any]:
         info = self.list_sim_scenes()
         if not info.get("available"):
@@ -1100,6 +1103,12 @@ class BagSlamEngine:
             worker_cmd.append("--no-auto-finish")
         if render:
             worker_cmd.extend(["--render", "--render-camera", cam_mode, "--render-fps", f"{self._sim_ctrl['render_fps']:.1f}"])
+        planner_v = planner if planner in ("robust_nav", "builtin") else "robust_nav"
+        ctrl_v = nav_controller if nav_controller in ("holonomic_mpc", "mppi", "mpc", "pure_pursuit_ff") else "holonomic_mpc"
+        pose_v = nav_pose if nav_pose in ("slam", "gt") else "slam"
+        worker_cmd.extend(["--planner", planner_v, "--nav-controller", ctrl_v, "--nav-pose", pose_v])
+        with self._lock:
+            self._sim_meta["nav"] = {"planner": planner_v, "controller": ctrl_v, "pose_source": pose_v}
         runner_cmd = [
             str(runner), "-", str(run_dir),
             "--config", cfg,

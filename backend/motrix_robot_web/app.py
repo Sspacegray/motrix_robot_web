@@ -1276,6 +1276,9 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 render=bool(body.get("render", True)),
                 render_camera=str(body.get("render_camera") or "follow"),
                 render_fps=float(body.get("render_fps") or 30.0),
+                planner=str(body.get("planner") or "robust_nav"),
+                nav_controller=str(body.get("nav_controller") or "holonomic_mpc"),
+                nav_pose=str(body.get("nav_pose") or "slam"),
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
