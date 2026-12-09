@@ -53,4 +53,17 @@ robust_slam_engine:
     enable_backend_pgo: true
     enable_loop_closure: true
     enable_floor_z_prior: true        # flat indoor / single-deck simulated floors
-    loop_search_radius_m: 8.0
+    # Strict geometric loop-closure gates: ESKF+wheel frontend drifts <0.2 m over 300 m,
+    # so rejecting >1.5 m cross-wall / symmetric-facade Scan-Context teleports prevents PGO map tearing.
+    loop_search_radius_m: 3.5
+    sc_dist_thresh: 0.20
+    loop_max_abs_xy_correction_m: 1.5
+    loop_max_correction_frac_of_path: 0.025
+    loop_max_z_correction_m: 0.8
+    loop_max_icp_shift_from_guess_m: 1.2
+    loop_max_icp_yaw_from_guess_deg: 12.0
+    loop_max_rmse_m: 0.10
+    loop_reciprocal_trans_tol_m: 0.45
+    loop_reciprocal_yaw_tol_deg: 5.0
+    pgo_max_loop_edge_residual_m: 0.35
+    pgo_max_odom_residual_rms_m: 0.25

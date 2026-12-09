@@ -263,3 +263,35 @@ def test_motrixsim_lidar_layout_parser_handles_v1_4float_and_legacy_3float() -> 
     pts0, s4_0 = mod.parse_lidar_world_pts(v0_flat, ref)
     assert s4_0 is False and len(pts0) == 60
     assert max(abs(float(p[2]) - 0.8) for p in pts0) < 1e-6
+
+
+def test_sim_profile_and_runner_wire_strict_loop_closure_gates() -> None:
+    yaml_txt = (REPO_ROOT / "config" / "slam_profiles" / "motrixsim_r1pro_mid360.yaml").read_text(encoding="utf-8")
+    cpp_txt = (REPO_ROOT / "scripts" / "robust_lio_bag_runner.cpp").read_text(encoding="utf-8")
+    required_keys = (
+        "loop_search_radius_m",
+        "sc_dist_thresh",
+        "loop_max_abs_xy_correction_m",
+        "loop_max_correction_frac_of_path",
+        "loop_max_icp_shift_from_guess_m",
+        "loop_max_icp_yaw_from_guess_deg",
+        "loop_max_rmse_m",
+        "loop_reciprocal_trans_tol_m",
+        "loop_reciprocal_yaw_tol_deg",
+        "pgo_max_loop_edge_residual_m",
+        "pgo_max_odom_residual_rms_m",
+    )
+    vals: dict[str, float] = {}
+    for line in yaml_txt.splitlines():
+        s = line.split("#", 1)[0].strip()
+        if ":" in s:
+            k, v = s.split(":", 1)
+            try:
+                vals[k.strip()] = float(v.strip())
+            except ValueError:
+                pass
+    for key in required_keys:
+        assert key in vals, f"missing {key} in motrixsim_r1pro_mid360.yaml"
+        assert f'"{key}"' in cpp_txt, f"missing YAML wiring for {key} in robust_lio_bag_runner.cpp"
+    assert vals["loop_max_abs_xy_correction_m"] <= 2.0
+    assert vals["loop_search_radius_m"] <= 4.5
