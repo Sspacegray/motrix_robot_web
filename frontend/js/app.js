@@ -7,7 +7,7 @@ import { initRobotImportModal } from "./robot-import-modal.js";
 import { initOverviewTab } from "./tabs/overview.js";
 import { initJointsTab } from "./tabs/joints.js?v=LOO1-20261124-cancel-map-v5";
 import { initActionsTab } from "./tabs/actions.js";
-import { initNavigationTab } from "./tabs/navigation.js?v=LOO1-20261124-cancel-map-v5";
+import { initNavigationTab } from "./tabs/navigation.js?v=motphys-shell-1";
 import { initPerceptionTab } from "./tabs/perception.js";
 import { initPolicyTab } from "./tabs/policy.js";
 import { initDiagnosticsTab } from "./tabs/diagnostics.js";

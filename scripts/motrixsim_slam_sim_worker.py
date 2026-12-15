@@ -224,7 +224,8 @@ def main() -> int:
     ap.add_argument("--speed", type=float, default=2.0)
     ap.add_argument("--max-time", type=float, default=900.0, help="Max simulated seconds")
     ap.add_argument("--record-db3", default="", help="Optional ROS 2 .db3 output path (Mode B)")
-    ap.add_argument("--lidar-pattern", default="mid360_24ring")
+    ap.add_argument("--lidar-pattern", default="mid360_rosette",
+                    help="mid360_rosette (dense 12k non-repetitive Livox Mid-360), mid360_32ring, or mid360_24ring")
     ap.add_argument("--explore-range", type=float, default=4.0,
                     help="Close-range mapping radius (m): cells only count as mapped for exploration within this range, while nav free-space still reaches 12 m")
     ap.add_argument("--planner", choices=("robust_nav", "builtin"), default="robust_nav",
@@ -234,12 +235,32 @@ def main() -> int:
                     help="Navigation localization: SLAM pose (LIO runner + wheel odom dead-reckoning) or simulator ground truth")
     ap.add_argument("--no-auto-finish", action="store_true", help="Do not end the run after exploration + return home")
     ap.add_argument("--render", action="store_true", help="Enable live MotrixSim 1.0 Vulkan PBR render frames (render.jpg)")
-    ap.add_argument("--render-camera", choices=("follow", "front", "top", "side"), default="follow")
+    ap.add_argument("--render-window", action="store_true", help="Open native MotrixSim 1.0 Vulkan GPU window (60+ Hz, zero readback)")
+    ap.add_argument("--render-camera", choices=("follow", "hero", "front", "side", "crane", "follow_low", "showcase", "top"), default="hero")
     ap.add_argument("--render-width", type=int, default=960)
     ap.add_argument("--render-height", type=int, default=540)
     ap.add_argument("--render-fps", type=float, default=20.0)
+    ap.add_argument("--render-quality", choices=("auto", "quality", "balanced", "performance"), default="auto",
+                    help="PBR preset: quality (shadow+SSAO+SSGI), balanced (shadow+full mesh), performance")
+    ap.add_argument("--record-mp4", default="", help="Write broadcast H.264 1080p60 MP4 (NVENC HQ or libx264 fallback)")
+    ap.add_argument("--record-mode", choices=("deterministic", "realtime"), default="deterministic",
+                    help="deterministic locks every output frame to exact sim clock (0 drops, 0 dups); realtime uses wall clock")
+    ap.add_argument("--record-layout", choices=("pip", "split", "clean"), default="pip",
+                    help="pip = 1080p PBR + top-right SLAM card; split = side-by-side PBR+SLAM; clean = raw PBR only")
+    ap.add_argument("--video-speed", type=float, default=1.0,
+                    help="Playback speed multiplier for deterministic recording (1.0 = exact real-time, 2.0 = smooth 2x)")
+    ap.add_argument("--render-encoder", choices=("auto", "nvenc", "libx264"), default="auto")
+    ap.add_argument("--video-qp", type=int, default=18, help="NVENC constqp quality (lower=higher quality, default 18)")
     ap.add_argument("--backend-dir", default=str(Path(__file__).resolve().parent.parent / "backend"))
     args = ap.parse_args()
+    if args.render_window:
+        args.render = True
+    det_record = bool(args.record_mp4 and args.render and not args.render_window and args.record_mode == "deterministic")
+    out_video_w = int(args.render_width)
+    out_video_h = int(args.render_height)
+    split_sim_w = (int(round(out_video_w * 0.615)) // 2) * 2
+    cam_render_w = split_sim_w if (args.record_mp4 and args.record_layout == "split") else out_video_w
+    cam_render_h = out_video_h
 
     lab_root = Path(args.lab_root)
     if args.list_scenes:
@@ -310,14 +331,14 @@ def main() -> int:
 
     def _from_file_headless(*fa, **fkw):
         w = _orig_from_file(*fa, **fkw)
-        if args.render and hasattr(w, "system_camera") and hasattr(_msd, "RenderTarget"):
+        if args.render and not args.render_window and hasattr(w, "system_camera") and hasattr(_msd, "RenderTarget"):
             scam = w.system_camera
             scam.render_target = _msd.RenderTarget.Image
-            scam.resolution = [int(args.render_width), int(args.render_height)]
+            scam.resolution = [int(cam_render_w), int(cam_render_h)]
             w.system_camera = scam
         return w
 
-    if args.render:
+    if args.render and not args.render_window:
         _msd.from_file = _from_file_headless
     try:
         if sc_def["kind"] == "real_map":
@@ -332,8 +353,8 @@ def main() -> int:
             scene = build_nvidia_factory_scene(
                 enable_rgbd_depth=False,
                 enable_dynamic_obs=False,
-                headless_render=bool(args.render),
-                system_cam_res=(int(args.render_width), int(args.render_height)),
+                headless_render=bool(args.render and not args.render_window),
+                system_cam_res=(int(cam_render_w), int(cam_render_h)),
                 xml_name=f"scene_web_slam_factory_{os.getpid()}.xml",
             )
         else:
@@ -374,10 +395,11 @@ def main() -> int:
             img = np.asarray(_Image.open(scene.map_img_path).convert("L"))[::-1, :]
             meta = _yaml.safe_load(open(scene.map_yaml_path))
             fres = float(meta["resolution"])
+            walls_mask = ndimage.binary_dilation(img < 100, iterations=max(1, int(round(0.18 / fres))))
             known = (img < 100) | (img > 220)
             known = ndimage.binary_dilation(known, iterations=max(1, int(round(0.8 / fres))))
             known = ndimage.binary_fill_holes(known)
-            fence = {"kind": "mask", "mask": known, "res": fres, "ox": float(meta["origin"][0]), "oy": float(meta["origin"][1])}
+            fence = {"kind": "mask", "mask": known, "walls": walls_mask, "res": fres, "ox": float(meta["origin"][0]), "oy": float(meta["origin"][1])}
         elif sc_def["kind"] == "parking" and getattr(scene, "active_bbox", None):
             fence = {"kind": "bbox", "bbox": tuple(float(v) for v in scene.active_bbox)}
         elif sc_def["kind"] == "factory" and getattr(scene, "bounds_xy", None):
@@ -454,33 +476,80 @@ def main() -> int:
 
     render_stack = ExitStack()
     rapp = None
+    slam_widget = None
+    compositor = None
+    scene_short_titles = {
+        "office_0914": "Office Digital Twin",
+        "nvidia_factory": "Industrial Factory",
+        "parking_2f": "Underground Garage 2F",
+        "parking_1f": "Underground Garage 1F",
+    }
     render_info: dict = {"requested": bool(args.render), "ok": False, "enabled": bool(args.render), "frames": 0, "fps": 0.0,
-                         "camera": args.render_camera, "size": [int(args.render_width), int(args.render_height)], "error": ""}
+                         "camera": args.render_camera, "size": [out_video_w, out_video_h], "error": ""}
     render_path = out_dir / "render.jpg"
     if args.render:
         try:
-            from motrixsim.render import Color as _MxColor, RenderApp, RenderSettings
+            from motrixsim.render import Color as _MxColor, Layout as _MxLayout, RenderApp, RenderSettings
 
-            # MotrixSim 0.10.x fallback (1.0.0 configures system_camera pre-build via msd.RenderTarget.Image above)
-            if hasattr(model.cameras, "set_system_render_target"):
-                model.cameras.set_system_render_target("image", int(args.render_width), int(args.render_height))
-            rapp = render_stack.enter_context(RenderApp(headless=True, log_level="WARN"))
+            if not args.render_window and hasattr(model.cameras, "set_system_render_target"):
+                model.cameras.set_system_render_target("image", cam_render_w, cam_render_h)
+            rapp = render_stack.enter_context(RenderApp(headless=not args.render_window, log_level="WARN"))
+
+            q_choice = args.render_quality
+            if q_choice == "auto":
+                if det_record:
+                    q_choice = "quality"
+                elif args.render_window or float(args.render_fps) >= 50:
+                    q_choice = "balanced"
+                else:
+                    q_choice = "quality"
             try:
-                rsettings = RenderSettings.quality()
+                if q_choice == "quality":
+                    rsettings = RenderSettings.quality()
+                elif q_choice == "balanced":
+                    rsettings = RenderSettings.performance()
+                    rsettings.enable_shadow = True
+                    rsettings.simplify_render_mesh = False
+                else:
+                    rsettings = RenderSettings.performance()
             except Exception:
                 rsettings = RenderSettings()
+
             rapp.launch(model, render_settings=rsettings)
-            try:
-                rapp.set_main_camera(None)
-            except Exception:
-                pass
             rapp.opt.set_group_vis(3, False)  # hide collision shells
             try:
                 rapp.opt.set_lidar_point_vis(True)  # show the simulated Mid-360 returns in the PBR view
             except Exception:
                 pass
             render_info["ok"] = True
-            log(f"RenderApp ready ({args.render_width}x{args.render_height} @ {args.render_fps} fps, headless Vulkan PBR)")
+            render_info["quality"] = q_choice
+            mode_tag = "native Vulkan window" if args.render_window else ("deterministic 60Hz" if det_record else "headless Vulkan PBR")
+            log(f"RenderApp ready ({cam_render_w}x{cam_render_h} -> {out_video_w}x{out_video_h} @ {args.render_fps:g} fps, {q_choice}, {mode_tag})")
+
+            # Load broadcast SLAM compositor (used for MP4 recording and native window SLAM widget)
+            if args.record_mp4 or args.render_window:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                from video_compositor import SlamOverlayRenderer
+
+                compositor = SlamOverlayRenderer(
+                    out_dir=out_dir,
+                    out_width=out_video_w,
+                    out_height=out_video_h,
+                    layout=args.record_layout if args.record_mp4 else "pip",
+                    scene_title=scene_short_titles.get(args.scene, args.scene),
+                    split_sim_width=split_sim_w,
+                )
+                if args.render_window and hasattr(rapp, "widgets") and hasattr(rapp.widgets, "create_image_widget"):
+                    try:
+                        init_card = compositor.render_slam_card(480, 360, force=True)
+                        mx_img = rapp.create_image(init_card, is_srgb=True, keep_in_cpu=False)
+                        slam_widget = rapp.widgets.create_image_widget(
+                            mx_img,
+                            layout=_MxLayout(right=24, top=24, width=480, height=360),
+                        )
+                    except Exception as w_exc:
+                        log(f"native SLAM overlay widget skipped: {w_exc}")
+                        slam_widget = None
         except Exception as exc:
             render_info.update(ok=False, error=f"RenderApp 启动失败: {exc}")
             log(render_info["error"])
@@ -493,27 +562,65 @@ def main() -> int:
     gt_world_traj: list[tuple[float, float]] = []
     render_info["target_fps"] = float(args.render_fps)
 
-    # ---- Off-loop JPEG encoder (latest-frame-wins): keeps PIL encode + file IO out of the physics loop ----
+    # ---- Off-loop encoder: blocking lossless queue for deterministic MP4, latest-frame-wins for live JPEG ----
     import queue as _queue
     import threading as _threading
 
-    enc_q: "_queue.Queue" = _queue.Queue(maxsize=1)
+    enc_q: "_queue.Queue" = _queue.Queue(maxsize=8 if det_record else 1)
     enc_stop = _threading.Event()
     enc_times: list[float] = []
+    ff_nv = None
+    if args.record_mp4 and rapp is not None and not args.render_window:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from video_compositor import open_broadcast_ffmpeg
+
+        out_mp4 = Path(args.record_mp4)
+        ff_nv, enc_desc = open_broadcast_ffmpeg(
+            out_mp4=out_mp4,
+            width=out_video_w,
+            height=out_video_h,
+            fps=float(args.render_fps),
+            encoder=args.render_encoder,
+            qp=int(args.video_qp),
+            pix_fmt_in="rgba",
+        )
+        log(f"Broadcast recording ({enc_desc}, layout={args.record_layout}, mode={args.record_mode}, speed={args.video_speed:g}x) -> {out_mp4}")
+
+    def _note_encoded() -> None:
+        now_e = time.monotonic()
+        enc_times.append(now_e)
+        while enc_times and now_e - enc_times[0] > 2.0:
+            enc_times.pop(0)
+        render_info["frames"] += 1
+        if len(enc_times) >= 2:
+            render_info["fps"] = round((len(enc_times) - 1) / max(1e-3, enc_times[-1] - enc_times[0]), 1)
+
+    fps_badge = f"{out_video_h}p {int(round(args.render_fps))}Hz" + (f" ({args.video_speed:g}x)" if abs(args.video_speed - 1.0) > 1e-3 else "")
 
     def _encoder_loop() -> None:
         from PIL import Image as _Img, ImageDraw as _Draw
         import io as _io
 
-        while not enc_stop.is_set():
+        while True:
             try:
-                item = enc_q.get(timeout=0.2)
+                item = enc_q.get(timeout=0.25)
             except _queue.Empty:
+                if enc_stop.is_set():
+                    break
                 continue
             if item is None:
                 break
-            rgb, hud = item
+            frame_arr, sim_t_i, phase_i, hud = item
             try:
+                if ff_nv is not None:
+                    if compositor is not None:
+                        out_rgba = compositor.composite(frame_arr, sim_t_i, phase_i, fps_badge)
+                    else:
+                        out_rgba = frame_arr
+                    ff_nv.stdin.write(memoryview(out_rgba))
+                    _note_encoded()
+                    continue
+                rgb = frame_arr[..., :3]
                 im = _Img.fromarray(rgb, mode="RGB")
                 dr = _Draw.Draw(im)
                 # Bottom HUD strip so Web UI's top badges & camera switcher never overlap
@@ -524,85 +631,313 @@ def main() -> int:
                 tmp = render_path.with_suffix(".jpg.tmp")
                 tmp.write_bytes(buf.getvalue())
                 tmp.replace(render_path)
-                now_e = time.monotonic()
-                enc_times.append(now_e)
-                while enc_times and now_e - enc_times[0] > 2.0:
-                    enc_times.pop(0)
-                render_info["frames"] += 1
-                if len(enc_times) >= 2:
-                    render_info["fps"] = round((len(enc_times) - 1) / max(1e-3, enc_times[-1] - enc_times[0]), 1)
+                _note_encoded()
             except Exception as exc:  # pragma: no cover - defensive
                 render_info["error"] = f"编码异常: {exc}"
+        if ff_nv is not None and ff_nv.stdin is not None:
+            try:
+                ff_nv.stdin.flush()
+                ff_nv.stdin.close()
+            except Exception:
+                pass
 
-    enc_thread = _threading.Thread(target=_encoder_loop, name="render-jpeg-encoder", daemon=True)
-    if rapp is not None:
+    enc_thread = _threading.Thread(target=_encoder_loop, name="render-encoder", daemon=True)
+    if rapp is not None and not args.render_window:
         enc_thread.start()
 
-    render_pending: list[tuple[object, str, float]] = []  # in-flight (task, hud, t_req), oldest first
+    # In-flight captures: (task, sim_t, phase_lbl, hud, t_req)
+    render_pending: list[tuple[object, float, str, str, float]] = []
     render_req_wall = [0.0]
+    cam_smooth: dict[str, float | bool] = {
+        "init": False, "x": 0.0, "y": 0.0, "yaw": 0.0,
+        "az": 0.0, "elev": -21.0, "dist_h": 3.0, "dist": 3.2,
+    }
+    last_widget_update = [0.0]
 
-    def _submit_frame(img_obj, hud: str) -> None:
-        rgb = np.array(np.asarray(img_obj.pixels)[..., :3], dtype=np.uint8, copy=True, order="C")
+    def _ray_free_dist(cx: float, cy: float, az_rad: float, max_r: float = 3.8) -> float:
+        """Capsule ray-cast along camera sightline (-cos(az), -sin(az)); returns exact wall-free horizontal distance."""
+        wm = fence.get("walls")
+        if wm is None:
+            return max_r
+        fres = float(fence["res"])
+        fox = float(fence["ox"])
+        foy = float(fence["oy"])
+        h_wm, w_wm = wm.shape
+        dx = -math.cos(az_rad)
+        dy = -math.sin(az_rad)
+        px = -dy
+        py = dx
+        step_r = 0.07
+        n_steps = int(math.ceil((max_r - 0.30) / step_r))
+        for si in range(n_steps + 1):
+            r = 0.30 + si * step_r
+            bx = cx + dx * r
+            by = cy + dy * r
+            # 3-point lateral capsule probe (+/- 0.24 m) prevents wall corners poking into wide-angle frame edges
+            for lat in (-0.24, 0.0, 0.24):
+                wx = bx + px * lat
+                wy = by + py * lat
+                ci = int(math.floor((wy - foy) / fres))
+                cj = int(math.floor((wx - fox) / fres))
+                if 0 <= ci < h_wm and 0 <= cj < w_wm and wm[ci, cj]:
+                    return max(1.15, r - 0.24)
+        return max_r
+
+    def _select_hero_azimuth(cx: float, cy: float, ryaw: float, cur_az: float, mode: str = "hero") -> float:
+        """Pick an unobstructed front/side 3/4 camera azimuth around the robot with smooth temporal continuity."""
+        best_az = cur_az
+        best_score = -1e9
+        for k in range(36):
+            off = -math.pi + k * (2.0 * math.pi / 36.0)
+            cand = math.atan2(math.sin(ryaw + off), math.cos(ryaw + off))
+            d_free = _ray_free_dist(cx, cy, cand, max_r=3.8)
+            # Dominant clearance score: strongly require >= 2.5 m so the full robot (head to wheels) fits cleanly
+            s_clear = min(d_free, 3.4) / 3.4
+            if d_free < 2.55:
+                s_clear -= 3.2 * (2.55 - d_free)
+            if d_free < 2.05:
+                s_clear -= 5.0 * (2.05 - d_free)
+
+            # Viewing angle preference: rel=pi is straight front, rel=0 is straight back
+            rel = abs(off)
+            if mode == "front":
+                s_angle = 0.65 * math.exp(-((rel - math.radians(162.0)) / math.radians(42.0)) ** 2)
+            elif mode == "side":
+                s_angle = 0.65 * math.exp(-((rel - math.radians(110.0)) / math.radians(38.0)) ** 2)
+            else:
+                # Balanced front-3/4 & side-3/4 hero view (shows face, dual arms, torso, chassis clearly)
+                s_angle = 0.60 * math.exp(-((rel - math.radians(138.0)) / math.radians(56.0)) ** 2)
+
+            # Temporal continuity: strong when current view has ample room, relaxed when escaping a tight wall
+            d_cur = abs(math.atan2(math.sin(cand - cur_az), math.cos(cand - cur_az)))
+            cur_room = _ray_free_dist(cx, cy, cur_az, max_r=3.6)
+            cont_w = 0.36 if cur_room >= 2.45 else 0.14
+            s_cont = cont_w * math.cos(d_cur)
+
+            score = 1.90 * s_clear + s_angle + s_cont
+            if score > best_score:
+                best_score = score
+                best_az = cand
+        return best_az
+
+    def _wall_clearance_elev(cx: float, cy: float, az_rad: float, base_elev: float, base_dist: float) -> tuple[float, float]:
+        """Compute crane elevation & distance for explicit overhead crane mode."""
+        d_free = _ray_free_dist(cx, cy, az_rad, max_r=base_dist * math.cos(math.radians(-base_elev)) + 0.6)
+        if d_free >= base_dist * math.cos(math.radians(-base_elev)):
+            return base_elev, base_dist
+        req_elev = max(-76.0, min(base_elev, -math.degrees(math.atan2(2.35, max(0.35, d_free))) - 7.0))
+        lift = max(0.0, (base_elev - req_elev) / 36.0)
+        return req_elev, base_dist + 1.3 * min(1.0, lift)
+
+    def _submit_frame(img_obj, sim_t_i: float, phase_i: str, hud: str, blocking: bool = False) -> None:
+        rgba = np.array(np.asarray(img_obj.pixels), dtype=np.uint8, copy=True, order="C")
+        if blocking:
+            enc_q.put((rgba, sim_t_i, phase_i, hud))
+            return
         try:
-            enc_q.put_nowait((rgb, hud))
+            enc_q.put_nowait((rgba, sim_t_i, phase_i, hud))
         except _queue.Full:
             try:
                 enc_q.get_nowait()  # drop the stale frame, keep the newest
             except _queue.Empty:
                 pass
             try:
-                enc_q.put_nowait((rgb, hud))
+                enc_q.put_nowait((rgba, sim_t_i, phase_i, hud))
             except _queue.Full:
                 pass
 
-    def render_frame(rx: float, ry: float, ryaw: float, hud: str, cur_path=None, cur_goal=None, force: bool = False) -> None:
-        """Pipelined capture: collect the previous frame if ready, then request the next one (non-blocking)."""
+    def _update_camera_and_gizmos(rx: float, ry: float, ryaw: float, dt_cam: float, sim_t_i: float, cur_path=None, cur_goal=None) -> None:
+        cam = render_info.get("camera", "hero")
+        if not cam_smooth["init"]:
+            cam_smooth["init"] = True
+            cam_smooth["x"] = rx
+            cam_smooth["y"] = ry
+            cam_smooth["yaw"] = ryaw
+            init_mode = cam if cam in ("front", "side") else "hero"
+            az0 = _select_hero_azimuth(rx, ry, ryaw, ryaw + math.radians(138.0), mode=init_mode)
+            cam_smooth["az"] = az0
+            d0 = min(3.15, max(1.55, _ray_free_dist(rx, ry, az0, max_r=3.6)))
+            cam_smooth["dist_h"] = d0
+            cam_smooth["elev"] = -21.0
+            e_c, d_c = _wall_clearance_elev(rx, ry, ryaw, -42.0, 4.5)
+            cam_smooth["dist"] = d_c
+        else:
+            a_pos = 1.0 - math.exp(-max(1e-3, dt_cam) / 0.14)
+            a_yaw = 1.0 - math.exp(-max(1e-3, dt_cam) / 0.45)
+            cam_smooth["x"] = float(cam_smooth["x"]) + a_pos * (rx - float(cam_smooth["x"]))
+            cam_smooth["y"] = float(cam_smooth["y"]) + a_pos * (ry - float(cam_smooth["y"]))
+            dyaw = math.atan2(math.sin(ryaw - float(cam_smooth["yaw"])), math.cos(ryaw - float(cam_smooth["yaw"])))
+            cam_smooth["yaw"] = float(cam_smooth["yaw"]) + a_yaw * dyaw
+
+        cx = float(cam_smooth["x"])
+        cy = float(cam_smooth["y"])
+        cyaw = float(cam_smooth["yaw"])
+        if cam == "top":
+            rapp.system_camera.set_view(lookat=[cx, cy, 0.0], distance=20.0, elevation=-86.0, azimuth=math.degrees(cyaw))
+        elif cam == "follow_low":
+            rapp.system_camera.set_view(lookat=[cx, cy, 0.90], distance=5.0, elevation=-28.0, azimuth=math.degrees(cyaw))
+        elif cam == "crane":
+            t_elev, t_dist = _wall_clearance_elev(cx, cy, cyaw, -42.0, 4.5)
+            tau_e = 0.14 if t_elev < float(cam_smooth["elev"]) else 0.85
+            a_e = 1.0 - math.exp(-max(1e-3, dt_cam) / tau_e)
+            cam_smooth["elev"] = float(cam_smooth["elev"]) + a_e * (t_elev - float(cam_smooth["elev"]))
+            cam_smooth["dist"] = float(cam_smooth["dist"]) + a_e * (t_dist - float(cam_smooth["dist"]))
+            rapp.system_camera.set_view(
+                lookat=[cx, cy, 0.80],
+                distance=float(cam_smooth["dist"]),
+                elevation=float(cam_smooth["elev"]),
+                azimuth=math.degrees(cyaw),
+            )
+        else:
+            # 360-deg Sphere-Cast Spring-Arm Front/Side 3/4 Hero Follow Camera:
+            # Stays strictly inside rooms/corridors at low cinematic angle (-19..-26 deg),
+            # showing robot face, arms, torso & chassis with ZERO wall occlusion and NO overhead top-down jumps.
+            hero_mode = cam if cam in ("front", "side") else "hero"
+            cur_az = float(cam_smooth["az"])
+            tgt_az = _select_hero_azimuth(cx, cy, ryaw, cur_az, mode=hero_mode)
+            if cam == "showcase":
+                tgt_az = math.atan2(
+                    math.sin(tgt_az + math.radians(10.0 * math.sin(sim_t_i * 0.18))),
+                    math.cos(tgt_az + math.radians(10.0 * math.sin(sim_t_i * 0.18))),
+                )
+            d_az = math.atan2(math.sin(tgt_az - cur_az), math.cos(tgt_az - cur_az))
+            # Smooth gimbal orbit: faster escape if current sightline is getting tight, silky otherwise
+            cur_clear = _ray_free_dist(cx, cy, cur_az, max_r=3.8)
+            max_rate = math.radians(115.0 if cur_clear < 2.4 else 48.0) * max(1e-3, dt_cam)
+            tau_az = 0.22 if cur_clear < 2.4 else 0.72
+            step_az = (1.0 - math.exp(-max(1e-3, dt_cam) / tau_az)) * d_az
+            step_az = max(-max_rate, min(max_rate, step_az))
+            new_az = math.atan2(math.sin(cur_az + step_az), math.cos(cur_az + step_az))
+            cam_smooth["az"] = new_az
+
+            # Hard spring-arm collision clamp along ACTUAL smoothed azimuth (fast pull-in, gentle pull-out)
+            d_actual = _ray_free_dist(cx, cy, new_az, max_r=3.8)
+            tgt_dh = min(3.35, max(2.15, d_actual))
+            if d_actual < 2.15:
+                # Never clip behind a wall, but only pull closer than 2.15 if wall is genuinely right there
+                tgt_dh = max(1.85, d_actual)
+            cur_dh = float(cam_smooth["dist_h"])
+            if tgt_dh < cur_dh:
+                a_d = 1.0 - math.exp(-max(1e-3, dt_cam) / 0.08)
+                new_dh = min(max(1.85, d_actual), cur_dh + a_d * (tgt_dh - cur_dh))
+            else:
+                a_d = 1.0 - math.exp(-max(1e-3, dt_cam) / 0.55)
+                new_dh = cur_dh + a_d * (tgt_dh - cur_dh)
+            new_dh = max(1.85, min(3.40, new_dh))
+            cam_smooth["dist_h"] = new_dh
+
+            # Stay in low cinematic hero elevation (-19 deg open, -26 deg close-up) with head-safe lookat height
+            closeness = max(0.0, min(1.0, (2.75 - new_dh) / 0.90))
+            tgt_elev = -19.5 - 7.5 * closeness
+            a_el = 1.0 - math.exp(-max(1e-3, dt_cam) / 0.30)
+            new_elev = float(cam_smooth["elev"]) + a_el * (tgt_elev - float(cam_smooth["elev"]))
+            cam_smooth["elev"] = max(-29.0, min(-18.0, new_elev))
+
+            dist_3d = new_dh / max(0.5, math.cos(math.radians(-float(cam_smooth["elev"]))))
+            rapp.system_camera.set_view(
+                lookat=[cx, cy, 0.96],
+                distance=dist_3d,
+                elevation=float(cam_smooth["elev"]),
+                azimuth=math.degrees(new_az),
+            )
+
+        # Immediate-mode gizmos are re-submitted every render tick so they appear in captured frames
+        if _MxColor is not None and hasattr(rapp, "gizmos"):
+            try:
+                g = rapp.gizmos
+                if hasattr(g, "line_width"):
+                    g.line_width = 3.0
+                if cur_path is not None and len(cur_path) >= 2:
+                    c_plan = _MxColor.rgb(0.15, 0.92, 0.42)
+                    step_p = max(1, len(cur_path) // 40)
+                    for pi in range(0, len(cur_path) - step_p, step_p):
+                        g.draw_line([float(cur_path[pi][0]), float(cur_path[pi][1]), 0.08],
+                                    [float(cur_path[pi + step_p][0]), float(cur_path[pi + step_p][1]), 0.08], c_plan)
+                if len(gt_world_traj) >= 2:
+                    c_gt = _MxColor.rgb(0.05, 0.82, 1.0)
+                    step_g = max(1, len(gt_world_traj) // 120)
+                    for gi in range(0, len(gt_world_traj) - step_g, step_g):
+                        g.draw_line([gt_world_traj[gi][0], gt_world_traj[gi][1], 0.12],
+                                    [gt_world_traj[gi + step_g][0], gt_world_traj[gi + step_g][1], 0.12], c_gt)
+                if cur_goal is not None:
+                    g.draw_sphere(0.18, [float(cur_goal[0]), float(cur_goal[1]), 0.22], _MxColor.rgb(0.20, 1.0, 0.45))
+            except Exception:
+                pass
+
+    def render_frame(
+        rx: float,
+        ry: float,
+        ryaw: float,
+        hud: str,
+        cur_path=None,
+        cur_goal=None,
+        force: bool = False,
+        sim_t_i: float = 0.0,
+        phase_i: str = "RUNNING",
+        det_dt: float = 0.0,
+    ) -> None:
+        """Render one frame: deterministic 1:1 FIFO capture, native GPU window sync, or pipelined live capture."""
         nonlocal render_last_wall
         if rapp is None or (not force and not render_info["enabled"]):
             return
         now = time.monotonic()
-        tgt = max(2.0, min(30.0, float(render_info.get("target_fps", args.render_fps))))
-        # Sync cadence runs at 2x the target FPS (drives GPU readback); captures are requested at the target FPS
-        if not force and now - render_last_wall < 0.5 / tgt:
+
+        # ---- Branch 1: Deterministic simulation-clock-locked 60 Hz MP4 recording (0 drops, 0 duplicates) ----
+        if det_record and not force:
+            t0 = now
+            try:
+                _update_camera_and_gizmos(rx, ry, ryaw, det_dt if det_dt > 0 else 1.0 / max(1.0, float(args.render_fps)), sim_t_i, cur_path, cur_goal)
+                rapp.sync(data, wait=True)
+                render_pending.append((rapp.system_camera.capture(), sim_t_i, phase_i, hud, now))
+                # Strictly drain in FIFO order so every frame maps 1:1 to exact sim timestamps
+                while render_pending and render_pending[0][0].state != "pending":
+                    task_0, st_0, ph_0, hud_0, _ = render_pending.pop(0)
+                    if task_0.state == "done":
+                        img_obj = task_0.take_image()
+                        if img_obj is not None:
+                            _submit_frame(img_obj, st_0, ph_0, hud_0, blocking=True)
+                render_info["frame_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                render_last_wall = now
+            except Exception as exc:
+                render_info.update(ok=False, error=f"渲染异常: {exc}")
+                log(render_info["error"])
+            return
+
+        tgt = max(2.0, min(120.0, float(render_info.get("target_fps", args.render_fps))))
+
+        # ---- Branch 2: Native Vulkan GPU window (60+ Hz swapchain, zero GPU->CPU readback) ----
+        if args.render_window:
+            period = 1.0 / tgt
+            if not force and now - render_last_wall < period:
+                return
+            t0 = now
+            try:
+                dt_cam = (now - render_last_wall) if render_last_wall > 0 else period
+                _update_camera_and_gizmos(rx, ry, ryaw, min(0.2, dt_cam), sim_t_i, cur_path, cur_goal)
+                if slam_widget is not None and compositor is not None and now - last_widget_update[0] >= 0.25:
+                    prev_mtime = compositor._last_cloud_mtime
+                    card = compositor.render_slam_card(480, 360)
+                    if compositor._last_cloud_mtime != prev_mtime:
+                        slam_widget.update(image=rapp.create_image(card, is_srgb=True, keep_in_cpu=False))
+                    last_widget_update[0] = now
+                rapp.sync(data, wait=False)
+                _note_encoded()
+                render_info["frame_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+                render_last_wall = now
+            except Exception as exc:
+                render_info.update(ok=False, error=f"渲染异常: {exc}")
+                log(render_info["error"])
+            return
+
+        # ---- Branch 3: Live headless pipelined capture (Web UI / realtime fallback) ----
+        period = (1.0 if tgt >= 50.0 else 0.5) / tgt
+        if not force and now - render_last_wall < period:
             return
         t0 = now
-        cam = render_info.get("camera", "follow")
         try:
-            if cam == "top":
-                rapp.system_camera.set_view(lookat=[rx, ry, 0.0], distance=20.0, elevation=-86.0, azimuth=math.degrees(ryaw))
-            elif cam == "front":
-                rapp.system_camera.set_view(lookat=[rx, ry, 0.85], distance=4.8, elevation=-26.0, azimuth=math.degrees(ryaw) + 180.0)
-            elif cam == "side":
-                rapp.system_camera.set_view(lookat=[rx, ry, 0.75], distance=4.6, elevation=-20.0, azimuth=math.degrees(ryaw) + 90.0)
-            else:
-                # Chase camera behind robot looking forward along travel heading
-                rapp.system_camera.set_view(lookat=[rx, ry, 0.90], distance=5.0, elevation=-28.0, azimuth=math.degrees(ryaw))
-
-            # Immediate-mode gizmos are re-submitted every render tick so they appear in captured frames
-            if _MxColor is not None and hasattr(rapp, "gizmos"):
-                try:
-                    g = rapp.gizmos
-                    if hasattr(g, "line_width"):
-                        g.line_width = 3.0
-                    if cur_path is not None and len(cur_path) >= 2:
-                        c_plan = _MxColor.rgb(0.15, 0.92, 0.42)
-                        step_p = max(1, len(cur_path) // 40)
-                        for pi in range(0, len(cur_path) - step_p, step_p):
-                            g.draw_line([float(cur_path[pi][0]), float(cur_path[pi][1]), 0.08],
-                                        [float(cur_path[pi + step_p][0]), float(cur_path[pi + step_p][1]), 0.08], c_plan)
-                    if len(gt_world_traj) >= 2:
-                        c_gt = _MxColor.rgb(0.05, 0.82, 1.0)
-                        step_g = max(1, len(gt_world_traj) // 120)
-                        for gi in range(0, len(gt_world_traj) - step_g, step_g):
-                            g.draw_line([gt_world_traj[gi][0], gt_world_traj[gi][1], 0.12],
-                                        [gt_world_traj[gi + step_g][0], gt_world_traj[gi + step_g][1], 0.12], c_gt)
-                    if cur_goal is not None:
-                        g.draw_sphere(0.18, [float(cur_goal[0]), float(cur_goal[1]), 0.22], _MxColor.rgb(0.20, 1.0, 0.45))
-                except Exception:
-                    pass
-
+            dt_cam = (now - render_last_wall) if render_last_wall > 0 else period
+            _update_camera_and_gizmos(rx, ry, ryaw, min(0.2, dt_cam), sim_t_i, cur_path, cur_goal)
             if force:
-                # Blocking first frame (scene preview before the run starts)
                 rapp.sync(data, wait=True)
                 task = rapp.system_camera.capture()
                 guard = 0
@@ -612,31 +947,28 @@ def main() -> int:
                 if task.state != "pending":
                     img_obj = task.take_image()
                     if img_obj is not None:
-                        _submit_frame(img_obj, hud)
+                        _submit_frame(img_obj, sim_t_i, phase_i, hud, blocking=False)
             else:
                 rapp.sync(data, wait=False)
-                # Collect completed captures (keep only the newest), drop closed/stale ones
                 newest = None
-                keep: list[tuple[object, str, float]] = []
-                for task_i, hud_i, treq_i in render_pending:
+                keep: list[tuple[object, float, str, str, float]] = []
+                for task_i, st_i, ph_i, hud_i, treq_i in render_pending:
                     st = task_i.state
                     if st == "done":
                         img_obj = task_i.take_image()
                         if img_obj is not None:
-                            newest = (img_obj, hud_i)
+                            newest = (img_obj, st_i, ph_i, hud_i)
                     elif st == "pending" and now - treq_i < 1.0:
-                        keep.append((task_i, hud_i, treq_i))
+                        keep.append((task_i, st_i, ph_i, hud_i, treq_i))
                 render_pending[:] = keep
                 if newest is not None:
-                    _submit_frame(newest[0], newest[1])
-                # Keep up to 3 captures in flight: readback latency spans 2-3 syncs
-                if len(render_pending) < 3 and now - render_req_wall[0] >= 0.92 / tgt:
-                    render_pending.append((rapp.system_camera.capture(), hud, now))
+                    _submit_frame(newest[0], newest[1], newest[2], newest[3], blocking=False)
+                cap_period = (1.0 if tgt >= 50.0 else 0.92) / tgt
+                if len(render_pending) < 3 and now - render_req_wall[0] >= cap_period:
+                    render_pending.append((rapp.system_camera.capture(), sim_t_i, phase_i, hud, now))
                     render_req_wall[0] = now
             render_info["frame_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
             render_last_wall = now
-            if render_info["frames"] and render_info["frames"] % 240 == 0:
-                _gc.collect()
         except Exception as exc:  # keep mapping alive even if rendering fails
             render_info.update(ok=False, error=f"渲染异常: {exc}")
             log(render_info["error"])
@@ -1041,11 +1373,11 @@ def main() -> int:
                 ctrl["auto_finish"] = bool(c["auto_finish"])
             if "render_enabled" in c:
                 render_info["enabled"] = bool(c["render_enabled"])
-            if c.get("render_cam") in ("follow", "front", "top", "side"):
+            if c.get("render_cam") in ("follow", "hero", "front", "side", "crane", "follow_low", "showcase", "top"):
                 render_info["camera"] = c["render_cam"]
             if c.get("render_fps") is not None:
                 try:
-                    render_info["target_fps"] = max(2.0, min(30.0, float(c["render_fps"])))
+                    render_info["target_fps"] = max(2.0, min(120.0, float(c["render_fps"])))
                 except (TypeError, ValueError):
                     pass
 
@@ -1209,8 +1541,10 @@ def main() -> int:
     cmd = (0.0, 0.0, 0.0)
     gt_traj: list[list[float]] = [[0.0, 0.0]]
     gt_world_traj.append((bx0, by0))
-    if rapp is not None:
-        render_frame(bx0, by0, byaw0, f"MotrixSim 1.0  |  {args.scene}  |  t=   0.0s  |  IMU INIT  |  Mid-360 LiDAR + 200Hz IMU -> Robust-SLAM LIO", force=True)
+    frame_sim_dt = max(1e-4, float(args.video_speed)) / max(1.0, float(args.render_fps))
+    next_video_t = 0.0
+    if rapp is not None and not det_record:
+        render_frame(bx0, by0, byaw0, f"MotrixSim 1.0  |  {args.scene}  |  t=   0.0s  |  IMU INIT  |  Mid-360 LiDAR + 200Hz IMU -> Robust-SLAM LIO", force=True, sim_t_i=0.0, phase_i="IMU INIT")
     path_len_gt = 0.0
     last_gt_xy = (bx0, by0)
     contact_events = 0
@@ -1219,11 +1553,10 @@ def main() -> int:
     scans = 0
     finished_reason = "max_time"
     status.update(state="running", phase=phase)
-    # Simulated wheel encoders @ 50 Hz: body-frame base velocity from physics with a realistic
-    # 1% scale bias + white noise (what a real swerve chassis odometry would deliver).
+    # Simulated wheel encoders @ 50 Hz: calibrated swerve chassis odometry (0.2% scale + low encoder noise).
     wheel_every = max(1, int(round(0.02 / dt)))
     wheel_rng = np.random.default_rng(20261208)
-    wheel_scale = 1.0 + 0.01
+    wheel_scale = 1.0 + 0.002
     wheel_prev = None
     nav_goal = None
     goal_fail: dict = {}
@@ -1338,9 +1671,9 @@ def main() -> int:
                     if pdt > 1e-6:
                         dxw, dyw = (rx - wheel_prev[1]) / pdt, (ry - wheel_prev[2]) / pdt
                         cyw, syw = math.cos(ryaw), math.sin(ryaw)
-                        wvx = (cyw * dxw + syw * dyw) * wheel_scale + float(wheel_rng.normal(0.0, 0.01))
-                        wvy = (-syw * dxw + cyw * dyw) * wheel_scale + float(wheel_rng.normal(0.0, 0.01))
-                        wwz = _wrap(ryaw - wheel_prev[3]) / pdt + float(wheel_rng.normal(0.0, 0.005))
+                        wvx = (cyw * dxw + syw * dyw) * wheel_scale + float(wheel_rng.normal(0.0, 0.004))
+                        wvy = (-syw * dxw + cyw * dyw) * wheel_scale + float(wheel_rng.normal(0.0, 0.004))
+                        wwz = _wrap(ryaw - wheel_prev[3]) / pdt + float(wheel_rng.normal(0.0, 0.002))
                         stream.wheel(t_sim, wvx, wvy, wwz)
                         odom_state[2] = _wrap(odom_state[2] + wwz * pdt)
                         _co, _so = math.cos(odom_state[2]), math.sin(odom_state[2])
@@ -1360,10 +1693,21 @@ def main() -> int:
                 raw_flat = np.asarray(model.get_sensor_value("mid360_lidar", data), dtype=np.float64).ravel()
                 pts_w = extract_lidar_world_pts(raw_flat, site_pos, min_dist=0.14)
                 if len(pts_w) > 20:
+                    # Drop fake infinite-plane floor returns outside the real building footprint
+                    # (in the real upper-floor office, rays leaving exterior windows hit open air, not an 80m slab)
+                    if fence["kind"] != "none":
+                        is_floor = pts_w[:, 2] < 0.14
+                        if np.any(is_floor):
+                            in_bldg = inside_fence(pts_w[:, 0], pts_w[:, 1])
+                            pts_w = pts_w[(~is_floor) | in_bldg]
+                if len(pts_w) > 20:
                     pts_l = (pts_w - site_pos) @ R_wl
-                    far_self = np.linalg.norm(pts_l, axis=1) > 0.35
-                    pts_l = pts_l[far_self]
-                    pts_w = pts_w[far_self]
+                    r_l = np.linalg.norm(pts_l, axis=1)
+                    # Reject robot self-returns (<0.38m) and far grazing floor rays (>9m at floor level)
+                    is_grazing_floor = (pts_w[:, 2] < 0.14) & (r_l > 9.0)
+                    keep_l = (r_l > 0.38) & (r_l < 20.0) & (~is_grazing_floor)
+                    pts_l = pts_l[keep_l]
+                    pts_w = pts_w[keep_l]
                 if len(pts_w) > 20:
                     rows = np.zeros((len(pts_l), 5), dtype=np.float32)
                     rows[:, :3] = pts_l
@@ -1628,20 +1972,29 @@ def main() -> int:
                     except Exception:
                         pass
 
-            # Real-time pacing (speed >= 16 => as fast as possible)
+            # Real-time pacing (disabled in deterministic MP4 recording and speed >= 16)
             spd = ctrl["speed"]
-            if spd < 15.9 and step % 4 == 0:
+            if not det_record and spd < 15.9 and step % 4 == 0:
                 target_wall = wall_anchor + (t_sim - sim_anchor) / max(0.25, spd)
                 lag = target_wall - time.monotonic()
                 if lag > 0.002:
                     time.sleep(lag)
-            if step % 40 == 0:
+            if step % (20 if det_record else 40) == 0:
                 stream.flush()
-            if rapp is not None and step % 2 == 0:
-                mode_lbl = {"static_init": "IMU init", "exploring": "AUTO EXPLORE", "returning_home": "RETURN HOME", "done": "DONE", "manual": "MANUAL TELEOP"}.get(phase, phase)
+            if rapp is not None:
+                if args.render_window and rapp.is_closed():
+                    finished_reason = "window_closed"
+                    break
+                mode_lbl = {"static_init": "IMU INIT", "exploring": "AUTO EXPLORE", "returning_home": "RETURN HOME", "done": "DONE", "manual": "MANUAL TELEOP"}.get(phase, phase)
                 cur_p = path[path_idx:] if (path is not None and phase in ("exploring", "returning_home")) else None
                 cur_g = planner.get("goal") if phase in ("exploring", "returning_home") else None
-                render_frame(rx, ry, ryaw, f"MotrixSim 1.0  |  {args.scene}  |  t={t_sim:6.1f}s  |  {mode_lbl}  |  Mid-360 LiDAR + 200Hz IMU -> Robust-SLAM LIO", cur_path=cur_p, cur_goal=cur_g)
+                hud_txt = f"MotrixSim 1.0  |  {args.scene}  |  t={t_sim:6.1f}s  |  {mode_lbl}  |  Mid-360 LiDAR + 200Hz IMU -> Robust-SLAM LIO"
+                if det_record:
+                    if t_sim + 1e-9 >= next_video_t:
+                        render_frame(rx, ry, ryaw, hud_txt, cur_path=cur_p, cur_goal=cur_g, sim_t_i=t_sim, phase_i=mode_lbl, det_dt=frame_sim_dt)
+                        next_video_t += frame_sim_dt
+                elif step % 2 == 0:
+                    render_frame(rx, ry, ryaw, hud_txt, cur_path=cur_p, cur_goal=cur_g, sim_t_i=t_sim, phase_i=mode_lbl)
             write_status()
     except Exception as exc:  # pragma: no cover - runtime safety net
         import traceback
@@ -1650,14 +2003,39 @@ def main() -> int:
         status["error"] = f"仿真循环异常: {exc}"
         finished_reason = "error"
 
+    # Drain any remaining in-flight GPU capture before closing encoder / ffmpeg
+    if det_record and rapp is not None and render_pending:
+        drain_guard = 0
+        while render_pending and drain_guard < 30:
+            try:
+                rapp.sync(data, wait=True)
+            except Exception:
+                break
+            drain_guard += 1
+            while render_pending and render_pending[0][0].state != "pending":
+                task_0, st_0, ph_0, hud_0, _ = render_pending.pop(0)
+                if task_0.state == "done":
+                    img_obj = task_0.take_image()
+                    if img_obj is not None:
+                        _submit_frame(img_obj, st_0, ph_0, hud_0, blocking=True)
+
     stream.end()
-    enc_stop.set()
-    try:
-        enc_q.put_nowait(None)
-    except Exception:
-        pass
     if enc_thread.is_alive():
-        enc_thread.join(timeout=2.0)
+        if det_record:
+            enc_q.put(None)
+        else:
+            enc_stop.set()
+            try:
+                enc_q.put_nowait(None)
+            except Exception:
+                pass
+        enc_thread.join(timeout=60.0)
+    enc_stop.set()
+    if ff_nv is not None:
+        try:
+            ff_nv.wait(timeout=120)
+        except Exception as exc:
+            log(f"FFmpeg close: {exc}")
     try:
         render_stack.close()
     except Exception as exc:

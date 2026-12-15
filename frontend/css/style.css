@@ -1737,3 +1737,40 @@ dialog.robot-import-dialog:modal {width:min(940px, calc(100vw - 32px)); max-widt
   box-shadow: 0 3px 10px rgba(2, 132, 199, 0.38);
   pointer-events: none;
 }
+
+/* Motphys marketing shell: dark nav, white page, blue actions. */
+:root {
+  --bg-app: #f5f6f8;
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-light: #eff4ff;
+  --radius-lg: 12px;
+}
+.top-header {
+  background: #0c1424;
+  border-bottom: 0;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.primary-nav { border-left-color: rgba(255, 255, 255, 0.12); }
+.primary-nav .tab-btn { color: rgba(255, 255, 255, 0.72); }
+.primary-nav .tab-btn:hover { color: #fff; }
+.primary-nav .tab-btn[aria-selected="true"] { color: #fff; }
+.primary-nav .tab-btn[aria-selected="true"]::after { border-block-end-color: #60a5fa; }
+.header-environment { color: rgba(255, 255, 255, 0.62); }
+.motphys-brand-asset { filter: brightness(0) invert(1); }
+.brand-logo .loop-wordmark { color: #fff; }
+.robot-control-strip { background: #fff; }
+.btn { border-radius: 999px; }
+.btn-primary { box-shadow: 0 1px 2px rgba(37, 99, 235, 0.25); }
+#simSlamPanel {
+  background: #fff !important;
+  border: 1px solid #e7ebf0 !important;
+  border-left: 1px solid #e7ebf0 !important;
+  border-radius: 12px !important;
+  padding: 14px 16px !important;
+  font-size: 13px !important;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+#simSlamRenderBox { min-height: 420px !important; border-radius: 12px; }
+#simSlamRenderImg { max-height: 640px !important; }
+#simSlamEnvText { color: #64748b !important; }

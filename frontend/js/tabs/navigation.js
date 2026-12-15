@@ -5298,7 +5298,7 @@ export function initNavigationTab(container) {
   highlightBagSpeed(bagSelectedSpeed);
   highlightSimDrive("auto");
   highlightSimCam("follow");
-  setSlamSrcMode("bag");
+  setSlamSrcMode(new URLSearchParams(location.search).get("slam") === "sim" ? "sim" : "bag");
   refreshBagSources();
   // Resume an in-flight run after a page reload (e.g. a long MotrixSim exploration)
   api.getBagSlamStatus().then((st) => {

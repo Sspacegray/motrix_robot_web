@@ -1,0 +1,6 @@
+# MotrixSim itself is not listed. Use the copy already on the machine.
+numpy==2.4.6
+pillow==13.0.0
+scipy==1.17.1
+scikit-image==0.26.0
+PyYAML==6.0.3

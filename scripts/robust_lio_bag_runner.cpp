@@ -290,9 +290,9 @@ struct BestRangeLiveMap {
   std::unordered_map<int64_t, uint32_t> key2idx;
 
   void init(double v_m, double max_r_m) {
-    voxel_m = std::max(0.05, v_m);
+    voxel_m = std::max(0.04, v_m);
     inv_v = 1.0 / voxel_m;
-    max_range_m = std::max(6.0, std::min(24.0, max_r_m));
+    max_range_m = std::max(6.0, std::min(16.0, max_r_m));
     pts.clear();
     acc.clear();
     key2idx.clear();
@@ -344,7 +344,9 @@ struct BestRangeLiveMap {
   }
 
   void insertBodyCloud(const SE3d& pose, const PointCloud& cloud, uint8_t label) {
-    const double max_r2 = max_range_m * max_range_m;
+    // Keep ground hits tightly within reliable near-field (<=8 m) to prevent grazing floor-ring halos
+    const double eff_r = (label == 0) ? std::min(max_range_m, 8.0) : max_range_m;
+    const double max_r2 = eff_r * eff_r;
     const float flabel = static_cast<float>(label);
     // Keep crisp fine voxels for ground & walls, use coarser voxels for ceiling so 90%+ budget goes to structure
     const double iv = (label == 2) ? (1.0 / std::max(0.22, voxel_m * 2.2)) : inv_v;
@@ -355,6 +357,8 @@ struct BestRangeLiveMap {
       if (r2 < 0.25 || r2 > max_r2) continue;
       const float r = static_cast<float>(std::sqrt(r2));
       const Vec3d w = pose.transformPoint({pt.x, pt.y, pt.z});
+      // Reject grazing floor points misclassified into obstacle cloud (removes scattered floor speckle)
+      if (label == 1 && w.z < 0.16 && r > 2.0f) continue;
       const int32_t ix = static_cast<int32_t>(std::floor(w.x * iv));
       const int32_t iy = static_cast<int32_t>(std::floor(w.y * iv));
       const int32_t iz = static_cast<int32_t>(std::floor(w.z * iv));
@@ -1080,7 +1084,8 @@ int main(int argc, char** argv) {
       live_map.insertBodyCloud(out.map_body_pose, out.ground_cloud, 0);
       live_map.insertBodyCloud(out.map_body_pose, out.obstacle_cloud, 1);
       live_map.insertBodyCloud(out.map_body_pose, out.ceiling_cloud, 2);
-    } else if ((processed_cnt % 2) == 0) {
+    } else if (processed_cnt <= 15) {
+      // Bootstrap initial map immediately; afterwards use keyframes only to avoid raw odometry wall smearing
       live_map.insertBodyCloud(out.map_body_pose, out.ground_cloud, 0);
       live_map.insertBodyCloud(out.map_body_pose, out.obstacle_cloud, 1);
     }
