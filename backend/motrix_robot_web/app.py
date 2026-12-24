@@ -20,12 +20,15 @@ from fastapi.staticfiles import StaticFiles
 from .connectors import (
     DexW1ReadOnlyConnector,
     EdgeConnector,
+    G1RobustSlamConnector,
     PiperLeLabConnector,
     R1ProBridgeConnector,
     RobotConnector,
     Ros2BridgeConnector,
     build_default_mock_connectors,
+    g1_orin_descriptor,
     probe_edge_bridge,
+    probe_g1_robust_slam,
     probe_r1pro_bridge,
     probe_ros2_bridge,
 )
@@ -124,6 +127,9 @@ class AppContext:
             conn.start_background()
         elif desc.connector_type == "r1pro":
             conn = R1ProBridgeConnector(desc, desc.endpoint)
+            conn.start_background()
+        elif desc.connector_type == "g1_robust_slam":
+            conn = G1RobustSlamConnector(desc, desc.endpoint, desc.launcher_url)
             conn.start_background()
         elif desc.connector_type == "piper_lelab":
             conn = PiperLeLabConnector(desc, desc.endpoint)
@@ -233,6 +239,17 @@ class AppContext:
                 )
                 token = str(entry.get("control_token") or "")
                 self.connectors[rid] = R1ProBridgeConnector(desc, base_url, control_token=token)
+            elif ctype == "g1_robust_slam":
+                launcher_url = str(entry.get("launcher_url") or "")
+                desc = g1_orin_descriptor(
+                    robot_id=rid,
+                    name=name,
+                    base_url=base_url or "http://10.30.40.178:8090",
+                    launcher_url=launcher_url,
+                    readonly_only=readonly,
+                    notes=notes,
+                )
+                self.connectors[rid] = G1RobustSlamConnector(desc, desc.endpoint, desc.launcher_url)
             elif ctype == "piper_lelab":
                 desc = _piper_descriptor().model_copy(
                     update={"id": rid, "name": name, "mode": mode, "connector_type": "piper_lelab", "readonly_only": readonly, "network_note": notes}
@@ -456,7 +473,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         obs.motrix_mirror_clients = ctx.motrix_bridge.client_count
         auth = gate.snapshot()
         active_jobs = [j.model_dump() for j in ctx.store.list_jobs(robot_id=robot_id)[:12]]
-        return {
+        payload: dict[str, Any] = {
             "descriptor": conn.descriptor.model_dump(),
             "observation": obs.model_dump(),
             "authority": auth.model_dump(),
@@ -475,6 +492,9 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 for c in ctx.connectors.values()
             ],
         }
+        if isinstance(conn, G1RobustSlamConnector):
+            payload["g1_stack"] = conn.get_g1_stack_snapshot()
+        return payload
 
     @app.get("/api/robots/{robot_id}/state")
     def get_robot_state(robot_id: str) -> dict[str, Any]:
@@ -497,7 +517,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                     break
                 yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
                 conn_obj = ctx.connectors.get(robot_id)
-                is_live_stream = conn_obj is not None and conn_obj.descriptor.connector_type in ("edge", "r1pro", "ros2_bridge")
+                is_live_stream = conn_obj is not None and conn_obj.descriptor.connector_type in ("edge", "r1pro", "ros2_bridge", "g1_robust_slam")
                 await asyncio.sleep(0.04 if is_live_stream else 0.12)
 
         return StreamingResponse(event_stream(), media_type="text/event-stream")
@@ -614,6 +634,78 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             timeout_s=min(5.0, max(0.5, float(body.get("timeout_s") or 2.5))),
         )
 
+    @app.post("/api/robots/g1/probe")
+    def probe_g1_route(body: dict[str, Any]) -> dict[str, Any]:
+        return probe_g1_robust_slam(
+            base_url=str(body.get("base_url") or "http://10.30.40.178:8090"),
+            launcher_url=str(body.get("launcher_url") or ""),
+            timeout_s=min(5.0, max(0.5, float(body.get("timeout_s") or 2.5))),
+        )
+
+    @app.get("/api/robots/{robot_id}/g1-stack/status")
+    def get_g1_stack_status(robot_id: str) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        if not isinstance(conn, G1RobustSlamConnector):
+            raise SafetyError(400, "not_g1_connector", "仅 Unitree G1 Robust-SLAM 连接器支持全栈控制状态查询。")
+        return conn.fetch_g1_stack_status()
+
+    @app.get("/api/robots/{robot_id}/g1-stack/logs")
+    def get_g1_stack_logs(robot_id: str, tail: int = Query(80, ge=10, le=400)) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        if not isinstance(conn, G1RobustSlamConnector):
+            raise SafetyError(400, "not_g1_connector", "仅 Unitree G1 Robust-SLAM 连接器支持容器日志查询。")
+        return conn.fetch_g1_stack_logs(tail=tail)
+
+    @app.get("/api/robots/{robot_id}/g1-stack/sessions")
+    def get_g1_stack_sessions(robot_id: str) -> dict[str, Any]:
+        conn, _ = ctx.get_robot(robot_id)
+        if not isinstance(conn, G1RobustSlamConnector):
+            raise SafetyError(400, "not_g1_connector", "仅 Unitree G1 Robust-SLAM 连接器支持会话地图目录查询。")
+        return conn.fetch_g1_sessions()
+
+    @app.post("/api/robots/{robot_id}/g1-stack/start")
+    def start_g1_stack_route(robot_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Start or switch the Orin NX robust_slam_g1 Docker stack (always fail-closed nav_output_enabled=false)."""
+        conn, gate = ctx.get_robot(robot_id)
+        if not isinstance(conn, G1RobustSlamConnector):
+            raise SafetyError(400, "not_g1_connector", "仅 Unitree G1 Robust-SLAM 连接器支持容器模式启停。")
+        if conn.descriptor.readonly_only:
+            raise SafetyError(403, "readonly_connector", "当前 G1 连接器为只读模式，禁止启动或切换容器。")
+        if gate.snapshot().task_permission not in ("operator", "admin"):
+            raise SafetyError(403, "permission_denied", "启动或切换 G1 全栈模式需要 Operator 或 Admin 权限。")
+        payload = dict(body or {})
+        payload["nav_output_enabled"] = False
+        return conn.start_g1_stack(payload)
+
+    @app.post("/api/robots/{robot_id}/g1-stack/stop")
+    def stop_g1_stack_route(robot_id: str) -> dict[str, Any]:
+        """Lease-free safe stop of the Orin NX robust_slam_g1 container (triggers E-Stop before docker stop)."""
+        conn, _ = ctx.get_robot(robot_id)
+        if not isinstance(conn, G1RobustSlamConnector):
+            raise SafetyError(400, "not_g1_connector", "仅 Unitree G1 Robust-SLAM 连接器支持容器停止。")
+        if conn.descriptor.readonly_only:
+            raise SafetyError(403, "readonly_connector", "当前 G1 连接器为只读模式，禁止停止远程容器。")
+        return conn.stop_g1_stack()
+
+    @app.post("/api/robots/{robot_id}/g1-stack/action")
+    def run_g1_stack_action_route(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        conn, gate = ctx.get_robot(robot_id)
+        if not isinstance(conn, G1RobustSlamConnector):
+            raise SafetyError(400, "not_g1_connector", "仅 Unitree G1 Robust-SLAM 连接器支持 G1 建图与桥接操作。")
+        action = str(body.get("action") or "").strip()
+        arg = str(body.get("arg") or "").strip()
+        if not action:
+            raise SafetyError(400, "action_required", "缺少 action 参数。")
+        if action != "explore_stop":
+            if conn.descriptor.readonly_only:
+                raise SafetyError(403, "readonly_connector", "当前 G1 连接器为只读模式。")
+            if gate.snapshot().task_permission not in ("operator", "admin"):
+                raise SafetyError(403, "permission_denied", f"执行 {action} 需要 Operator 或 Admin 权限。")
+        if action == "explore_start":
+            # Autonomous exploration moves the physical chassis -> require active Lease + clear safety gate!
+            gate.require_control_authority(conn.get_observation())
+        return conn.run_g1_stack_action(action=action, arg=arg)
+
     @app.post("/api/robots/bridges/register")
     async def register_live_bridge(body: dict[str, Any]) -> dict[str, Any]:
         """Dynamically register an R1Pro / Edge / ROS2 live bridge channel (defaults to readonly_only=True)."""
@@ -623,19 +715,23 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         if rid in BUILTIN_ROBOT_IDS:
             raise SafetyError(400, "builtin_id_reserved", f"不能覆盖内置机型 ID '{rid}'。")
         ctype = str(body.get("connector") or "r1pro").strip().lower()
-        if ctype not in ("r1pro", "edge", "ros2_bridge"):
-            raise SafetyError(400, "invalid_connector_type", f"仅支持在线注册 r1pro / edge / ros2_bridge，收到 '{ctype}'。")
-        rtype = str(body.get("robot_type") or "r1pro").strip().lower()
+        if ctype not in ("r1pro", "edge", "ros2_bridge", "g1_robust_slam"):
+            raise SafetyError(400, "invalid_connector_type", f"仅支持在线注册 r1pro / edge / ros2_bridge / g1_robust_slam，收到 '{ctype}'。")
+        rtype = str(body.get("robot_type") or ("unitree_g1" if ctype == "g1_robust_slam" else "r1pro")).strip().lower()
         name = str(body.get("name") or rid).strip()[:64]
         base_url = str(body.get("base_url") or "").strip()
         readonly = bool(body.get("readonly_only", True))
         notes = str(body.get("notes") or "runtime bridge").strip()[:200]
         coupled = str(body.get("coupled_nav_robot_id") or "").strip()
 
-        if ctype in ("r1pro", "edge"):
+        if ctype in ("r1pro", "edge", "g1_robust_slam"):
             ok, err = is_allowed_bridge_url(base_url)
             if not ok:
                 raise SafetyError(400, "bridge_url_blocked", err)
+            if ctype == "g1_robust_slam" and body.get("launcher_url"):
+                ok_l, err_l = is_allowed_bridge_url(str(body.get("launcher_url") or "").strip())
+                if not ok_l:
+                    raise SafetyError(400, "bridge_url_blocked", err_l)
         else:
             from urllib.parse import urlparse
             parsed = urlparse(base_url)
@@ -689,6 +785,16 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 }
             )
             conn = EdgeConnector(desc, base_url, edge_mode=str(body.get("edge_mode") or "auto"))
+        elif ctype == "g1_robust_slam":
+            desc = g1_orin_descriptor(
+                robot_id=rid,
+                name=name,
+                base_url=base_url,
+                launcher_url=str(body.get("launcher_url") or ""),
+                readonly_only=readonly,
+                notes=notes,
+            )
+            conn = G1RobustSlamConnector(desc, desc.endpoint, desc.launcher_url)
         else:
             from .schemas import Ros2BridgeConfig
             r2_cfg = Ros2BridgeConfig.model_validate(body.get("ros2_config") or {"ws_url": base_url})
@@ -798,6 +904,8 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             if is_motrix_edge
             else "ros2_bridge_local_lease"
             if conn.descriptor.connector_type == "ros2_bridge"
+            else "g1_robust_slam_local_lease"
+            if conn.descriptor.connector_type == "g1_robust_slam"
             else "mock_local_lease_not_edge"
         )
         auth = gate.acquire_lease(
@@ -857,7 +965,7 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 peer_gate.trigger_estop(source=payload.source, reason=f"coupled_from:{robot_id}:{payload.reason}")
         remote_confirmed = (
             bool(conn.last_remote_stop_confirmed)
-            if isinstance(conn, EdgeConnector)
+            if isinstance(conn, (EdgeConnector, G1RobustSlamConnector))
             else conn.descriptor.connector_type in ("r1pro", "ros2_bridge")
         )
         return {
@@ -1019,6 +1127,43 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
                 "reason": f"{desc.name} 无移动底盘导航能力，不提供占用栅格或点云，也不使用其他机型地图替代。",
                 "pointcloud": {"available": False, "live": False, "source": None},
                 "maps": [],
+            }
+        if isinstance(conn, G1RobustSlamConnector):
+            # Never show R1 Pro offline mock maps for a live Unitree G1! Always lead with live Orin /map.
+            g1_custom = [
+                ctx.maps._serialize_custom_entry(m)
+                for m in ctx.maps.custom_maps.values()
+                if desc.id in (m.get("robot_tags") or []) or desc.robot_type in (m.get("robot_tags") or [])
+            ]
+            live_entry: dict[str, Any] | None = None
+            try:
+                live_res = conn.fetch_live_navigation_map()
+                if live_res.get("ok") and isinstance(live_res.get("map"), dict):
+                    live_entry = dict(live_res["map"])
+                    live_entry["image_url"] = f"/api/robots/{robot_id}/navigation/live-map.png?_t={int(time.time() * 1000)}"
+            except SafetyError:
+                live_entry = None
+            maps = ([live_entry] if live_entry else []) + g1_custom
+            if not maps:
+                return {
+                    "supported": True,
+                    "default_map_id": "",
+                    "kind": "live_ros2_map",
+                    "image_url": "",
+                    "yaml": {"resolution": 0.15, "origin": [-15.0, -15.0, 0.0], "width": 200, "height": 200},
+                    "pointcloud": {"available": False, "live": False, "source": None},
+                    "maps": [],
+                    "reason": "G1 Orin NX 尚未生成实时 /map（请先点击上方「启动 / 切换模式」）。",
+                }
+            chosen = maps[0]
+            return {
+                "supported": True,
+                "default_map_id": chosen["id"],
+                "kind": chosen["kind"],
+                "image_url": chosen["image_url"],
+                "yaml": chosen["yaml"],
+                "pointcloud": chosen.get("pointcloud") or {"available": False, "live": False, "source": None},
+                "maps": maps,
             }
         if desc.is_custom:
             robot_specific_custom = [
@@ -1730,6 +1875,14 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             media_type="image/png",
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
         )
+
+    @app.get("/api/robots/{robot_id}/navigation/live-cloud")
+    def get_live_nav_cloud(robot_id: str) -> dict[str, Any]:
+        """Read-only fetch of live 3D SLAM point cloud from G1 Orin NX (`GET /api/cloud`)."""
+        conn, _ = ctx.get_robot(robot_id)
+        if not hasattr(conn, "fetch_live_navigation_cloud"):
+            return {"ok": False, "available": False, "count": 0, "error": "当前连接器不支持实时 3D 点云流"}
+        return conn.fetch_live_navigation_cloud()
 
     @app.get("/api/robots/{robot_id}/perception/assets")
     def list_perception_assets(robot_id: str) -> dict[str, Any]:

@@ -1,0 +1,15 @@
+# Unitree G1 (Orin NX · Robust-SLAM + WebRTC + Stack Launcher) 实机接入配置
+# 启动命令：
+#   cd /Users/wubinxin/work/DEPLOY/motrix_robot_web
+#   MOTRIX_ROBOT_CONFIG=config/g1_orin_live.yaml .venv/bin/python -m motrix_robot_web --host 0.0.0.0 --port 8080
+
+robots:
+  - id: g1-orin-live
+    name: "Unitree G1 (Orin NX · SLAM + WebRTC)"
+    robot_type: unitree_g1
+    connector: g1_robust_slam
+    mode: real
+    base_url: http://10.30.40.178:8090
+    launcher_url: http://10.30.40.178:8095
+    readonly_only: false  # 仍严格要求 Operator 权限 + Lease 租约 + 底盘授权才可动车；启动默认锁定
+    notes: "直连 Orin NX 10.30.40.178 (:8090 导航遥测与安全门 + :8095 白名单容器启停)；WebRTC 独立代理隔离 ROS DDS。"

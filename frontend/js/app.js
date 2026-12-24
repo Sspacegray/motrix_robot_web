@@ -4,10 +4,10 @@ import { drawer } from "./drawer.js";
 import { notify } from "./notify.js";
 import { featureAvailability, applyFeatureNavigation } from "./navigation-state.js";
 import { initRobotImportModal } from "./robot-import-modal.js";
-import { initOverviewTab } from "./tabs/overview.js";
+import { initOverviewTab } from "./tabs/overview.js?v=fused-3d-1";
 import { initJointsTab } from "./tabs/joints.js?v=LOO1-20261124-cancel-map-v5";
 import { initActionsTab } from "./tabs/actions.js";
-import { initNavigationTab } from "./tabs/navigation.js?v=motphys-shell-1";
+import { initNavigationTab } from "./tabs/navigation.js?v=fused-3d-1";
 import { initPerceptionTab } from "./tabs/perception.js";
 import { initPolicyTab } from "./tabs/policy.js";
 import { initDiagnosticsTab } from "./tabs/diagnostics.js";
@@ -129,15 +129,21 @@ class MotphysRobotApp {
 
       window.dispatchEvent(new CustomEvent("motphys:robots-updated", { detail: { robots: this.allRobots } }));
 
-      // Determine target robot (explicitly requested > URL param > current if still exists > r1pro-mock > first)
+      // Determine target robot (explicitly requested > URL param > current if still exists > live G1 real robot > r1pro-mock > first)
       const requestedRobot = preferredRobotId || new URLSearchParams(window.location.search).get("robot");
+      const requestedTab = new URLSearchParams(window.location.search).get("tab");
       let targetId = null;
       if (requestedRobot && this.allRobots.some((r) => r.id === requestedRobot)) {
         targetId = requestedRobot;
       } else if (api.currentRobotId && this.allRobots.some((r) => r.id === api.currentRobotId) && preferredRobotId === null && this.cachedState) {
         targetId = api.currentRobotId;
       } else {
-        targetId = this.allRobots.find((r) => r.id === "r1pro-mock") ? "r1pro-mock" : this.allRobots[0]?.id;
+        const liveG1 = this.allRobots.find((r) => r.connector_type === "g1_robust_slam");
+        targetId = liveG1
+          ? liveG1.id
+          : this.allRobots.find((r) => r.id === "r1pro-mock")
+          ? "r1pro-mock"
+          : this.allRobots[0]?.id;
       }
       if (targetId) {
         selector.value = targetId;
@@ -148,7 +154,12 @@ class MotphysRobotApp {
           drawer.close();
         }
         const robot = this.allRobots.find((r) => r.id === targetId);
-        if (robot) this._updateCapabilitiesUI(robot.capabilities);
+        if (robot) {
+          this._updateCapabilitiesUI(robot.capabilities);
+          if (!requestedTab && robot.connector_type === "g1_robust_slam" && this.activeTabName !== "navigation") {
+            this.switchTab("navigation");
+          }
+        }
         this._syncRemoveRobotButton(robot);
       }
     } catch (err) {
@@ -358,7 +369,10 @@ class MotphysRobotApp {
     }
     const modeDisclosure = document.querySelector("#workspaceModeDisclosure");
     if (modeDisclosure) {
-      if (desc.connector_type === "ros2_bridge") {
+      if (desc.connector_type === "g1_robust_slam") {
+        const roTag = desc.readonly_only ? "只读镜像" : "安全门受控";
+        modeDisclosure.textContent = `G1 ORIN SLAM (${obs.connected ? "在线" : "未连"}) · ${roTag} · ${desc.endpoint || ""}`;
+      } else if (desc.connector_type === "ros2_bridge") {
         const roTag = desc.readonly_only ? "只读镜像" : "受控连接";
         modeDisclosure.textContent = `ROS 2 BRIDGE (${obs.connected ? "在线" : "未连"}) · ${roTag} · ${desc.endpoint || ""}`;
       } else if (desc.integration_status === "unimplemented") {

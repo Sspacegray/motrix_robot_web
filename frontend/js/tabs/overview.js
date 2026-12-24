@@ -1,6 +1,7 @@
 // Tab 1: Overview
 import { api } from "../api.js";
 import { drawer } from "../drawer.js";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-1";
 import { escapeHtml, formatLocalTime } from "../ui-format.js";
 
 export function initOverviewTab(container) {
@@ -45,6 +46,9 @@ export function initOverviewTab(container) {
       <div id="overviewCapsStrip" style="display:flex; flex-wrap:wrap; gap:6px;"></div>
     </div>
 
+    <!-- Unitree G1 Orin NX One-Stop Stack Panel (auto-visible only for g1_robust_slam) -->
+    <div id="overviewG1StackMount" hidden></div>
+
     <!-- Recent Execution Jobs (Motphys Loop Layout) -->
     <div class="card">
       <div class="card-header">
@@ -76,9 +80,12 @@ export function initOverviewTab(container) {
     if (actTab) actTab.click();
   });
 
+  const g1StackPanel = createG1StackPanel(container.querySelector("#overviewG1StackMount"));
+
   return {
     update(state) {
       if (!state) return;
+      g1StackPanel.update(state);
       const obs = state.observation || {};
       const auth = state.authority || {};
       const desc = state.descriptor || {};
@@ -87,14 +94,25 @@ export function initOverviewTab(container) {
       const ovBadge = container.querySelector("#overviewWorkspaceBadge");
       const ovEye = container.querySelector("#overviewEyebrow");
       const isRos2 = desc.connector_type === "ros2_bridge";
-      if (ovEye) ovEye.textContent = isRos2 ? "ROBOT WORKSPACE / ROS 2 BRIDGE" : "ROBOT WORKSPACE / UNIFIED CONTROL";
+      const isG1 = desc.connector_type === "g1_robust_slam";
+      if (ovEye) {
+        ovEye.textContent = isG1
+          ? "ROBOT WORKSPACE / UNITREE G1 ORIN NX · ROBUST-SLAM"
+          : isRos2
+          ? "ROBOT WORKSPACE / ROS 2 BRIDGE"
+          : "ROBOT WORKSPACE / UNIFIED CONTROL";
+      }
       if (ovSub) {
-        ovSub.textContent = isRos2
+        ovSub.textContent = isG1
+          ? `直连 Orin NX Robust-SLAM Web Bridge (${desc.endpoint || ""}) 与 Stack Launcher (${desc.launcher_url || ""})；支持一键启停建图、实时 /map 导航与安全门控控车。`
+          : isRos2
           ? `当前机型通过 ROS 2 WebSocket Bridge (${desc.endpoint || "rosbridge"}) 接入；遥测来自实时话题，不加载本机 rclpy 驱动。`
           : "统一观测多机型实时遥测、编排多步工作流，并在双层权限与 Lease 门禁下受控执行。";
       }
       if (ovBadge) {
-        ovBadge.textContent = isRos2
+        ovBadge.textContent = isG1
+          ? "Orin NX 实机直连 · 急停免租约"
+          : isRos2
           ? (desc.readonly_only ? "ROS 2 只读镜像 · 禁止反向写" : "ROS 2 受控连接 · 需 Lease")
           : "默认只读 · Edge 同步";
       }
@@ -104,8 +122,8 @@ export function initOverviewTab(container) {
       const hzEl = container.querySelector("#kpiHz");
       if (connEl && hzEl) {
         if (obs.connected) {
-          const onlineLabel = isRos2 ? "ROS 2 在线" : "在线";
-          const protoTag = isRos2 ? "ROS2_BRIDGE" : "MOTRIX-EDGE";
+          const onlineLabel = isG1 ? "Orin 在线" : isRos2 ? "ROS 2 在线" : "在线";
+          const protoTag = isG1 ? "G1_ROBUST_SLAM" : isRos2 ? "ROS2_BRIDGE" : "MOTRIX-EDGE";
           connEl.innerHTML = `<span style="color:var(--accent);">${onlineLabel}</span> <span class="kpi-sub">${obs.feedback_age_ms ?? "—"} ms</span>`;
           hzEl.textContent = `${obs.measured_hz ?? 0} Hz · ${protoTag}`;
         } else {

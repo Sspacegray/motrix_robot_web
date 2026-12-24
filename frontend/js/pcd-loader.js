@@ -204,6 +204,7 @@ export function filterDynamicObstacles3D(parsed, {
   obsMinH = 0.16,
   obsMaxH = 2.02,
   colRes = 0.14,
+  zFloor: explicitZFloor = null,
   aligned2dGrid = null,
   mapYaml = null,
   wallTightMarginM = 0.14,
@@ -212,30 +213,33 @@ export function filterDynamicObstacles3D(parsed, {
   if (!parsed || !parsed.count || !parsed.positions) return parsed;
   const pos = parsed.positions;
   const inten = parsed.intensities;
+  const rgbIn = parsed.rgb || null;
   const n = parsed.count;
   const b = parsed.bounds;
 
-  // Estimate dominant ground floor Z from low points (robust median via histogram)
-  const zBins = new Int32Array(220); // -0.75..0.35 in 5mm bins
-  let zCnt = 0;
-  const sampleStride = n > 200000 ? 4 : 1;
-  for (let i = 0; i < n; i += sampleStride) {
-    const z = pos[i * 3 + 2];
-    if (z > -0.75 && z < 0.35) {
-      const bi = Math.max(0, Math.min(219, Math.floor((z + 0.75) * 200)));
-      zBins[bi]++;
-      zCnt++;
+  // Estimate dominant ground floor Z from low points (use explicit floorZ if provided, e.g. G1 z≈-0.82m)
+  let zFloor = Number.isFinite(explicitZFloor) ? explicitZFloor : Math.max(-0.5, Math.min(0.15, b.minZ));
+  if (!Number.isFinite(explicitZFloor)) {
+    const zBins = new Int32Array(220); // -0.75..0.35 in 5mm bins
+    let zCnt = 0;
+    const sampleStride = n > 200000 ? 4 : 1;
+    for (let i = 0; i < n; i += sampleStride) {
+      const z = pos[i * 3 + 2];
+      if (z > -0.75 && z < 0.35) {
+        const bi = Math.max(0, Math.min(219, Math.floor((z + 0.75) * 200)));
+        zBins[bi]++;
+        zCnt++;
+      }
     }
-  }
-  let zFloor = Math.max(-0.5, Math.min(0.15, b.minZ));
-  if (zCnt > 0) {
-    let acc = 0;
-    const half = zCnt >> 1;
-    for (let bi = 0; bi < 220; bi++) {
-      acc += zBins[bi];
-      if (acc >= half) {
-        zFloor = -0.75 + (bi + 0.5) / 200;
-        break;
+    if (zCnt > 0) {
+      let acc = 0;
+      const half = zCnt >> 1;
+      for (let bi = 0; bi < 220; bi++) {
+        acc += zBins[bi];
+        if (acc >= half) {
+          zFloor = -0.75 + (bi + 0.5) / 200;
+          break;
+        }
       }
     }
   }
@@ -472,6 +476,7 @@ export function filterDynamicObstacles3D(parsed, {
 
   const outPos = new Float32Array(kept * 3);
   const outInt = new Float32Array(kept);
+  const outRgb = rgbIn ? new Uint8Array(kept * 3) : null;
   let k = 0;
   for (let i = 0; i < n; i++) {
     if (!keepFlags[i]) continue;
@@ -481,12 +486,18 @@ export function filterDynamicObstacles3D(parsed, {
     outPos[dstO + 1] = pos[srcO + 1];
     outPos[dstO + 2] = pos[srcO + 2];
     outInt[k] = inten ? inten[i] : 0;
+    if (outRgb && srcO + 2 < rgbIn.length) {
+      outRgb[dstO] = rgbIn[srcO];
+      outRgb[dstO + 1] = rgbIn[srcO + 1];
+      outRgb[dstO + 2] = rgbIn[srcO + 2];
+    }
     k++;
   }
 
   return {
     positions: outPos,
     intensities: outInt,
+    rgb: outRgb,
     count: kept,
     rawCount: n,
     fields: parsed.fields,

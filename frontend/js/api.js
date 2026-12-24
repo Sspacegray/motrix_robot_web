@@ -350,6 +350,10 @@ export class RobotApi {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/fetch-live-map`, {});
   }
 
+  fetchLiveNavCloud() {
+    return this.get(`/api/robots/${this.currentRobotId}/navigation/live-cloud`);
+  }
+
   listNavMaps() {
     return this.get(`/api/navigation/maps?robot_id=${encodeURIComponent(this.currentRobotId)}`);
   }
@@ -546,6 +550,35 @@ export class RobotApi {
 
   probeEdgeBridge(baseUrl) {
     return this.post("/api/robots/edge/probe", { base_url: baseUrl });
+  }
+
+  // Unitree G1 Orin NX Robust-SLAM + Stack Launcher
+  probeG1Stack(baseUrl, launcherUrl = "") {
+    return this.post("/api/robots/g1/probe", { base_url: baseUrl, launcher_url: launcherUrl });
+  }
+
+  getG1StackStatus() {
+    return this.get(`/api/robots/${encodeURIComponent(this.currentRobotId)}/g1-stack/status`);
+  }
+
+  getG1StackLogs(tail = 80) {
+    return this.get(`/api/robots/${encodeURIComponent(this.currentRobotId)}/g1-stack/logs?tail=${encodeURIComponent(tail)}`);
+  }
+
+  getG1Sessions() {
+    return this.get(`/api/robots/${encodeURIComponent(this.currentRobotId)}/g1-stack/sessions`);
+  }
+
+  startG1Stack(payload = {}) {
+    return this.post(`/api/robots/${encodeURIComponent(this.currentRobotId)}/g1-stack/start`, payload);
+  }
+
+  stopG1Stack() {
+    return this.post(`/api/robots/${encodeURIComponent(this.currentRobotId)}/g1-stack/stop`, {});
+  }
+
+  runG1StackAction(action, arg = "") {
+    return this.post(`/api/robots/${encodeURIComponent(this.currentRobotId)}/g1-stack/action`, { action, arg });
   }
 
   registerLiveBridge(payload) {

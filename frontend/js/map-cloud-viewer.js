@@ -76,6 +76,8 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
 
   let points = null;
   let pointMaterial = null;
+  let floorOverlayMesh = null;
+  let floorOverlayTex = null;
   let currentCloud = null;
   let traversabilityGrid = null;
   let interactionMode = "orbit"; // "orbit" | "pick_goal" | "plan_waypoints"
@@ -746,9 +748,62 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     markDirty();
   }
 
+  function setFloorMapOverlay(sourceCanvasOrImg, yamlMeta, { floorZ = -0.82, visible = true, opacity = 0.86 } = {}) {
+    if (!visible || !sourceCanvasOrImg || !yamlMeta) {
+      if (floorOverlayMesh) floorOverlayMesh.visible = false;
+      markDirty();
+      return;
+    }
+    const wPx = sourceCanvasOrImg.width || sourceCanvasOrImg.naturalWidth || 0;
+    const hPx = sourceCanvasOrImg.height || sourceCanvasOrImg.naturalHeight || 0;
+    const res = Math.max(1e-4, Number(yamlMeta.resolution) || 0.15);
+    const ox = Array.isArray(yamlMeta.origin) ? Number(yamlMeta.origin[0]) || 0 : 0;
+    const oy = Array.isArray(yamlMeta.origin) ? Number(yamlMeta.origin[1]) || 0 : 0;
+    if (wPx <= 1 || hPx <= 1) {
+      if (floorOverlayMesh) floorOverlayMesh.visible = false;
+      markDirty();
+      return;
+    }
+    const worldW = wPx * res;
+    const worldH = hPx * res;
+
+    if (floorOverlayMesh) {
+      root.remove(floorOverlayMesh);
+      floorOverlayMesh.geometry.dispose();
+      floorOverlayMesh.material.dispose();
+      floorOverlayMesh = null;
+    }
+    if (floorOverlayTex) {
+      floorOverlayTex.dispose();
+      floorOverlayTex = null;
+    }
+
+    const tex = new THREE.Texture(sourceCanvasOrImg);
+    tex.needsUpdate = true;
+    tex.magFilter = THREE.NearestFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    floorOverlayTex = tex;
+
+    const geom = new THREE.PlaneGeometry(worldW, worldH);
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      opacity,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    floorOverlayMesh = new THREE.Mesh(geom, mat);
+    floorOverlayMesh.position.set(ox + worldW * 0.5, oy + worldH * 0.5, Number(floorZ) - 0.03);
+    floorOverlayMesh.renderOrder = -2;
+    root.add(floorOverlayMesh);
+    markDirty();
+  }
+
   resize();
   return {
     setCloud,
+    setFloorMapOverlay,
     updateLiveCloud,
     clearLiveCloud,
     followPose,
@@ -781,6 +836,16 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
       disposeGroup(pathGroup);
       disposeGroup(waypointGroup);
       disposeGroup(wallGroup);
+      if (floorOverlayMesh) {
+        root.remove(floorOverlayMesh);
+        floorOverlayMesh.geometry.dispose();
+        floorOverlayMesh.material.dispose();
+        floorOverlayMesh = null;
+      }
+      if (floorOverlayTex) {
+        floorOverlayTex.dispose();
+        floorOverlayTex = null;
+      }
       if (livePointsMesh) {
         root.remove(livePointsMesh);
         livePointsMesh.geometry.dispose();

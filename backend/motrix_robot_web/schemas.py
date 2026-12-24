@@ -5,7 +5,7 @@ import re
 from pydantic import BaseModel, Field, ConfigDict, field_validator
 
 RobotMode = Literal["mock", "sim", "real"]
-ConnectorType = Literal["mock", "edge", "ros2_bridge", "r1pro", "piper_lelab", "dex_w1", "http_bridge"]
+ConnectorType = Literal["mock", "edge", "ros2_bridge", "r1pro", "piper_lelab", "dex_w1", "http_bridge", "g1_robust_slam"]
 TaskPermission = Literal["viewer", "operator", "admin"]
 NavMode = Literal["MANUAL", "SWITCHING", "NAVIGATION", "FAULT"]
 JobState = Literal["Pending", "Running", "Paused", "Succeeded", "Failed", "Canceled"]
@@ -112,6 +112,7 @@ class RobotDescriptor(BaseModel):
     readonly_only: bool = False
     is_custom: bool = False
     endpoint: str = ""
+    launcher_url: str = ""
     ros2_config: Ros2BridgeConfig | None = None
     arms_scope: list[str] = Field(default_factory=lambda: ["left", "right"])
     urdf_url: str | None = None
@@ -265,7 +266,7 @@ class PolicyState(BaseModel):
 
 
 class ObservationSnapshot(BaseModel):
-    telemetry_source: Literal["mock", "ros2_bridge", "r1pro_bridge", "edge", "unavailable"] = "mock"
+    telemetry_source: Literal["mock", "ros2_bridge", "r1pro_bridge", "edge", "g1_robust_slam", "unavailable"] = "mock"
     robot_id: str
     timestamp: float
     connected: bool = True

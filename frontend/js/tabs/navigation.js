@@ -1,8 +1,8 @@
 // Tab 3: R1 Pro Real 2D Occupancy Maps, Real 3D LiDAR Point Cloud (.pcd), Waypoints & Chassis Teleop
 import { api } from "../api.js";
 import { occupancyToPointCloud, lumaFromRgba, MOCK_CLOUD_LABEL } from "../map-cloud.js";
-import { parsePcdBuffer, filterDynamicObstacles3D, buildColoredPcdCloud, RECORDED_PCD_LABEL } from "../pcd-loader.js";
-import { createMapCloudViewer } from "../map-cloud-viewer.js";
+import { parsePcdBuffer, filterDynamicObstacles3D, buildColoredPcdCloud, RECORDED_PCD_LABEL } from "../pcd-loader.js?v=g1-dyn-1";
+import { createMapCloudViewer } from "../map-cloud-viewer.js?v=fused-3d-1";
 import { bindMapInteractions } from "../map-interactions.js";
 import {
   analyzeOccupancyGrid,
@@ -25,6 +25,7 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-1";
 import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
@@ -72,6 +73,9 @@ export function initNavigationTab(container) {
       </div>
     </div>
 
+    <!-- Unitree G1 Orin NX One-Stop Stack Panel (auto-visible only for g1_robust_slam) -->
+    <div id="navG1StackMount" hidden></div>
+
     <div id="navMainWrapper" class="grid-2" style="grid-template-columns: 1fr 390px; align-items: start;">
       <!-- Left: 2D Real Map / 3D Real LiDAR Point Cloud & Waypoints -->
       <div style="display:flex; flex-direction:column; gap:16px;">
@@ -92,8 +96,8 @@ export function initNavigationTab(container) {
                 <span class="badge badge-info" id="navResolutionBadge">分辨率: 0.05m/pix</span>
               </div>
               <div class="map-view-tabs" role="tablist" aria-label="地图视图">
-                <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="occupancy2d" aria-selected="true">2D 真实栅格地图</button>
-                <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="cloud3d" aria-selected="false">3D 真实点云地图</button>
+                <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="cloud3d" aria-selected="true">2D+3D 合成点云 (默认)</button>
+                <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="occupancy2d" aria-selected="false">2D 纯栅格地图</button>
               </div>
             </div>
             <div style="display:flex; align-items:center; gap:8px;">
@@ -103,13 +107,14 @@ export function initNavigationTab(container) {
           </div>
 
           <!-- 3D Point Cloud Controls & Direct 3D Planning Strip (visible only in 3D view) -->
-          <div id="navCloudControls" class="cloud-controls-strip" hidden>
+          <div id="navCloudControls" class="cloud-controls-strip">
             <div class="cloud-mode-group" role="group" aria-label="3D 点云交互模式">
-              <button type="button" class="cloud-mode-btn active" data-cloud-mode="orbit" aria-pressed="true" title="仅旋转/平移/缩放观察点云，不会修改导航目标">视角观察</button>
-              <button type="button" class="cloud-mode-btn" data-cloud-mode="pick_goal" aria-pressed="false" title="左键点击 3D 点云地面设目标并生成 3D 避障路径（拖拽仍可旋转视角）">点云选目标</button>
+              <button type="button" class="cloud-mode-btn" data-cloud-mode="orbit" aria-pressed="false" title="仅旋转/平移/缩放观察点云，不会修改导航目标">视角观察</button>
+              <button type="button" class="cloud-mode-btn active" data-cloud-mode="pick_goal" aria-pressed="true" title="左键点击 2D+3D 合成点云地面设目标并生成避障路径（按住拖拽仍可自由旋转视角）">点云选目标</button>
               <button type="button" class="cloud-mode-btn" data-cloud-mode="plan_waypoints" aria-pressed="false" title="依次左键点击 3D 点云规划多航点路径 P1→P2→P3">点云多点规划</button>
             </div>
             <div class="cloud-plan-actions">
+              <button type="button" class="btn btn-sm" id="cloudFloorOverlayBtn" aria-pressed="true" title="在 3D 点云下方按真实世界坐标 1:1 叠加 2D 栅格走廊/墙体底图">2D底图叠加 ✓</button>
               <button type="button" class="btn btn-sm" id="cloudCleanDynamicBtn" aria-pressed="true" title="基于 3D 密度/连通域 + 2D 走廊自由空间雕刻，自动消除建图时残留的行人/移动物体鬼影">消除动态障碍 ✓</button>
               <button type="button" class="btn btn-sm" id="cloudHideGroundBtn" aria-pressed="true" title="按局部自适应地面高程剔除地板点云，仅显示干净墙体与结构（不影响地面选点与规划）">剔除地面 ✓</button>
               <button type="button" class="btn btn-sm" id="cloudUndoWpBtn" disabled title="撤销最近一个 3D 点云航点">撤销点</button>
@@ -231,7 +236,7 @@ export function initNavigationTab(container) {
         </div>
 
         <!-- Live Adjustable-Speed Bag-to-SLAM Mapping Card -->
-        <div class="card" style="margin-bottom:0; border-left:4px solid var(--accent);">
+        <div id="bagSlamWorkbenchCard" class="card" style="margin-bottom:0; border-left:4px solid var(--accent);">
           <div class="card-header" style="margin-bottom:8px; padding-bottom:6px; flex-wrap:wrap; gap:8px;">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <span class="card-title" style="font-size:13px;">建图工作台 · Bag 回放 / MotrixSim 1.0 仿真</span>
@@ -790,7 +795,9 @@ export function initNavigationTab(container) {
     stageEl.addEventListener("contentvisibilityautostatechange", onStageCvChange);
   }
 
-  let cloudMode = "orbit"; // "orbit" | "pick_goal" | "plan_waypoints"
+  let cloudMode = "pick_goal"; // "orbit" | "pick_goal" | "plan_waypoints"
+  let cloudShow2dFloor = true;
+  let lastDetectedFloorZ = -0.82;
   let cloudTravGrid = null;
   let cloudRawSource = null; // { positions, count } cached for rebuilding grid when virtual walls change
   let cloudWaypoints = []; // [{ x, y, z, label }]
@@ -862,8 +869,21 @@ export function initNavigationTab(container) {
     onHover: onCloudHover,
     onPick: onCloudPick,
   });
-  let mapView = "occupancy2d";
+  let mapView = "cloud3d";
   let cloudReadyForMapId = null;
+
+  function sync2dFloorOverlay() {
+    if (!cloudShow2dFloor) {
+      cloudViewer.setFloorMapOverlay(null, null, { visible: false });
+      return;
+    }
+    const src = styledMapCache.dark || mapImage;
+    if (!src || !mapYaml) return;
+    const fz = Number.isFinite(lastDetectedFloorZ)
+      ? lastDetectedFloorZ
+      : (cloudTravGrid?.defaultFloorZ ?? -0.82);
+    cloudViewer.setFloorMapOverlay(src, mapYaml, { floorZ: fz, visible: true, opacity: 0.88 });
+  }
 
   function rebuildCloudTravGrid() {
     if (!cloudRawSource) {
@@ -1204,28 +1224,360 @@ export function initNavigationTab(container) {
     : null;
   if (mapResizeObserver && stageEl) mapResizeObserver.observe(stageEl);
 
-  function load2DImage(url) {
-    styledMapCache = { key: null, dark: null, light: null, bounds: null, grid: null };
-    lidarCache = { key: null, rays: [] };
-    previewRoute = null;
-    lastRouteKey = null;
-    hasFittedInitialView = false;
-    updateRouteBanner();
-    mapImage = new Image();
-    mapImage.src = url;
-    mapImage.onload = () => {
+  function load2DImage(url, preserveView = false) {
+    if (!url) return;
+    const nextImg = new Image();
+    if (!preserveView) {
+      styledMapCache = { key: null, dark: null, light: null, bounds: null, grid: null };
+      lidarCache = { key: null, rays: [] };
+      previewRoute = null;
+      lastRouteKey = null;
+      hasFittedInitialView = false;
+      updateRouteBanner();
+      mapImage = nextImg;
+    }
+    nextImg.onload = () => {
+      mapImage = nextImg;
+      if (preserveView) {
+        styledMapCache = { key: null, dark: null, light: null, bounds: null, grid: null };
+        lidarCache = { key: null, rays: [] };
+      }
       buildStyledMap(mapImage);
-      recomputePreviewRoute(true);
-      syncCanvasSize(true);
+      sync2dFloorOverlay();
+      recomputePreviewRoute(!preserveView);
+      syncCanvasSize(!preserveView);
       drawMap();
-      if (mapView === "cloud3d") ensureActiveCloud(false);
+      if (mapView === "cloud3d") ensureActiveCloud(preserveView);
+    };
+    nextImg.src = url;
+  }
+
+  let g1LiveCloudLoadedOnce = false;
+  let lastG1LiveCloudRes = null;
+
+  function decodeBase64ToBytes(b64) {
+    const bin = atob(b64);
+    const len = bin.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function estimateFloorZ(rawPos, nTotal) {
+    // Robust 5 cm Z-histogram peak in [-2.2m, +0.6m] — immune to stray downward LiDAR reflections!
+    const binSize = 0.05;
+    const zLo = -2.2;
+    const zHi = 0.6;
+    const nBins = Math.ceil((zHi - zLo) / binSize);
+    const hist = new Int32Array(nBins);
+    const step = Math.max(1, Math.floor(nTotal / 30000));
+    for (let i = 0; i < nTotal; i += step) {
+      const z = rawPos[i * 3 + 2];
+      if (z >= zLo && z < zHi) {
+        const b = Math.floor((z - zLo) / binSize);
+        if (b >= 0 && b < nBins) hist[b]++;
+      }
+    }
+    let bestBin = -1;
+    let bestCnt = 0;
+    // Prefer the strongest dense horizontal plane in the lower half of the room
+    for (let b = 0; b < nBins; b++) {
+      const smooth = hist[b] + (b > 0 ? hist[b - 1] * 0.5 : 0) + (b + 1 < nBins ? hist[b + 1] * 0.5 : 0);
+      if (smooth > bestCnt) {
+        bestCnt = smooth;
+        bestBin = b;
+      }
+    }
+    return bestBin >= 0 ? zLo + (bestBin + 0.5) * binSize : -0.8;
+  }
+
+  function cleanG1LiveDynamicObstacles(rawPos, rgbBytes, nRaw, floorZ, zSlice, grid2d, yaml2d) {
+    // Pass A: Build ray-carved 2D cleanFree mask (eroding isolated 1-2px pedestrian specks inside free corridors)
+    let has2d = false;
+    let g2w = 0, g2h = 0, g2res = 0.15, g2ox = 0, g2oy = 0;
+    let cleanFree = null;
+    if (grid2d && yaml2d && Array.isArray(yaml2d.origin)) {
+      const pCls = grid2d.physicalCls || grid2d.cls;
+      g2w = grid2d.width || 0;
+      g2h = grid2d.height || 0;
+      if (pCls && g2w > 2 && g2h > 2 && pCls.length === g2w * g2h) {
+        has2d = true;
+        g2res = Math.max(1e-4, Number(yaml2d.resolution) || grid2d.resolution || 0.15);
+        g2ox = Number(yaml2d.origin[0]) || 0;
+        g2oy = Number(yaml2d.origin[1]) || 0;
+        cleanFree = new Uint8Array(g2w * g2h);
+        for (let y = 0; y < g2h; y++) {
+          const row = y * g2w;
+          for (let x = 0; x < g2w; x++) {
+            const idx = row + x;
+            const c = pCls[idx];
+            if (c === 1) {
+              cleanFree[idx] = 1;
+            } else if (c === 2 && x > 0 && x < g2w - 1 && y > 0 && y < g2h - 1) {
+              let occNb = 0;
+              let freeNb = 0;
+              for (let dy = -1; dy <= 1; dy++) {
+                const r2 = (y + dy) * g2w;
+                for (let dx = -1; dx <= 1; dx++) {
+                  const v = pCls[r2 + x + dx];
+                  if (v === 2) occNb++;
+                  else if (v === 1) freeNb++;
+                }
+              }
+              if (occNb <= 2 && freeNb >= 4) cleanFree[idx] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Pass B: 3D 25cm voxel density & 20cm XY column density on non-ground obstacle points
+    const gndZ = floorZ + 0.14;
+    const voxMap = new Map();
+    const colMap = new Map();
+    const isObs = new Uint8Array(nRaw);
+    const voxKeyArr = new Float64Array(nRaw);
+    const colKeyArr = new Float64Array(nRaw);
+    for (let i = 0; i < nRaw; i++) {
+      const pz = rawPos[i * 3 + 2];
+      if (pz <= gndZ || pz > zSlice) continue;
+      isObs[i] = 1;
+      const px = rawPos[i * 3];
+      const py = rawPos[i * 3 + 1];
+      const vx = Math.floor(px * 4) + 32768;
+      const vy = Math.floor(py * 4) + 32768;
+      const vz = Math.floor(pz * 4) + 512;
+      const vk = vx * 67108864 + vy * 1024 + vz; // exact safe integer < 2^53
+      voxKeyArr[i] = vk;
+      voxMap.set(vk, (voxMap.get(vk) || 0) + 1);
+
+      const cx = Math.floor(px * 5) + 32768;
+      const cy = Math.floor(py * 5) + 32768;
+      const ck = cx * 65536 + cy;
+      colKeyArr[i] = ck;
+      colMap.set(ck, (colMap.get(ck) || 0) + 1);
+    }
+
+    const keep = new Uint8Array(nRaw);
+    let kept = 0;
+    let carvedByFreeSpace = 0;
+    let sparseRemoved = 0;
+    for (let i = 0; i < nRaw; i++) {
+      if (!isObs[i]) {
+        keep[i] = 1;
+        kept++;
+        continue;
+      }
+      const px = rawPos[i * 3];
+      const py = rawPos[i * 3 + 1];
+      if (has2d) {
+        const gx = Math.floor((px - g2ox) / g2res);
+        const gy = Math.floor(g2h - (py - g2oy) / g2res);
+        if (gx >= 0 && gx < g2w && gy >= 0 && gy < g2h && cleanFree[gy * g2w + gx]) {
+          carvedByFreeSpace++;
+          continue;
+        }
+      }
+      if ((voxMap.get(voxKeyArr[i]) || 0) <= 2 && (colMap.get(colKeyArr[i]) || 0) <= 4) {
+        sparseRemoved++;
+        continue;
+      }
+      keep[i] = 1;
+      kept++;
+    }
+
+    const outPos = new Float32Array(kept * 3);
+    const outRgb = rgbBytes ? new Uint8Array(kept * 3) : null;
+    let k = 0;
+    for (let i = 0; i < nRaw; i++) {
+      if (!keep[i]) continue;
+      outPos[k * 3] = rawPos[i * 3];
+      outPos[k * 3 + 1] = rawPos[i * 3 + 1];
+      outPos[k * 3 + 2] = rawPos[i * 3 + 2];
+      if (outRgb && i * 3 + 2 < rgbBytes.length) {
+        outRgb[k * 3] = rgbBytes[i * 3];
+        outRgb[k * 3 + 1] = rgbBytes[i * 3 + 1];
+        outRgb[k * 3 + 2] = rgbBytes[i * 3 + 2];
+      }
+      k++;
+    }
+    return {
+      positions: outPos,
+      rgb: outRgb,
+      count: kept,
+      dynamicRemoved: carvedByFreeSpace + sparseRemoved,
+      carvedByFreeSpace,
+      sparseRemoved,
     };
   }
 
-  async function ensureActiveCloud(preserveCamera = false) {
+  function renderG1LiveCloud(res, preserveCamera = false) {
+    const hudEl = container.querySelector("#navCloudHud");
+    if (!res?.ok || !res?.available || !res?.xyz_f32_b64 || !res?.count) {
+      if (hudEl) hudEl.textContent = res?.error || "等待 G1 Orin 实时 3D 点云 (/pcd_map)...";
+      return;
+    }
+    const xyzBytes = decodeBase64ToBytes(res.xyz_f32_b64);
+    const rawPos0 = new Float32Array(xyzBytes.buffer, xyzBytes.byteOffset, Math.floor(xyzBytes.byteLength / 4));
+    const nRaw = Math.min(Number(res.count) || 0, Math.floor(rawPos0.length / 3));
+    const hasRgb = Boolean(res.has_rgb && res.rgb_u8_b64);
+    const rgbBytes0 = hasRgb ? decodeBase64ToBytes(res.rgb_u8_b64) : null;
+
+    const floorZ = estimateFloorZ(rawPos0, nRaw);
+    lastDetectedFloorZ = floorZ;
+    sync2dFloorOverlay();
+    const zSlice = Number(cloudZMax) || 2.0;
+    let rawPos = rawPos0;
+    let rgbBytes = rgbBytes0;
+    let nTotal = nRaw;
+    let dynamicRemoved = 0;
+    let carvedByFreeSpace = 0;
+    if (cloudCleanDynamic && nRaw > 0) {
+      const cleaned = cleanG1LiveDynamicObstacles(
+        rawPos0,
+        rgbBytes0,
+        nRaw,
+        floorZ,
+        zSlice,
+        styledMapCache.grid,
+        mapYaml
+      );
+      rawPos = cleaned.positions;
+      rgbBytes = cleaned.rgb || rgbBytes0;
+      nTotal = cleaned.count;
+      dynamicRemoved = cleaned.dynamicRemoved;
+      carvedByFreeSpace = cleaned.carvedByFreeSpace;
+    }
+
+    const groundThreshZ = floorZ + 0.14;
+    const ceilingThreshZ = floorZ + 1.85;
+
+    const posOut = new Float32Array(nTotal * 3);
+    const colOut = new Float32Array(nTotal * 3);
+    let kept = 0;
+    let groundRemoved = 0;
+    let groundKept = 0;
+    let obstacleKept = 0;
+
+    for (let i = 0; i < nTotal; i++) {
+      const px = rawPos[i * 3];
+      const py = rawPos[i * 3 + 1];
+      const pz = rawPos[i * 3 + 2];
+      // Reject stray sub-floor reflections (>35 cm below detected floor) & ceiling slice
+      if (pz < floorZ - 0.35 || pz > zSlice) continue;
+      const isGround = pz <= groundThreshZ;
+      if (cloudHideGround && isGround) {
+        groundRemoved++;
+        continue;
+      }
+      if (isGround) groundKept++;
+      else if (pz <= ceilingThreshZ) obstacleKept++;
+
+      posOut[kept * 3] = px;
+      posOut[kept * 3 + 1] = py;
+      posOut[kept * 3 + 2] = pz;
+
+      if (cloudColorMode === "semantic") {
+        if (isGround) {
+          // Ground plane: crisp emerald green
+          colOut[kept * 3] = 0.16;
+          colOut[kept * 3 + 1] = 0.80;
+          colOut[kept * 3 + 2] = 0.48;
+        } else if (pz <= ceilingThreshZ) {
+          // Walls / obstacles: vivid amber-orange to coral by height above floor
+          const h = Math.max(0, Math.min(1, (pz - groundThreshZ) / 1.7));
+          colOut[kept * 3] = 0.98;
+          colOut[kept * 3 + 1] = 0.56 - 0.24 * h;
+          colOut[kept * 3 + 2] = 0.14 + 0.16 * h;
+        } else {
+          // Overhead / ceiling structure: cool sky blue
+          colOut[kept * 3] = 0.38;
+          colOut[kept * 3 + 1] = 0.65;
+          colOut[kept * 3 + 2] = 0.98;
+        }
+      } else if (rgbBytes && i * 3 + 2 < rgbBytes.length) {
+        colOut[kept * 3] = rgbBytes[i * 3] / 255.0;
+        colOut[kept * 3 + 1] = rgbBytes[i * 3 + 1] / 255.0;
+        colOut[kept * 3 + 2] = rgbBytes[i * 3 + 2] / 255.0;
+      } else {
+        // Height palette anchored to detected floorZ -> floorZ + 2.2m (immune to stray outliers!)
+        const t = Math.max(0, Math.min(1, (pz - floorZ) / 2.2));
+        colOut[kept * 3] = t < 0.5 ? 0.10 + 0.28 * (t * 2) : 0.38 + 0.58 * ((t - 0.5) * 2);
+        colOut[kept * 3 + 1] = t < 0.5 ? 0.56 + 0.34 * (t * 2) : 0.90 - 0.38 * ((t - 0.5) * 2);
+        colOut[kept * 3 + 2] = t < 0.5 ? 0.96 - 0.38 * (t * 2) : 0.58 - 0.44 * ((t - 0.5) * 2);
+      }
+      kept++;
+    }
+    const finalPos = kept === nTotal ? posOut : posOut.subarray(0, kept * 3);
+    const finalCol = kept === nTotal ? colOut : colOut.subarray(0, kept * 3);
+    cloudRawSource = { positions: finalPos, count: kept };
+    rebuildCloudTravGrid();
+    cloudViewer.setCloud(
+      {
+        positions: finalPos,
+        colors: finalCol,
+        count: kept,
+        totalCount: nRaw,
+        dynamicRemoved,
+        groundRemoved,
+        bounds: {
+          ...res.bounds,
+          minZ: floorZ,
+        },
+        source: "live_ros2_cloud",
+        live: true,
+        frame: res.frame || "map",
+        label: hasRgb ? "Unitree G1 实机 RGB-D 彩色 3D 点云" : "Unitree G1 实机 Mid-360 3D 点云 (/pcd_map)",
+      },
+      { preserveCamera: preserveCamera || g1LiveCloudLoadedOnce }
+    );
+    if (hudEl) {
+      const srcTag = hasRgb ? "RGB-D 真彩" : (String(res.source || "").startsWith("prior_pcd:") ? "2D+3D 先验点云合成" : "2D+3D 实机点云合成");
+      const dynTag = cloudCleanDynamic
+        ? ` · 去动态 ${dynamicRemoved.toLocaleString()} 点${carvedByFreeSpace > 0 ? `(射线${carvedByFreeSpace.toLocaleString()})` : ""}`
+        : "";
+      const gndTag = cloudHideGround
+        ? ` · 去地面 ${groundRemoved.toLocaleString()} 点 (地面 Z≈${floorZ.toFixed(2)}m)`
+        : ` · 地面 ${groundKept.toLocaleString()} / 墙体 ${obstacleKept.toLocaleString()} (Z≈${floorZ.toFixed(2)}m)`;
+      hudEl.textContent = `G1 实机 3D · ${kept.toLocaleString()} / ${nRaw.toLocaleString()} 点 (${srcTag}${dynTag}${gndTag})`;
+    }
+    const legendEl = container.querySelector("#navMapLegend");
+    if (legendEl && mapView === "cloud3d") {
+      legendEl.innerHTML =
+        cloudColorMode === "semantic"
+          ? '<div><span style="color:#22c55e;">■</span> 地面 · <span style="color:#f97316;">■</span> 墙体/障碍 · <span style="color:#60a5fa;">■</span> 顶棚 · <span style="color:#2dd4bf;">●</span> 位姿</div>'
+          : hasRgb
+          ? "<div>真彩 RGB：Mid-360+D435i · 青点：位姿 · 橙标：目标</div>"
+          : "<div>青→绿→橙：实机 Mid-360 高程（相对检测地面） · 青点：位姿 · 橙标：目标</div>";
+    }
+    g1LiveCloudLoadedOnce = true;
+    syncCloudOverlays();
+    cloudReadyForMapId = activeMap.id;
+  }
+
+  async function ensureActiveCloud(preserveCamera = false, reuseCachedLive = false) {
     if (!activeMap) return;
     const pc = activeMap.pointcloud || {};
     const hudEl = container.querySelector("#navCloudHud");
+
+    if (pc.source === "live_ros2_cloud") {
+      currentParsedPcd = null;
+      if (reuseCachedLive && lastG1LiveCloudRes) {
+        renderG1LiveCloud(lastG1LiveCloudRes, true);
+        return;
+      }
+      try {
+        if (!g1LiveCloudLoadedOnce && hudEl) {
+          hudEl.textContent = "正在拉取 Unitree G1 实机 3D Mid-360 点云 (/pcd_map)...";
+        }
+        const res = await api.fetchLiveNavCloud();
+        lastG1LiveCloudRes = res;
+        renderG1LiveCloud(res, preserveCamera);
+      } catch (err) {
+        if (hudEl) hudEl.textContent = `G1 实时 3D 点云拉取失败: ${err.message}`;
+      }
+      return;
+    }
 
     if (pc.source === "recorded_lidar_pcd" && pc.pcd_url) {
       let parsed = parsedPcdCache.get(pc.pcd_url);
@@ -1304,7 +1656,7 @@ export function initNavigationTab(container) {
     cloudTravGrid = null;
     cloudRawSource = null;
     updateResolutionBadge();
-    const isRealPcd = activeMap.pointcloud?.source === "recorded_lidar_pcd";
+    const isRealPcd = activeMap.pointcloud?.source === "recorded_lidar_pcd" || activeMap.pointcloud?.source === "live_ros2_cloud";
     const controlsStrip = container.querySelector("#navCloudControls");
     if (controlsStrip) controlsStrip.hidden = mapView !== "cloud3d";
     const pcdStyle = container.querySelector("#cloudPcdStyleGroup");
@@ -1522,7 +1874,7 @@ export function initNavigationTab(container) {
 
   function updateMapNotes() {
     const threeD = mapView === "cloud3d";
-    const isRealPcd = activeMap?.pointcloud?.source === "recorded_lidar_pcd";
+    const isRealPcd = activeMap?.pointcloud?.source === "recorded_lidar_pcd" || activeMap?.pointcloud?.source === "live_ros2_cloud";
     const modeHint = cloudMode === "plan_waypoints"
       ? "当前为「点云多点规划」：左键点击点云依次落点 P1→P2→P3，拖拽仍可旋转视角，点击「按点云路径导航」直接下发。"
       : cloudMode === "pick_goal"
@@ -1547,7 +1899,7 @@ export function initNavigationTab(container) {
       btn.setAttribute("aria-selected", btn.dataset.mapView === mapView ? "true" : "false");
     });
     const threeD = mapView === "cloud3d";
-    const isRealPcd = activeMap?.pointcloud?.source === "recorded_lidar_pcd";
+    const isRealPcd = activeMap?.pointcloud?.source === "recorded_lidar_pcd" || activeMap?.pointcloud?.source === "live_ros2_cloud";
     canvas.hidden = threeD;
     cloudCanvas.hidden = !threeD;
     container.querySelector("#navCloudHud").hidden = !threeD;
@@ -1585,13 +1937,14 @@ export function initNavigationTab(container) {
   // Map dataset switcher (persists per-robot scene binding automatically)
   const mapSelect = container.querySelector("#navMapSelect");
   const saveLiveMapBtn = container.querySelector("#navSaveLiveMapBtn");
+  const isLiveMapId = (id) => id === "pc10_live_map" || id === "g1_live_map";
   mapSelect.addEventListener("change", () => {
     bagSlamLive3DActive = false;
     const found = mapCatalog.find(m => m.id === mapSelect.value);
     if (found) {
       applySelectedMap(found);
-      if (saveLiveMapBtn) saveLiveMapBtn.hidden = found.id !== "pc10_live_map";
-      if (found.id !== "pc10_live_map") {
+      if (saveLiveMapBtn) saveLiveMapBtn.hidden = !isLiveMapId(found.id);
+      if (!isLiveMapId(found.id)) {
         api.setRobotActiveMap(found.id).catch(() => {});
       }
     }
@@ -1616,9 +1969,8 @@ export function initNavigationTab(container) {
         .join("");
       mapSelect.value = liveMap.id;
       if (saveLiveMapBtn) saveLiveMapBtn.hidden = false;
-      setMapView("occupancy2d");
       applySelectedMap(liveMap);
-      notify(`已拉取实时 /map 栅格 (${liveMap.yaml?.width || "--"}×${liveMap.yaml?.height || "--"} · ${liveMap.yaml?.resolution || 0.05}m/pix)；可点击「固化实机 /map」永久保存到地图库`, "success");
+      notify(`已拉取实时 /map 栅格 (${liveMap.yaml?.width || "--"}×${liveMap.yaml?.height || "--"} · ${liveMap.yaml?.resolution || 0.05}m/pix)，2D+3D 合成底图已同步更新`, "success");
     } catch (err) {
       notify(`拉取实机 /map 失败: ${err.message}`, "error");
     } finally {
@@ -1701,7 +2053,7 @@ export function initNavigationTab(container) {
         if (!found) return;
         mapSelect.value = found.id;
         applySelectedMap(found);
-        if (found.id !== "pc10_live_map") {
+        if (!isLiveMapId(found.id)) {
           await api.setRobotActiveMap(found.id).catch(() => {});
         }
         renderMapManagerList();
@@ -1848,10 +2200,26 @@ export function initNavigationTab(container) {
   cleanDynBtn?.addEventListener("click", () => {
     cloudCleanDynamic = !cloudCleanDynamic;
     updateCleanDynamicBtn();
-    if (currentParsedPcd) {
-      ensureActiveCloud(true);
-      notify(cloudCleanDynamic ? "已开启 3D 动态障碍物消除（剔除走廊行人鬼影并重算 3D 路径）" : "已关闭 3D 动态障碍消除，显示原始建图点云", "info");
+    if (currentParsedPcd || activeMap?.pointcloud?.source === "live_ros2_cloud") {
+      ensureActiveCloud(true, true);
+      notify(cloudCleanDynamic ? "已开启 3D 动态障碍物消除（结合实机 2D 射线雕刻自由空间剔除行人/拖影）" : "已关闭 3D 动态障碍消除，显示原始建图点云", "info");
     }
+  });
+
+  const floorOverlayBtn = container.querySelector("#cloudFloorOverlayBtn");
+  function updateFloorOverlayBtn() {
+    if (!floorOverlayBtn) return;
+    floorOverlayBtn.setAttribute("aria-pressed", cloudShow2dFloor ? "true" : "false");
+    floorOverlayBtn.textContent = cloudShow2dFloor ? "2D底图叠加 ✓" : "2D底图叠加";
+    floorOverlayBtn.style.background = cloudShow2dFloor ? "rgba(20, 184, 166, 0.16)" : "";
+    floorOverlayBtn.style.borderColor = cloudShow2dFloor ? "#0d9488" : "";
+    floorOverlayBtn.style.color = cloudShow2dFloor ? "#0f766e" : "";
+  }
+  updateFloorOverlayBtn();
+  floorOverlayBtn?.addEventListener("click", () => {
+    cloudShow2dFloor = !cloudShow2dFloor;
+    updateFloorOverlayBtn();
+    sync2dFloorOverlay();
   });
 
   const hideGndBtn = container.querySelector("#cloudHideGroundBtn");
@@ -1867,15 +2235,18 @@ export function initNavigationTab(container) {
   hideGndBtn?.addEventListener("click", () => {
     cloudHideGround = !cloudHideGround;
     updateHideGroundBtn();
-    if (currentParsedPcd) {
-      ensureActiveCloud(true);
-      notify(cloudHideGround ? "已开启局部自适应地面剔除（保留 3D 地面选点与避障规划）" : "已恢复显示地面点云", "info");
+    if (currentParsedPcd || activeMap?.pointcloud?.source === "live_ros2_cloud") {
+      ensureActiveCloud(true, true);
+      notify(cloudHideGround ? "已开启自适应地面剔除（保留 3D 地面选点与避障规划）" : "已恢复显示地面点云（切到「地面/墙体/顶棚分层」可直观查看地面分割）", "info");
     }
   });
 
   container.querySelectorAll("[data-cloud-mode]").forEach(btn => {
     btn.addEventListener("click", () => setCloudMode(btn.dataset.cloudMode));
   });
+  // Activate default 2D+3D fused point cloud navigation view immediately on mount
+  setCloudMode("pick_goal");
+  setMapView("cloud3d");
   container.querySelector("#cloudUndoWpBtn")?.addEventListener("click", () => {
     if (!cloudWaypoints.length) return;
     cloudWaypoints.pop();
@@ -1908,12 +2279,12 @@ export function initNavigationTab(container) {
 
   container.querySelector("#cloudColorModeSelect").addEventListener("change", (e) => {
     cloudColorMode = e.target.value;
-    if (currentParsedPcd) ensureActiveCloud(true);
+    if (currentParsedPcd || activeMap?.pointcloud?.source === "live_ros2_cloud") ensureActiveCloud(true, true);
   });
   container.querySelector("#cloudZMaxSlider").addEventListener("input", (e) => {
     cloudZMax = parseFloat(e.target.value) || 2.4;
     container.querySelector("#cloudZMaxVal").textContent = `${cloudZMax.toFixed(1)}m`;
-    if (currentParsedPcd) ensureActiveCloud(true);
+    if (currentParsedPcd || activeMap?.pointcloud?.source === "live_ros2_cloud") ensureActiveCloud(true, true);
   });
   container.querySelector("#cloudPointSizeSlider").addEventListener("input", (e) => {
     cloudViewer.setPointSize(parseFloat(e.target.value) || 0.09);
@@ -4347,7 +4718,7 @@ export function initNavigationTab(container) {
         mapCatalog.find(m => m.id === meta.default_map_id) ||
         mapCatalog[0];
       mapSelect.value = def.id;
-      if (saveLiveMapBtn) saveLiveMapBtn.hidden = def.id !== "pc10_live_map";
+      if (saveLiveMapBtn) saveLiveMapBtn.hidden = !isLiveMapId(def.id);
       applySelectedMap(def);
     } catch (err) {
       console.warn("Load nav map metadata failed:", err);
@@ -5315,10 +5686,104 @@ export function initNavigationTab(container) {
   const onBlurSim = () => simKeyRouter(null, false);
   window.addEventListener("blur", onBlurSim);
 
+  const g1StackPanel = createG1StackPanel(container.querySelector("#navG1StackMount"), {
+    onPullLiveMap: () => container.querySelector("#navFetchLiveMapBtn")?.click(),
+  });
+  let g1LiveMapTimer = null;
+  let g1LiveMapInFlight = false;
+  let g1ModeActive = false;
+  let g1LiveMapTick = 0;
+
+  function ensureG1LiveMapAutoRefresh(active) {
+    g1ModeActive = active;
+    if (active && !g1LiveMapTimer) {
+      g1LiveMapTimer = setInterval(async () => {
+        if (!g1ModeActive || g1LiveMapInFlight) return;
+        if (activeMap?.id && activeMap.id !== "g1_live_map") return;
+        if (!container.closest(".tab-panel.active")) return;
+        g1LiveMapInFlight = true;
+        g1LiveMapTick++;
+        try {
+          if (mapView === "cloud3d") {
+            // Keep 2D ray-carved /map grid fresh every ~4.5s in background so 3D dynamic carving tracks walked corridors!
+            if (!activeMap || activeMap.id !== "g1_live_map" || !styledMapCache.grid || g1LiveMapTick % 3 === 0) {
+              const res = await api.fetchLiveNavMap();
+              if (res?.ok && res?.map?.image_url) {
+                activeMap = res.map;
+                mapYaml = {
+                  resolution: Number(res.map.yaml?.resolution) || 0.15,
+                  origin: Array.isArray(res.map.yaml?.origin) ? res.map.yaml.origin : [-15.0, -15.0, 0],
+                  width: Number(res.map.yaml?.width) || 200,
+                  height: Number(res.map.yaml?.height) || 200,
+                };
+                if (mapSelect.value !== "g1_live_map") {
+                  mapSelect.innerHTML = `<option value="g1_live_map">${escapeHtml(res.map.name)}</option>`;
+                  mapSelect.value = "g1_live_map";
+                }
+                const bgImg = new Image();
+                bgImg.onload = () => {
+                  mapImage = bgImg;
+                  styledMapCache = { key: null, dark: null, light: null, bounds: null, grid: null };
+                  buildStyledMap(bgImg);
+                  if (lastG1LiveCloudRes && mapView === "cloud3d") {
+                    renderG1LiveCloud(lastG1LiveCloudRes, true);
+                  }
+                };
+                bgImg.src = res.map.image_url;
+              }
+            }
+            await ensureActiveCloud(g1LiveCloudLoadedOnce);
+          } else {
+            const res = await api.fetchLiveNavMap();
+            if (res?.ok && res?.map?.image_url) {
+              const liveMap = res.map;
+              const firstLoad = activeMap?.id !== "g1_live_map";
+              activeMap = liveMap;
+              mapYaml = {
+                resolution: Number(liveMap.yaml?.resolution) || 0.15,
+                origin: Array.isArray(liveMap.yaml?.origin) ? liveMap.yaml.origin : [-15.0, -15.0, 0],
+                width: Number(liveMap.yaml?.width) || 200,
+                height: Number(liveMap.yaml?.height) || 200,
+              };
+              const existingIdx = mapCatalog.findIndex((m) => m.id === "g1_live_map");
+              if (existingIdx >= 0) mapCatalog[existingIdx] = liveMap;
+              else mapCatalog.unshift(liveMap);
+              if (firstLoad || mapSelect.value !== "g1_live_map") {
+                mapSelect.innerHTML = mapCatalog
+                  .map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
+                  .join("");
+                mapSelect.value = "g1_live_map";
+                if (saveLiveMapBtn) saveLiveMapBtn.hidden = false;
+              }
+              updateResolutionBadge();
+              const noteEl = container.querySelector("#mapCloudNote");
+              if (noteEl) {
+                noteEl.textContent = `实机直连 Unitree G1 (10.30.40.178) · ROS 2 /map 每 1.5s 自动刷新 (${mapYaml.width}×${mapYaml.height} · ${mapYaml.resolution}m/pix，真实雷达建图，非本地仿真)`;
+              }
+              load2DImage(liveMap.image_url, !firstLoad);
+            }
+          }
+        } catch (_err) {
+          // container might be stopped; ignore quietly
+        } finally {
+          g1LiveMapInFlight = false;
+        }
+      }, 1500);
+    } else if (!active && g1LiveMapTimer) {
+      clearInterval(g1LiveMapTimer);
+      g1LiveMapTimer = null;
+    }
+  }
+
   return {
     update(state) {
       if (!state) return;
+      g1StackPanel.update(state);
       const desc = state.descriptor || {};
+      const isG1 = desc.connector_type === "g1_robust_slam";
+      const bagCard = container.querySelector("#bagSlamWorkbenchCard");
+      if (bagCard) bagCard.hidden = isG1;
+      ensureG1LiveMapAutoRefresh(isG1);
       const obs = state.observation || {};
       const auth = state.authority || {};
       const nav = obs.navigation || {};
@@ -5417,7 +5882,7 @@ export function initNavigationTab(container) {
       }
       const spdCapEl = container.querySelector("#navEffSpeedCap");
       if (spdCapEl) {
-        const effCap = Number(nav.effective_speed_limit_mps) || 0.65;
+        const effCap = Number(nav.effective_speed_limit_mps || nav.active_speed_limit_mps) || 0.65;
         spdCapEl.textContent = `${effCap.toFixed(2)} m/s${nav.in_speed_zone ? " (限速区)" : ""}`;
         spdCapEl.className = nav.in_speed_zone ? "k-val warn" : "k-val";
       }
@@ -5467,6 +5932,7 @@ export function initNavigationTab(container) {
     },
     destroy() {
       stopBagSlamPoll();
+      ensureG1LiveMapAutoRefresh(false);
       stopHold();
       stopJoystick(false);
       clearInterval(gamepadPollTimer);
