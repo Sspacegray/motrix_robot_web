@@ -4,10 +4,10 @@ import { drawer } from "./drawer.js";
 import { notify } from "./notify.js";
 import { featureAvailability, applyFeatureNavigation } from "./navigation-state.js";
 import { initRobotImportModal } from "./robot-import-modal.js";
-import { initOverviewTab } from "./tabs/overview.js?v=fused-3d-1";
+import { initOverviewTab } from "./tabs/overview.js?v=fused-3d-3";
 import { initJointsTab } from "./tabs/joints.js?v=LOO1-20261124-cancel-map-v5";
 import { initActionsTab } from "./tabs/actions.js";
-import { initNavigationTab } from "./tabs/navigation.js?v=fused-3d-2";
+import { initNavigationTab } from "./tabs/navigation.js?v=fused-3d-3";
 import { initPerceptionTab } from "./tabs/perception.js";
 import { initPolicyTab } from "./tabs/policy.js";
 import { initDiagnosticsTab } from "./tabs/diagnostics.js";
@@ -264,11 +264,51 @@ class MotphysRobotApp {
       }
     });
 
-    // Header Global E-Stop Button
+    // Header Global E-Stop / One-Click Clear Button
     const estopBtn = document.querySelector("#headerEstopBtn");
-    estopBtn.addEventListener("click", () => {
+    estopBtn.addEventListener("click", async () => {
+      if (estopBtn.dataset.locked === "true") {
+        await this.clearEstopAndResume();
+        return;
+      }
       this.triggerEstop("Header E-Stop Button Clicked");
     });
+  }
+
+  async clearEstopAndResume() {
+    const estopModal = document.querySelector("#modalEstopLatched");
+    try {
+      await api.clearEstop("operator@motphys");
+      const desc = this.cachedState?.descriptor;
+      const auth = this.cachedState?.authority;
+      let leaseResumed = false;
+      if (
+        desc?.connector_type === "g1_robust_slam" &&
+        !auth?.lease_active &&
+        (auth?.task_permission || "operator") !== "viewer"
+      ) {
+        try {
+          const lr = await api.acquireLease("operator@motphys", auth?.task_permission || "operator");
+          if (lr?.authority?.lease_id) {
+            api.startHeartbeat(lr.authority.lease_id);
+            leaseResumed = true;
+          }
+        } catch (_e) {
+          // Non-fatal: operator can still manually acquire lease if blocked by other interlock
+        }
+      }
+      estopModal?.classList.remove("open");
+      const st = await api.getState().catch(() => null);
+      if (st) api._notify(st);
+      this._showToast(
+        leaseResumed
+          ? "急停已解除（安全门、桥接与控制权限已同步恢复），现在可以直接运动"
+          : "急停已解除（安全门与桥接已同步复位），现在可以正常运动",
+        "success"
+      );
+    } catch (err) {
+      this._showToast(`解除急停失败: ${err.message}`, "danger");
+    }
   }
 
   _setupKeyboardShortcuts() {
@@ -299,15 +339,8 @@ class MotphysRobotApp {
 
   _setupModals() {
     // E-Stop Latched Modal
-    const estopModal = document.querySelector("#modalEstopLatched");
     document.querySelector("#btnClearEstopModalBtn").addEventListener("click", async () => {
-      try {
-        await api.clearEstop("operator@motphys");
-        estopModal.classList.remove("open");
-        this._showToast("急停状态已解除，系统恢复至只读待机模式", "success");
-      } catch (err) {
-        this._showToast(`解除急停失败: ${err.message}`, "danger");
-      }
+      await this.clearEstopAndResume();
     });
 
     // Lease Acquisition Modal
@@ -404,14 +437,30 @@ class MotphysRobotApp {
       }
     }
 
-    // 4. Update Header E-Stop Button state
+    // 4. Update Header E-Stop / One-Click Clear Button state (covers both web E-Stop and Orin safety/bridge lock)
     const estopBtn = document.querySelector("#headerEstopBtn");
     if (estopBtn) {
-      if (auth.estop_latched) {
+      const g1 = state.g1_stack || {};
+      const g1Locked = Boolean(
+        desc.connector_type === "g1_robust_slam" &&
+          g1.bridge_connected &&
+          ((g1.safety?.estop_state && g1.safety.estop_state !== "NONE") ||
+            g1.bridge?.state === "SAFETY_FAULT" ||
+            g1.bridge?.state === "REMOTE_PREEMPTED")
+      );
+      const anyLocked = Boolean(auth.estop_latched || g1Locked);
+      estopBtn.dataset.locked = anyLocked ? "true" : "false";
+      if (anyLocked) {
         estopBtn.classList.add("latched");
-        estopBtn.textContent = "急停锁死中 (已触发)";
+        estopBtn.style.background = "#16a34a";
+        estopBtn.style.borderColor = "#15803d";
+        estopBtn.textContent = "🔓 解除急停 (恢复运动)";
+        estopBtn.title = "点击一键解除网页急停、Orin 安全门锁存与桥接抢占，恢复正常运动";
       } else {
         estopBtn.classList.remove("latched");
+        estopBtn.style.background = "";
+        estopBtn.style.borderColor = "";
+        estopBtn.title = "免租约全局急停 (快捷键 Space / Shift+Space)。注意：软件急停 ≠ 硬件断电急停";
         estopBtn.innerHTML = `
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"></circle>

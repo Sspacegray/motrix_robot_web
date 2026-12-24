@@ -15,12 +15,13 @@ export function createG1StackPanel(mountEl, opts = {}) {
   if (!mountEl) return { update() {} };
 
   const uid = `g1p_${Math.random().toString(36).slice(2, 8)}`;
+  const embedded = Boolean(opts.embedded);
   mountEl.hidden = true;
   mountEl.innerHTML = `
-    <div class="card" style="border-left:4px solid #0284c7; margin-bottom:16px;">
-      <div class="card-header" style="margin-bottom:10px; padding-bottom:8px; flex-wrap:wrap; gap:8px;">
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <span class="card-title">Unitree G1 Orin NX · 一站式建图 / 观测 / 控制</span>
+    <div ${embedded ? 'style="border-left:3px solid #0284c7; padding:0 0 12px 12px; margin-bottom:12px; border-bottom:1px solid var(--border);"' : 'class="card" style="border-left:4px solid #0284c7; margin-bottom:16px;"'}>
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:8px;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span style="font-size:13px; font-weight:700; color:var(--text);">Unitree G1 Orin NX</span>
           <span class="badge badge-no_result" id="${uid}_runBadge">检查中...</span>
           <span class="badge badge-no_result" id="${uid}_webrtcBadge">WebRTC: --</span>
           <span class="badge badge-no_result" id="${uid}_bridgeBadge">Bridge: --</span>
@@ -29,15 +30,16 @@ export function createG1StackPanel(mountEl, opts = {}) {
         </div>
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <span id="${uid}_fgLink" style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">Foxglove: --</span>
-          <button type="button" class="btn btn-sm" id="${uid}_refreshBtn">↻ 刷新状态</button>
+          <button type="button" class="btn btn-sm" id="${uid}_refreshBtn" style="padding:2px 8px;">↻ 刷新</button>
+          <button type="button" class="btn btn-sm" id="${uid}_loadLogsBtn" style="padding:2px 8px;">容器日志</button>
         </div>
       </div>
 
       <!-- Mode Launcher Row -->
-      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:10px 12px; background:var(--bg-subtle); border-radius:var(--radius-sm); margin-bottom:10px;">
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:8px 10px; background:var(--bg-subtle); border-radius:var(--radius-sm); margin-bottom:8px;">
         <label style="display:inline-flex; align-items:center; gap:5px; font-size:12px;">
           <span style="color:var(--text-muted); font-weight:600;">运行模式</span>
-          <select id="${uid}_modeSel" class="select-clean" style="font-size:12px; padding:4px 8px;">
+          <select id="${uid}_modeSel" class="select-clean" style="font-size:12px; padding:3px 8px;">
             ${Object.entries(MODE_LABELS)
               .map(([k, lbl]) => `<option value="${k}">${escapeHtml(lbl)}</option>`)
               .join("")}
@@ -46,7 +48,7 @@ export function createG1StackPanel(mountEl, opts = {}) {
 
         <label id="${uid}_mapWrap" style="display:none; align-items:center; gap:5px; font-size:12px;">
           <span style="color:var(--text-muted);">已有地图</span>
-          <select id="${uid}_mapSel" class="select-clean" style="font-size:11px; padding:4px 6px; max-width:240px; font-family:var(--font-mono);">
+          <select id="${uid}_mapSel" class="select-clean" style="font-size:11px; padding:3px 6px; max-width:220px; font-family:var(--font-mono);">
             <option value="">点击刷新加载地图会话...</option>
           </select>
           <button type="button" class="btn btn-sm" id="${uid}_reloadMapsBtn" style="padding:2px 6px;">↻</button>
@@ -71,38 +73,28 @@ export function createG1StackPanel(mountEl, opts = {}) {
         </div>
       </div>
 
-      <!-- Live Telemetry Strip -->
-      <div id="${uid}_metaStrip" style="display:flex; flex-wrap:wrap; gap:12px; font-family:var(--font-mono); font-size:11px; color:var(--text-muted); margin-bottom:10px; padding:0 2px;">
-        <span>定位: --</span>
-        <span>位姿: --</span>
-        <span>会话: --</span>
-        <span>Orin 链路: --</span>
+      <!-- Compact Telemetry + Map/Explore Actions Row -->
+      <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; justify-content:space-between;">
+        <div id="${uid}_metaStrip" style="display:flex; flex-wrap:wrap; gap:10px; font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">
+          <span>定位: --</span>
+          <span>位姿: --</span>
+          <span>会话: --</span>
+        </div>
+        <div style="display:flex; flex-wrap:wrap; gap:5px; align-items:center;">
+          ${embedded ? "" : `<button type="button" class="btn btn-sm btn-primary" id="${uid}_pullMapBtn">🗺️ 拉取实机 /map</button>`}
+          <button type="button" class="btn btn-sm" data-g1-action="save_snapshot">💾 保存快照</button>
+          <button type="button" class="btn btn-sm" data-g1-action="optimize_map">🔄 PGO 优化</button>
+          <button type="button" class="btn btn-sm" data-g1-action="export_3dgs">🎨 导出 3DGS</button>
+          <button type="button" class="btn btn-sm" data-g1-action="relocalize">🧭 重定位</button>
+          <button type="button" class="btn btn-sm" data-g1-action="explore_start" title="需先获取控制 Lease 且授权底盘输出">🧭 自主探索</button>
+          <button type="button" class="btn btn-sm btn-danger" data-g1-action="explore_stop">⏹ 停探索</button>
+        </div>
       </div>
 
-      <!-- Quick SLAM / Bridge / Safety Actions -->
-      <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:10px;">
-        <button type="button" class="btn btn-sm btn-primary" id="${uid}_pullMapBtn">🗺️ 拉取实机 /map</button>
-        <button type="button" class="btn btn-sm" data-g1-action="save_snapshot">💾 保存地图快照</button>
-        <button type="button" class="btn btn-sm" data-g1-action="optimize_map">🔄 全局 PGO 优化</button>
-        <button type="button" class="btn btn-sm" data-g1-action="export_3dgs">🎨 导出 3DGS / COLMAP</button>
-        <button type="button" class="btn btn-sm" data-g1-action="relocalize">🧭 触发重定位</button>
-        <span style="width:1px; height:18px; background:var(--border); margin:0 2px;"></span>
-        <button type="button" class="btn btn-sm" data-g1-action="clear_bridge_preempt" title="清除遥控器抢占或桥接故障锁存">🔓 复位桥接/遥控抢占</button>
-        <button type="button" class="btn btn-sm" data-g1-action="clear_manual_override">✅ 恢复自动导航通道</button>
-        <button type="button" class="btn btn-sm" data-g1-action="arm_release" title="硬件安全门两步解除第 1 步">1. 预备解急停</button>
-        <button type="button" class="btn btn-sm" data-g1-action="confirm_release" title="硬件安全门两步解除第 2 步">2. 确认解急停</button>
-        <span style="width:1px; height:18px; background:var(--border); margin:0 2px;"></span>
-        <button type="button" class="btn btn-sm" data-g1-action="explore_start" title="需先获取控制 Lease 且授权底盘输出">🧭 启动自主探索</button>
-        <button type="button" class="btn btn-sm btn-danger" data-g1-action="explore_stop">⏹ 停止探索</button>
-      </div>
-
-      <!-- Collapsible Container Logs -->
-      <details id="${uid}_logDetails" style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:6px 10px;">
-        <summary style="cursor:pointer; font-size:12px; font-weight:500; user-select:none; display:flex; align-items:center; justify-content:space-between;">
-          <span>Orin 容器实时日志 (docker logs robust_slam_g1)</span>
-          <button type="button" class="btn btn-sm" id="${uid}_loadLogsBtn" style="padding:1px 8px; font-size:11px;">拉取最近 60 行</button>
-        </summary>
-        <pre id="${uid}_logPre" style="margin:8px 0 0; max-height:220px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:10px; border-radius:6px; font-size:11px; line-height:1.45; font-family:var(--font-mono);">点击「拉取最近 60 行」查看容器日志...</pre>
+      <!-- Collapsible Container Logs (hidden until toggled) -->
+      <details id="${uid}_logDetails" hidden style="margin-top:8px; background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:6px 10px;">
+        <summary style="cursor:pointer; font-size:11px; font-weight:500; user-select:none;">Orin 容器实时日志 (docker logs robust_slam_g1)</summary>
+        <pre id="${uid}_logPre" style="margin:6px 0 0; max-height:180px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:8px; border-radius:6px; font-size:11px; line-height:1.45; font-family:var(--font-mono);">点击「容器日志」查看最近 60 行...</pre>
       </details>
     </div>
   `;
@@ -211,7 +203,7 @@ export function createG1StackPanel(mountEl, opts = {}) {
     }
   });
 
-  $("pullMapBtn").addEventListener("click", () => {
+  $("pullMapBtn")?.addEventListener("click", () => {
     if (typeof opts.onPullLiveMap === "function") {
       opts.onPullLiveMap();
       return;
@@ -266,8 +258,10 @@ export function createG1StackPanel(mountEl, opts = {}) {
   $("loadLogsBtn").addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
-    logDetails.open = true;
-    pullLogs();
+    const shouldShow = logDetails.hidden || !logDetails.open;
+    logDetails.hidden = !shouldShow;
+    logDetails.open = shouldShow;
+    if (shouldShow) pullLogs();
   });
 
   return {

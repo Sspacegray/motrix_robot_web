@@ -378,7 +378,7 @@ class G1RobustSlamConnector(RobotConnector):
                         code="g1_safety_estop",
                         label=f"安全门急停锁存 ({estop_state})",
                         severity="block",
-                        detail=str(safety.get("estop_reason") or "需两步解除急停"),
+                        detail=str(safety.get("estop_reason") or "点击顶部「🔓 解除急停 (恢复运动)」一键恢复"),
                     )
                 )
             if bridge_state == "SAFETY_FAULT":
@@ -387,7 +387,7 @@ class G1RobustSlamConnector(RobotConnector):
                         code="g1_bridge_fault",
                         label=f"G1 桥接故障锁存 ({bridge_fault or 'SAFETY_FAULT'})",
                         severity="block",
-                        detail="处理根因后点击「复位桥接故障」",
+                        detail="点击顶部「🔓 解除急停 (恢复运动)」一键复位",
                     )
                 )
             elif bridge_state == "REMOTE_PREEMPTED":
@@ -396,7 +396,7 @@ class G1RobustSlamConnector(RobotConnector):
                         code="g1_remote_preempted",
                         label="物理遥控器已抢占控制权",
                         severity="warn",
-                        detail="松开遥控器后点击「复位桥接故障」恢复",
+                        detail="松开遥控器后点击顶部「🔓 解除急停 (恢复运动)」恢复",
                     )
                 )
             if not webrtc_ok and not bridge.get("dry_run", True):
@@ -574,6 +574,16 @@ class G1RobustSlamConnector(RobotConnector):
     def send_ee_step(self, arm: str, dx: float, dy: float, dz: float, droll_deg: float, dpitch_deg: float, dyaw_deg: float) -> dict[str, Any]:
         raise SafetyError(400, "ee_not_supported", "G1 Robust-SLAM 导航桥不直接下发 6D 末端位姿。")
 
+    def _ensure_output_enabled_if_clear(self) -> None:
+        """Auto-enable Orin nav_output_enabled when Lease is held and no E-Stop is latched."""
+        with self._lock:
+            sf = self._bridge_status.get("safety") if isinstance(self._bridge_status.get("safety"), dict) else {}
+        if str(sf.get("estop_state") or "NONE") == "NONE" and not bool(sf.get("nav_output_enabled", False)):
+            try:
+                self._post_bridge("/api/action", {"target": "safety", "command": "enable_output", "argument": "true"})
+            except Exception:
+                pass
+
     def send_chassis_velocity(self, vx: float, vy: float, omega: float, duration_s: float = 0.4) -> dict[str, Any]:
         self._require_writable()
         if not all(math.isfinite(v) for v in (vx, vy, omega)):
@@ -582,6 +592,8 @@ class G1RobustSlamConnector(RobotConnector):
         cvx = max(-G1_MAX_VX, min(G1_MAX_VX, float(vx)))
         cvy = max(-G1_MAX_VY, min(G1_MAX_VY, float(vy)))
         cwz = max(-G1_MAX_WZ, min(G1_MAX_WZ, float(omega)))
+        if abs(cvx) + abs(cvy) + abs(cwz) > 1e-4:
+            self._ensure_output_enabled_if_clear()
         res = self._post_bridge("/api/teleop", {"vx": cvx, "vy": cvy, "wz": cwz})
         return {"ok": True, "vx": cvx, "vy": cvy, "omega": cwz, "bridge": res}
 
@@ -607,6 +619,7 @@ class G1RobustSlamConnector(RobotConnector):
         self, x: float, y: float, yaw: float, path_points: list[list[float]] | None = None
     ) -> dict[str, Any]:
         self._require_writable()
+        self._ensure_output_enabled_if_clear()
         res = self._post_bridge("/api/goal", {"x": float(x), "y": float(y), "z": 0.0, "yaw": float(yaw)})
         return {"ok": True, "goal": {"x": float(x), "y": float(y), "yaw": float(yaw)}, "bridge": res}
 
@@ -627,11 +640,19 @@ class G1RobustSlamConnector(RobotConnector):
         raise SafetyError(400, "policy_not_supported", "当前连接器面向 G1 SLAM 与导航控制。")
 
     def safe_stop(self, reason: str) -> None:
-        """Lease-free redundant emergency stop: hits both :8090 Web Bridge AND :8095 Launcher."""
+        """Lease-free redundant emergency stop: cancels active nav goal + hits :8090 Web Bridge AND :8095 Launcher."""
         confirmed = False
         try:
             ok, _ = is_allowed_bridge_url(self.base_url)
             if ok:
+                try:
+                    self._http.post(
+                        f"{self.base_url}/api/action",
+                        json={"target": "nav", "command": "cancel", "argument": ""},
+                        timeout=1.5,
+                    )
+                except Exception:
+                    pass
                 r = self._http.post(
                     f"{self.base_url}/api/action",
                     json={"target": "safety", "command": "trigger_estop", "argument": reason},
@@ -650,6 +671,64 @@ class G1RobustSlamConnector(RobotConnector):
         except Exception:
             pass
         self.last_remote_stop_confirmed = confirmed
+
+    def clear_remote_estop(self) -> dict[str, Any]:
+        """One-click full Orin unlock: cancel stale goal -> arm -> confirm -> clear bridge/manual -> enable output."""
+        steps: dict[str, Any] = {}
+        ok, err = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            return {"ok": False, "error": err, "steps": steps}
+
+        def _send(target: str, cmd: str, arg: str = "") -> bool:
+            try:
+                r = self._http.post(
+                    f"{self.base_url}/api/action",
+                    json={"target": target, "command": cmd, "argument": arg},
+                    timeout=2.5,
+                )
+                ok_step = r.status_code == 200
+                steps[f"{target}:{cmd}"] = {"status": r.status_code, "ok": ok_step}
+                return ok_step
+            except Exception as exc:
+                steps[f"{target}:{cmd}"] = {"status": 0, "ok": False, "error": str(exc)}
+                return False
+
+        # Cancel any prior navigation goal FIRST so re-enabling output can NEVER lurch toward an old goal
+        _send("nav", "cancel")
+        _send("safety", "arm_release")
+        time.sleep(0.18)
+        _send("safety", "confirm_release")
+        # Wait for /robust_safety/status (estop_state=NONE) to reach g1_loco_bridge_node before clear_preempt
+        time.sleep(0.25)
+        _send("safety", "clear_bridge_preempt")
+        _send("safety", "clear_manual_override")
+        _send("safety", "enable_output", "true")
+
+        def _refresh_status() -> dict[str, Any]:
+            try:
+                rs = self._http.get(f"{self.base_url}/api/status", timeout=2.0)
+                if rs.status_code == 200:
+                    payload = rs.json()
+                    if isinstance(payload, dict):
+                        with self._lock:
+                            self._bridge_status = payload
+                            self._bridge_ok = True
+                            self._last_poll_ts = time.time()
+                        return payload
+            except Exception:
+                pass
+            return {}
+
+        time.sleep(0.12)
+        st = _refresh_status()
+        br_state = str((st.get("bridge") or {}).get("state") or "")
+        if br_state in ("SAFETY_FAULT", "REMOTE_PREEMPTED"):
+            time.sleep(0.20)
+            _send("safety", "clear_bridge_preempt")
+            _send("safety", "enable_output", "true")
+            time.sleep(0.10)
+            _refresh_status()
+        return {"ok": all(v.get("ok") for v in steps.values()), "steps": steps}
 
     def fetch_live_navigation_map(self) -> dict[str, Any]:
         ok, err = is_allowed_bridge_url(self.base_url)

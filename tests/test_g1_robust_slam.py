@@ -243,8 +243,16 @@ def test_g1_lease_free_dual_estop_and_teleop_clamp(tmp_path: Path) -> None:
     assert any(u.endswith(":8090/api/action") and b["command"] == "trigger_estop" and b["argument"] == "estop:drill" for _, u, b in reqs)
     assert any(u.endswith(":8095/v1/stack/estop") for _, u, _ in reqs)
 
-    # Clear estop, acquire Lease, verify chassis teleop clamping & mode switch `argument` key
-    client.post("/api/robots/g1-orin-live/estop/clear", json={"operator_name": "tester"})
+    # Clear estop (one-click clears web + Orin safety gate, bridge preempt, and enables output cleanly!)
+    reqs.clear()
+    r_clr = client.post("/api/robots/g1-orin-live/estop/clear", json={"operator_name": "tester"})
+    assert r_clr.status_code == 200
+    assert any(u.endswith(":8090/api/action") and b and b.get("target") == "nav" and b.get("command") == "cancel" for _, u, b in reqs)
+    clr_cmds = [b["command"] for _, u, b in reqs if u.endswith(":8090/api/action") and b and b.get("target") == "safety"]
+    for expected_cmd in ("arm_release", "confirm_release", "clear_bridge_preempt", "clear_manual_override", "enable_output"):
+        assert expected_cmd in clr_cmds
+    enable_calls = [b["argument"] for _, u, b in reqs if u.endswith(":8090/api/action") and b and b.get("command") == "enable_output"]
+    assert enable_calls[-1] == "true"
     r_lease = client.post(
         "/api/robots/g1-orin-live/lease/acquire",
         json={"operator_name": "tester", "task_permission": "operator", "confirm_safety": True},

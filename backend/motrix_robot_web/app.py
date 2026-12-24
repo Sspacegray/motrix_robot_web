@@ -982,13 +982,19 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
         conn, gate = ctx.get_robot(robot_id)
         operator = str((body or {}).get("operator_name") or "operator@motphys")
         auth = gate.clear_estop(operator_name=operator)
-        # Also allow clearing FAULT nav state back to MANUAL cleanly
-        if conn.descriptor.capabilities.navigation:
+        remote_clear: dict[str, Any] | None = None
+        if isinstance(conn, G1RobustSlamConnector):
+            remote_clear = conn.clear_remote_estop()
+        elif conn.descriptor.capabilities.navigation:
+            # Also allow clearing FAULT nav state back to MANUAL cleanly for non-G1 connectors
             try:
                 conn.set_navigation_mode("MANUAL")
             except SafetyError:
                 pass
-        return {"authority": auth.model_dump()}
+        out: dict[str, Any] = {"authority": auth.model_dump()}
+        if remote_clear is not None:
+            out["remote_clear"] = remote_clear
+        return out
 
     # ---- Motion: Joints, 6D EE, Arms-Only Teach ----
     @app.post("/api/robots/{robot_id}/joints/targets")

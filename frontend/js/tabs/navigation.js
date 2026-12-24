@@ -25,7 +25,7 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
-import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-1";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-3";
 import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
@@ -73,13 +73,12 @@ export function initNavigationTab(container) {
       </div>
     </div>
 
-    <!-- Unitree G1 Orin NX One-Stop Stack Panel (auto-visible only for g1_robust_slam) -->
-    <div id="navG1StackMount" hidden></div>
-
     <div id="navMainWrapper" class="grid-2" style="grid-template-columns: 1fr 390px; align-items: start;">
-      <!-- Left: 2D Real Map / 3D Real LiDAR Point Cloud & Waypoints -->
+      <!-- Left: Unified G1 Stack Control + 2D/3D Fused Map & Waypoints -->
       <div style="display:flex; flex-direction:column; gap:16px;">
         <div class="card" style="margin-bottom:0;">
+          <!-- Unitree G1 Orin NX Control Strip (merged inside Navigation card, auto-visible only for g1_robust_slam) -->
+          <div id="navG1StackMount" hidden></div>
           <div class="card-header" style="padding-bottom:10px; flex-wrap:wrap; gap:8px;">
             <div>
               <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
@@ -5684,6 +5683,7 @@ export function initNavigationTab(container) {
   window.addEventListener("blur", onBlurSim);
 
   const g1StackPanel = createG1StackPanel(container.querySelector("#navG1StackMount"), {
+    embedded: true,
     onPullLiveMap: () => container.querySelector("#navFetchLiveMapBtn")?.click(),
   });
   let g1LiveMapTimer = null;
