@@ -15,12 +15,15 @@
     }
   }
   </script>
-  <link rel="stylesheet" href="/css/style.css?v=motphys-shell-1">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@500;600;700;800&family=Noto+Sans+SC:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/style.css?v=dir3-precision-2">
   <link rel="icon" type="image/svg+xml" href="/assets/motphys-icon.svg?v=LOO1-20261124-cancel-map-v5">
 </head>
 <body>
 
-  <!-- Top Sticky Header (Motphys Loop Layout) -->
+  <!-- Top Sticky Header (Direction 3 · Warm Tactile Precision Console) -->
   <header class="top-header">
     <div class="brand-section">
       <a href="/" class="brand-logo" title="Motphys Robot Web">
@@ -31,64 +34,52 @@
         <button class="tab-btn" data-tab="overview">总览</button>
         <button class="tab-btn" data-tab="actions" aria-selected="true">动作与工作流</button>
         <button class="tab-btn" data-tab="joints">关节 / 3D</button>
-        <button class="tab-btn" data-tab="navigation" id="tabBtnNav">地图导航</button>
+        <button class="tab-btn" data-tab="navigation" id="tabBtnNav">导航与调参</button>
         <button class="tab-btn" data-tab="perception">视觉感知</button>
         <button class="tab-btn" data-tab="policy">策略评测</button>
         <button class="tab-btn" data-tab="diagnostics">安全诊断</button>
       </nav>
     </div>
 
-    <span class="header-environment"><span class="environment-dot"></span> Edge workspace</span>
-  </header>
-  <section class="robot-control-strip" aria-label="机器人控制状态">
-      <div class="robot-selector-wrap">
-        <label for="robotSelector" style="font-size:12px; color:var(--text-muted); font-weight:500;">机器人机型:</label>
-        <select id="robotSelector" class="select-clean" aria-label="选择机器人机型">
-          <option value="r1pro-mock">Galaxea R1 Pro (双臂+移动底盘 · 20 DOF)</option>
-          <option value="piper-dual-mock">AgileX Piper Dual-Arm (双臂 · 14 DOF)</option>
-          <option value="dex-w1-mock">Dexforce W1 Humanoid (人形 · 20 DOF)</option>
-        </select>
-        <button type="button" class="btn btn-sm btn-import-robot" id="btnOpenRobotImport" title="上传标准机器人 URDF/Manifest .zip 包并执行 6 项入库预检">+ 导入机器人</button>
-        <button type="button" class="btn btn-sm" id="btnRemoveActiveCustomRobot" hidden style="color:var(--danger); border-color:rgba(220,38,38,.35);" title="移除当前选中的已导入自定义机器人或临时实机通道">移除当前机型</button>
-      </div>
     <div class="header-status-group">
-      <!-- Mode Pill -->
       <span class="pill-badge pill-online" id="headerModePill" title="当前连接状态: ONLINE / SIM / REAL">ONLINE</span>
-
-      <!-- Operator Task Permission Pill -->
-      <button class="pill-badge pill-auth" id="headerAuthPill" title="点击快速切换高层任务权限 (Viewer / Operator / Admin)" data-perm="operator">
-        角色: OPERATOR
-      </button>
-
-      <!-- Underlying Control Lease Pill -->
+      <span class="header-conn-age" id="headerConnAge" title="实时观测反馈延迟与采样频率">同步中</span>
       <button class="pill-badge pill-auth" id="headerLeasePill" title="底层控制 Lease: 点击申请或释放控制权" data-active="false">
-        <span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#94a3b8;"></span>
-        控制租约: 只读待授权
+        <span class="lease-dot"></span>
+        租约: 只读
       </button>
-
-      <!-- Connection & Latency Indicator -->
-      <span style="font-family:var(--font-mono); font-size:11px; color:var(--success); padding:0 4px;" id="headerConnAge" title="实时观测反馈延迟与采样频率">
-        同步遥测中…
-      </span>
-
-      <div class="brand-divider" style="height:16px;"></div>
-
-      <!-- Global Free E-Stop Button -->
       <button class="estop-btn" id="headerEstopBtn" title="免租约全局急停 (快捷键 Space / Shift+Space)。注意：软件急停 ≠ 硬件断电急停">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="10"></circle>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="9"></circle>
           <line x1="12" y1="8" x2="12" y2="12"></line>
           <line x1="12" y1="16" x2="12.01" y2="16"></line>
         </svg>
         软件急停 (Space)
       </button>
     </div>
-  </section>
+  </header>
 
-  <section class="workspace-context" aria-label="工作区上下文">
-    <div class="breadcrumbs"><span>Workspace</span><span aria-hidden="true">/</span><span>Robot Web</span><span aria-hidden="true">/</span><strong id="currentSectionCrumb">动作与工作流</strong></div>
-    <div class="mock-disclosure" role="note"><span id="uiBuildId">Motphys Edge v2.1</span> · <span id="workspaceModeDisclosure">在线遥测同步 · 安全门禁保护</span></div>
-    <div id="featureAvailabilityNote" class="feature-availability-note" role="status"></div>
+  <section class="robot-control-strip" aria-label="机器人机型与工作区状态">
+    <div class="robot-selector-wrap">
+      <label for="robotSelector" class="strip-label">机型</label>
+      <select id="robotSelector" class="select-clean" aria-label="选择机器人机型">
+        <option value="r1pro-mock">Galaxea R1 Pro (双臂+移动底盘 · 20 DOF)</option>
+        <option value="piper-dual-mock">AgileX Piper Dual-Arm (双臂 · 14 DOF)</option>
+        <option value="dex-w1-mock">Dexforce W1 Humanoid (人形 · 20 DOF)</option>
+      </select>
+      <button type="button" class="btn btn-sm btn-import-robot" id="btnOpenRobotImport" title="上传标准机器人 URDF/Manifest .zip 包并执行 6 项入库预检">导入机型</button>
+      <button type="button" class="btn btn-sm" id="btnRemoveActiveCustomRobot" hidden style="color:var(--danger); border-color:rgba(197,34,31,.35);" title="移除当前选中的已导入自定义机器人或临时实机通道">移除机型</button>
+    </div>
+    <div class="strip-right">
+      <span class="breadcrumbs-inline"><span id="currentSectionCrumb">导航与调参</span></span>
+      <span class="strip-sep"></span>
+      <span class="mock-disclosure" role="note"><span id="uiBuildId">Motphys Edge</span> <span id="workspaceModeDisclosure">在线遥测同步</span></span>
+      <div id="featureAvailabilityNote" class="feature-availability-note" role="status"></div>
+      <button class="pill-badge pill-auth" id="headerAuthPill" title="点击快速切换高层任务权限 (Viewer / Operator / Admin)" data-perm="operator">
+        角色: OPERATOR
+      </button>
+      <span class="header-environment" hidden><span class="environment-dot"></span> Edge</span>
+    </div>
   </section>
 
   <!-- App Main Content Panes -->
@@ -123,7 +114,7 @@
         </div>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-primary" id="btnClearEstopModalBtn">🔓 解除急停 (恢复运动)</button>
+        <button class="btn btn-primary" id="btnClearEstopModalBtn">解除急停 (恢复运动)</button>
       </div>
     </div>
   </div>
@@ -167,6 +158,6 @@
   </div>
 
   <!-- Entry Script -->
-  <script type="module" src="/js/app.js?v=fused-3d-4"></script>
+  <script type="module" src="/js/app.js?v=dir3-precision-2"></script>
 </body>
 </html>

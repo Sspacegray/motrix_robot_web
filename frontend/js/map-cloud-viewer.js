@@ -51,10 +51,27 @@ function disposeGroup(group) {
   }
 }
 
+function createPointSpriteTexture() {
+  const c = document.createElement("canvas");
+  c.width = 32;
+  c.height = 32;
+  const ctx = c.getContext("2d");
+  const grad = ctx.createRadialGradient(16, 16, 2, 16, 16, 15);
+  grad.addColorStop(0, "rgba(255,255,255,1)");
+  grad.addColorStop(0.72, "rgba(255,255,255,0.92)");
+  grad.addColorStop(1, "rgba(255,255,255,0)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 32, 32);
+  const tex = new THREE.CanvasTexture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
 export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = null }) {
   const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: "high-performance" });
   renderer.setPixelRatio(Math.min(1.5, window.devicePixelRatio || 1));
-  renderer.setClearColor(0x0b1220, 1);
+  renderer.setClearColor(0x14191f, 1);
+  const pointSpriteTex = createPointSpriteTexture();
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(45, 1, 0.05, 240);
   camera.position.set(10, 14, 12);
@@ -70,7 +87,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
   scene.add(new THREE.HemisphereLight(0xdbeafe, 0x0f172a, 1.15));
   scene.add(new THREE.AmbientLight(0xffffff, 0.45));
 
-  const gridHelper = new THREE.GridHelper(64, 64, 0x26354d, 0x162033);
+  const gridHelper = new THREE.GridHelper(64, 64, 0x2a3542, 0x1c252f);
   gridHelper.position.y = -0.24;
   scene.add(gridHelper);
 
@@ -81,7 +98,7 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
   let currentCloud = null;
   let traversabilityGrid = null;
   let interactionMode = "orbit"; // "orbit" | "pick_goal" | "plan_waypoints"
-  let pointSize = 0.08;
+  let pointSize = 0.13;
   let frame = 0;
   let active = false;
   let animClock = 0;
@@ -376,6 +393,9 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
     geometry.setAttribute("color", new THREE.BufferAttribute(cloud.colors, 3));
     pointMaterial = new THREE.PointsMaterial({
       size: pointSize,
+      map: pointSpriteTex,
+      alphaTest: 0.22,
+      transparent: true,
       vertexColors: true,
       sizeAttenuation: true,
     });
@@ -432,6 +452,9 @@ export function createMapCloudViewer({ canvas, hud, onHover = null, onPick = nul
       geom.setDrawRange(0, 0);
       const mat = new THREE.PointsMaterial({
         size: ptSize,
+        map: pointSpriteTex,
+        alphaTest: 0.22,
+        transparent: true,
         vertexColors: true,
         sizeAttenuation: true,
       });

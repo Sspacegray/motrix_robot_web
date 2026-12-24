@@ -1,7 +1,7 @@
 // Tab 1: Overview
 import { api } from "../api.js";
 import { drawer } from "../drawer.js";
-import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-4";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=dir3-precision-2";
 import { escapeHtml, formatLocalTime } from "../ui-format.js";
 
 export function initOverviewTab(container) {

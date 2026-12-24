@@ -4,10 +4,10 @@ import { drawer } from "./drawer.js";
 import { notify } from "./notify.js";
 import { featureAvailability, applyFeatureNavigation } from "./navigation-state.js";
 import { initRobotImportModal } from "./robot-import-modal.js";
-import { initOverviewTab } from "./tabs/overview.js?v=fused-3d-4";
+import { initOverviewTab } from "./tabs/overview.js?v=dir3-precision-2";
 import { initJointsTab } from "./tabs/joints.js?v=LOO1-20261124-cancel-map-v5";
 import { initActionsTab } from "./tabs/actions.js";
-import { initNavigationTab } from "./tabs/navigation.js?v=fused-3d-4";
+import { initNavigationTab } from "./tabs/navigation.js?v=dir3-precision-2";
 import { initPerceptionTab } from "./tabs/perception.js";
 import { initPolicyTab } from "./tabs/policy.js";
 import { initDiagnosticsTab } from "./tabs/diagnostics.js";
@@ -429,11 +429,11 @@ class MotphysRobotApp {
       if (auth.lease_active) {
         leasePill.setAttribute("data-active", "true");
         leasePill.className = "pill-badge pill-auth active";
-        leasePill.innerHTML = `<span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#10b981; animation:pulse-green 1.2s infinite;"></span> Lease: ${auth.lease_id || "Active"}`;
+        leasePill.innerHTML = `<span class="lease-dot" style="background:var(--success);"></span> Lease: ${auth.lease_id || "Active"}`;
       } else {
         leasePill.setAttribute("data-active", "false");
         leasePill.className = "pill-badge pill-auth";
-        leasePill.innerHTML = `<span style="display:inline-block; width:8px; height:8px; border-radius:50%; background:#94a3b8;"></span> 控制租约: 只读待授权`;
+        leasePill.innerHTML = `<span class="lease-dot"></span> 租约: 只读`;
       }
     }
 
@@ -452,9 +452,15 @@ class MotphysRobotApp {
       estopBtn.dataset.locked = anyLocked ? "true" : "false";
       if (anyLocked) {
         estopBtn.classList.add("latched");
-        estopBtn.style.background = "#16a34a";
-        estopBtn.style.borderColor = "#15803d";
-        estopBtn.textContent = "🔓 解除急停 (恢复运动)";
+        estopBtn.style.background = "";
+        estopBtn.style.borderColor = "";
+        estopBtn.innerHTML = `
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 9.9-1"></path>
+          </svg>
+          解除急停 (恢复运动)
+        `;
         estopBtn.title = "点击一键解除网页急停、Orin 安全门锁存与桥接抢占，恢复正常运动";
       } else {
         estopBtn.classList.remove("latched");
@@ -462,8 +468,8 @@ class MotphysRobotApp {
         estopBtn.style.borderColor = "";
         estopBtn.title = "免租约全局急停 (快捷键 Space / Shift+Space)。注意：软件急停 ≠ 硬件断电急停";
         estopBtn.innerHTML = `
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="10"></circle>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
             <line x1="12" y1="8" x2="12" y2="12"></line>
             <line x1="12" y1="16" x2="12.01" y2="16"></line>
           </svg>

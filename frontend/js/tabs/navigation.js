@@ -2,7 +2,7 @@
 import { api } from "../api.js";
 import { occupancyToPointCloud, lumaFromRgba, MOCK_CLOUD_LABEL } from "../map-cloud.js";
 import { parsePcdBuffer, filterDynamicObstacles3D, buildColoredPcdCloud, RECORDED_PCD_LABEL } from "../pcd-loader.js?v=g1-dyn-1";
-import { createMapCloudViewer } from "../map-cloud-viewer.js?v=fused-3d-1";
+import { createMapCloudViewer } from "../map-cloud-viewer.js?v=dir3-precision-1";
 import { bindMapInteractions } from "../map-interactions.js";
 import {
   analyzeOccupancyGrid,
@@ -25,8 +25,8 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
-import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-4";
-import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=fused-3d-4";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=dir3-precision-2";
+import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=dir3-precision-2";
 import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
@@ -74,35 +74,30 @@ export function initNavigationTab(container) {
       </div>
     </div>
 
-    <div id="navMainWrapper" class="grid-2" style="grid-template-columns: 1fr 390px; align-items: start;">
-      <!-- Left: Unified G1 Stack Control + 2D/3D Fused Map & Waypoints -->
-      <div style="display:flex; flex-direction:column; gap:16px;">
+    <div id="navMainWrapper" class="dir3-nav-grid">
+      <!-- Right Column (Direction 3): Expansive 2D+3D Spatial Verification Stage & Waypoints -->
+      <div class="dir3-stage-col">
         <div class="card" style="margin-bottom:0;">
-          <!-- Unitree G1 Orin NX Control Strip (merged inside Navigation card, auto-visible only for g1_robust_slam) -->
-          <div id="navG1StackMount" hidden></div>
           <div class="card-header" style="padding-bottom:10px; flex-wrap:wrap; gap:8px;">
-            <div>
-              <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                <span class="card-title">地图导航</span>
-                <select id="navMapSelect" class="select-clean" aria-label="选择地图数据集" style="font-size:12px; padding:3px 8px; max-width:340px;">
-                  <option value="fast_slam_20260914">R1 Pro Fast-SLAM Plus 高精地图 (bag_20260914 · 0.05m/pix + 98.1万点)</option>
-                  <option value="mx_map">R1 Pro pc10 Web 现场 2D 地图 (mx_map · 0.05m/pix)</option>
-                  <option value="r1pro_20260918">R1 Pro Robust-SLAM 压缩对照图 (r1pro_20260918 · 0.15m/pix)</option>
-                </select>
-                <button type="button" class="btn btn-sm" id="navFetchLiveMapBtn" title="免 Lease 只读从 pc10 拉取当前正在运行的 ROS 2 /map 动态栅格并切换显示">拉取实机 /map</button>
-                <button type="button" class="btn btn-sm" id="navSaveLiveMapBtn" hidden title="将刚拉取的实机 /map 永久固化保存到 Web 地图库并绑定当前机器人">固化实机 /map</button>
-                <button type="button" class="btn btn-sm btn-primary" id="navOpenMapManagerBtn" title="导入 .pcd 点云（自动切 2D 栅格）或 .png/.pgm/.zip 地图，管理多机场景绑定与实机下发">管理 / 导入地图</button>
-                <button type="button" class="btn btn-sm" id="navDeployMapBtn" title="将当前地图（含虚拟墙/擦除与路网）安全热切下发至实机 Nav2 / Robust-Nav（需 Lease 且静止确认）">下发到实机</button>
-                <span class="badge badge-info" id="navResolutionBadge">分辨率: 0.05m/pix</span>
-              </div>
-              <div class="map-view-tabs" role="tablist" aria-label="地图视图">
-                <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="cloud3d" aria-selected="true">2D+3D 合成点云 (默认)</button>
+            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+              <div class="map-view-tabs dir3-seg" role="tablist" aria-label="地图视图" style="margin:0;">
+                <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="cloud3d" aria-selected="true">2D+3D 合成点云</button>
                 <button type="button" class="btn btn-sm sub-tab-btn" data-map-view="occupancy2d" aria-selected="false">2D 纯栅格地图</button>
               </div>
+              <select id="navMapSelect" class="select-clean" aria-label="选择地图数据集" style="font-size:12px; height:30px; padding:0 8px; max-width:300px;">
+                <option value="fast_slam_20260914">R1 Pro Fast-SLAM Plus 高精地图 (bag_20260914 · 0.05m/pix + 98.1万点)</option>
+                <option value="mx_map">R1 Pro pc10 Web 现场 2D 地图 (mx_map · 0.05m/pix)</option>
+                <option value="r1pro_20260918">R1 Pro Robust-SLAM 压缩对照图 (r1pro_20260918 · 0.15m/pix)</option>
+              </select>
+              <span class="badge badge-info" id="navResolutionBadge">0.05 m/pix</span>
             </div>
-            <div style="display:flex; align-items:center; gap:8px;">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm" id="navFetchLiveMapBtn" title="免 Lease 只读从实机拉取当前运行的 ROS 2 /map 动态栅格并切换显示">拉取实机 /map</button>
+              <button type="button" class="btn btn-sm" id="navSaveLiveMapBtn" hidden title="将刚拉取的实机 /map 永久固化保存到 Web 地图库并绑定当前机器人">固化 /map</button>
+              <button type="button" class="btn btn-sm" id="navOpenMapManagerBtn" title="导入 .pcd 点云（自动切 2D 栅格）或 .png/.pgm/.zip 地图，管理多机场景绑定与实机下发">管理地图</button>
+              <button type="button" class="btn btn-sm" id="navDeployMapBtn" title="将当前地图（含虚拟墙/擦除与路网）安全热切下发至实机 Nav2 / Robust-Nav（需 Lease 且静止确认）">下发地图</button>
               <button class="btn btn-sm" id="navResetViewBtn">重置视角</button>
-              <button class="btn btn-sm btn-danger" id="navCancelGoalBtn">取消当前导航</button>
+              <button class="btn btn-sm btn-danger" id="navCancelGoalBtn">取消导航</button>
             </div>
           </div>
 
@@ -136,7 +131,7 @@ export function initNavigationTab(container) {
               </label>
               <label style="display:inline-flex; align-items:center; gap:6px; font-size:12px;">
                 点大小
-                <input type="range" id="cloudPointSizeSlider" min="0.03" max="0.22" step="0.01" value="0.07" style="width:72px; accent-color:var(--accent);">
+                <input type="range" id="cloudPointSizeSlider" min="0.04" max="0.26" step="0.01" value="0.13" style="width:76px; accent-color:var(--accent);">
               </label>
             </div>
           </div>
@@ -236,7 +231,7 @@ export function initNavigationTab(container) {
         </div>
 
         <!-- Live Adjustable-Speed Bag-to-SLAM Mapping Card -->
-        <div id="bagSlamWorkbenchCard" class="card" style="margin-bottom:0; border-left:4px solid var(--accent);">
+        <div id="bagSlamWorkbenchCard" class="card" style="margin-bottom:0;">
           <div class="card-header" style="margin-bottom:8px; padding-bottom:6px; flex-wrap:wrap; gap:8px;">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <span class="card-title" style="font-size:13px;">建图工作台 · Bag 回放 / MotrixSim 1.0 仿真</span>
@@ -425,20 +420,20 @@ export function initNavigationTab(container) {
         </div>
       </div>
 
-      <!-- Right: Navigation Mode State Machine & Chassis Teleop -->
-      <div style="display:flex; flex-direction:column; gap:16px;">
-        <!-- Control Authority & Mode State Machine -->
-        <div class="card" style="margin-bottom:0;">
-          <div class="card-header" style="margin-bottom:12px;">
-            <span class="card-title">底盘控制状态机</span>
+      <!-- Left Column (Direction 3): Orin Stack Control + Mode + Live rqt_reconfigure + Teleop -->
+      <div class="dir3-ledger-col">
+        <!-- Unitree G1 Orin NX Stack Control Card (auto-visible only for g1_robust_slam) -->
+        <div id="navG1StackMount" hidden></div>
+
+        <!-- Control Authority & Mode State Machine (Compact Single-Row Plate) -->
+        <div class="card" style="margin-bottom:0; padding:10px 14px; display:flex; align-items:center; justify-content:space-between; gap:8px;">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span class="card-title" style="font-size:12.5px;">底盘模式</span>
             <span class="badge badge-info" id="navCurrentModeBadge">MANUAL</span>
           </div>
-          <div style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
-            严格遵循导航状态机：<code style="font-size:11px;">MANUAL ⇄ SWITCHING ⇄ NAVIGATION ⇄ FAULT</code>。手动底盘下发必须在 MANUAL 模式；自主路径跟踪必须在 NAVIGATION 模式。
-          </div>
-          <div style="display:flex; gap:8px;">
-            <button class="btn btn-sm" id="navSetManualBtn" style="flex:1;">切至 MANUAL</button>
-            <button class="btn btn-sm btn-primary" id="navSetNavModeBtn" style="flex:1;">切至 NAVIGATION</button>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-sm" id="navSetManualBtn" style="height:28px; padding:0 10px;">MANUAL</button>
+            <button class="btn btn-sm btn-primary" id="navSetNavModeBtn" style="height:28px; padding:0 10px;">NAVIGATION</button>
           </div>
         </div>
 
@@ -542,14 +537,15 @@ export function initNavigationTab(container) {
           <div id="navRobustSimKpi" class="robust-kpi-grid" hidden style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--border);"></div>
         </div>
 
-        <!-- Manual Chassis Teleop D-Pad (Hold-to-Move Dead-man Switch) -->
-        <div class="card" style="margin-bottom:0;">
-          <div class="card-header" style="margin-bottom:10px;">
+        <!-- Manual Chassis Teleop D-Pad (Collapsible Direction 3 Plate, Hold-to-Move Dead-man Switch) -->
+        <details class="card" style="margin-bottom:0; padding:12px 14px;">
+          <summary style="cursor:pointer; list-style:none; display:flex; align-items:center; justify-content:space-between; gap:8px;">
             <span class="card-title">底盘手动微调 (Dead-man Teleop)</span>
             <span class="badge badge-idle" id="navTeleopStatusBadge">MANUAL 模式可控</span>
-          </div>
-          <div style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
-            支持<strong>按住持续微动、松手即停</strong>（300ms 死人看门狗）、键盘 <kbd>W</kbd>/<kbd>S</kbd>/<kbd>A</kbd>/<kbd>D</kbd>/<kbd>Q</kbd>/<kbd>E</kbd>/<kbd>X</kbd>、触控摇杆与 USB/蓝牙手柄。
+          </summary>
+          <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+            按住持续微动、松手即停（300ms 看门狗），支持键盘 <kbd>W</kbd>/<kbd>S</kbd>/<kbd>A</kbd>/<kbd>D</kbd>/<kbd>Q</kbd>/<kbd>E</kbd>/<kbd>X</kbd>、触控摇杆与手柄。
           </div>
 
           <div style="margin-bottom:14px; background:var(--bg-subtle); padding:10px; border-radius:var(--radius-sm); font-size:12px;">
@@ -590,7 +586,8 @@ export function initNavigationTab(container) {
               <div><span id="navGamepadBadge" class="badge badge-idle">手柄: 未接入</span></div>
             </div>
           </div>
-        </div>
+          </div>
+        </details>
 
         <!-- Real-time Odometry & Pose Card -->
         <div class="card" style="margin-bottom:0;">

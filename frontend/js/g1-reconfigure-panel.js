@@ -1,13 +1,7 @@
-// Unitree G1 Live ROS 2 Dynamic Reconfigure Panel (rqt_reconfigure style)
+// Unitree G1 Live ROS 2 Dynamic Reconfigure Panel (Direction 3 · Warm Tactile Precision Ledger)
 import { api } from "./api.js";
 import { escapeHtml } from "./ui-format.js";
 import { notify } from "./notify.js";
-
-const CTRL_DISPLAY = {
-  pure_pursuit_ff: "前馈 Stanley (pure_pursuit_ff)",
-  mpc: "轻量 SE(2) MPC (mpc)",
-  mppi: "全向 MPPI-3D (mppi)",
-};
 
 const DEFAULT_OPEN_GROUPS = new Set(["core", "speed", "safety"]);
 
@@ -17,47 +11,41 @@ export function createG1ReconfigurePanel(mountEl) {
   const uid = `g1rc_${Math.random().toString(36).slice(2, 8)}`;
   mountEl.hidden = true;
   mountEl.innerHTML = `
-    <div class="card" style="margin-bottom:0; border-left:3px solid #0ea5e9;">
-      <div class="card-header" style="margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-          <span class="card-title">控制器与实机热调参</span>
-          <span class="badge badge-passed" id="${uid}_ctrlBadge" style="font-family:var(--font-mono);">--</span>
+    <div class="card" style="margin-bottom:0;">
+      <div class="card-header" style="margin-bottom:10px; padding-bottom:8px; flex-wrap:wrap; gap:6px;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span class="card-title">实机参数热调 (rqt_reconfigure)</span>
         </div>
-        <div style="display:flex; align-items:center; gap:4px;">
-          <button type="button" class="btn btn-sm" id="${uid}_reloadBtn" style="padding:2px 7px;" title="从 Orin ROS 2 节点实时读取当前生效参数">↻ 读取</button>
-          <button type="button" class="btn btn-sm" id="${uid}_clearCostBtn" style="padding:2px 7px;" title="清空动态障碍层与 ROG-Lite 滑窗">🧹 清动态</button>
-        </div>
+        <span id="${uid}_ctrlBadge" style="font-family:var(--font-mono); font-size:11px; color:var(--text-subtle); font-weight:600;">--</span>
       </div>
 
-      <!-- Active Controller & Config File Banner -->
-      <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:var(--radius-sm); padding:7px 9px; margin-bottom:8px; font-size:11px; line-height:1.5;">
-        <div style="display:flex; justify-content:space-between; gap:6px; flex-wrap:wrap;">
-          <span style="color:var(--text-muted);">配置文件:</span>
-          <code id="${uid}_cfgFile" style="font-size:10.5px; color:var(--text); word-break:break-all;">/opt/robust_slam/config/g1_mid360_d435i.yaml</code>
-        </div>
-        <div id="${uid}_summaryLine" style="font-family:var(--font-mono); font-size:10.5px; color:var(--text-muted); margin-top:3px;">
-          读取实机 ROS 2 参数中...
-        </div>
+      <div class="dir3-yaml-bar" id="${uid}_cfgFile">/opt/robust_slam/config/g1_mid360_d435i.yaml</div>
+      <div id="${uid}_summaryLine" style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted); margin:7px 0 9px; font-variant-numeric:tabular-nums;">
+        正在读取实机 ROS 2 参数...
       </div>
 
-      <!-- rqt_reconfigure Toolbar: Live Toggle + Filter + Batch/Persist Actions -->
-      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
-        <label style="display:inline-flex; align-items:center; gap:4px; font-size:11.5px; cursor:pointer; user-select:none;" title="开启后拖动滑块松手或修改数值立即下发到 Orin 节点（类似 rqt_reconfigure）">
+      <!-- Filter + Live Toggle + Clear Costmap -->
+      <div style="display:flex; gap:6px; align-items:center; margin-bottom:10px;">
+        <input type="text" id="${uid}_filterInput" placeholder="过滤参数 (vx / yaw / rog)" style="flex:1; min-width:0; height:30px; padding:0 9px; font-size:11.5px; border:1px solid var(--border-strong); border-radius:var(--radius-md); background:var(--bg-app);">
+        <label style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; font-weight:600; color:var(--text-main); cursor:pointer; user-select:none; white-space:nowrap;" title="开启后松开滑块或改数值即刻下发到 Orin 节点">
           <input type="checkbox" id="${uid}_liveChk" checked style="accent-color:var(--accent);">
-          <span><strong>实时生效</strong> (Live)</span>
+          <span>实时</span>
         </label>
-        <input type="text" id="${uid}_filterInput" placeholder="过滤参数 (如 vx / yaw / rog)" style="flex:1; min-width:110px; padding:3px 7px; font-size:11px; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface);">
+        <button type="button" class="btn btn-sm" id="${uid}_clearCostBtn" style="height:30px; padding:0 9px; white-space:nowrap;" title="清空动态障碍代价层与 ROG-Lite 滑窗">清动态</button>
       </div>
 
-      <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
-        <button type="button" class="btn btn-sm btn-primary" id="${uid}_applyBtn" style="flex:1; padding:4px 8px;">⚡ 热应用改动</button>
-        <button type="button" class="btn btn-sm" id="${uid}_persistBtn" style="padding:4px 8px;" title="将当前全部参数热生效并写回 Orin 容器内 YAML 配置文件">💾 写入 YAML</button>
-        <span id="${uid}_statusTxt" style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted); width:100%;"></span>
-      </div>
-
-      <!-- Dynamic Parameter Groups -->
-      <div id="${uid}_groupsWrap" style="display:flex; flex-direction:column; gap:6px; max-height:540px; overflow-y:auto; padding-right:2px;">
+      <!-- Hairline Parameter Groups -->
+      <div id="${uid}_groupsWrap" style="display:flex; flex-direction:column; gap:8px; max-height:460px; overflow-y:auto; padding-right:2px;">
         <div style="font-size:12px; color:var(--text-muted); padding:10px; text-align:center;">正在从 Orin NX 读取实时参数...</div>
+      </div>
+
+      <div id="${uid}_statusTxt" style="font-size:11px; font-family:var(--font-mono); color:var(--text-subtle); margin-top:8px; min-height:15px;"></div>
+
+      <!-- Precision Action Footer -->
+      <div style="display:flex; gap:6px; margin-top:8px; padding-top:10px; border-top:1px solid var(--border);">
+        <button type="button" class="btn btn-sm" id="${uid}_reloadBtn" style="height:32px; padding:0 10px;">重新读取</button>
+        <button type="button" class="btn btn-sm" id="${uid}_applyBtn" style="height:32px; padding:0 10px;">热应用</button>
+        <button type="button" class="btn btn-sm btn-primary" id="${uid}_persistBtn" style="flex:1; height:32px;">写入 YAML 配置文件</button>
       </div>
     </div>
   `;
@@ -97,8 +85,7 @@ export function createG1ReconfigurePanel(mountEl) {
     const pmode = (sm.planning_mode || "2d").toUpperCase();
     const kin = sm.kinematics || "omni";
     const hz = Number(sm.control_rate_hz || 20).toFixed(0);
-    ctrlBadge.textContent = `${ctrl} · ${hz}Hz`;
-    ctrlBadge.title = CTRL_DISPLAY[ctrl] || ctrl;
+    ctrlBadge.textContent = `${ctrl} (${hz} Hz)`;
     if (payload?.config_file) {
       cfgFileEl.textContent = payload.config_file;
     }
@@ -108,12 +95,12 @@ export function createG1ReconfigurePanel(mountEl) {
     const nodes = payload?.nodes || {};
     const okNodes = Object.values(nodes).filter(Boolean).length;
     const totalNodes = Object.keys(nodes).length || 3;
-    summaryLine.textContent = `${pmode} ${route} (${kin}) · 限速 ${vx}/${vy} m/s · ${wz} rad/s · 节点 ${okNodes}/${totalNodes}`;
+    summaryLine.textContent = `${pmode} ${route} (${kin}) | 限速 ${vx}/${vy} m/s, ${wz} rad/s | 节点 ${okNodes}/${totalNodes}`;
   }
 
   function updateDirtyState() {
     const cnt = Object.keys(pendingEdits).length;
-    applyBtn.textContent = cnt > 0 ? `⚡ 热应用 (${cnt}项)` : "⚡ 热应用改动";
+    applyBtn.textContent = cnt > 0 ? `热应用 (${cnt})` : "热应用";
   }
 
   async function pushValues(values, persist = false) {
@@ -131,21 +118,21 @@ export function createG1ReconfigurePanel(mountEl) {
       }
       if (res?.ok) {
         const msg = persist
-          ? `✅ 已热生效并写入 ${res.config_file || "YAML"}`
-          : `✅ 已实时热生效: ${keys.map((k) => `${k}=${values[k]}`).join(", ")}`;
+          ? `已热生效并写入 ${res.config_file || "YAML"}`
+          : `已热生效: ${keys.map((k) => `${k}=${values[k]}`).join(", ")}`;
         statusTxt.textContent = msg;
-        statusTxt.style.color = "#15803d";
+        statusTxt.style.color = "var(--success)";
         if (persist) notify(msg, "success");
       } else {
         const err = res?.error || JSON.stringify(res?.node_results || {});
-        statusTxt.textContent = `⚠️ 部分节点未生效: ${err}`;
-        statusTxt.style.color = "#b91c1c";
+        statusTxt.textContent = `部分节点未生效: ${err}`;
+        statusTxt.style.color = "var(--danger)";
         notify(`参数热更新异常: ${err}`, "error");
       }
       updateDirtyState();
     } catch (err) {
-      statusTxt.textContent = `❌ 热更新失败: ${err.message}`;
-      statusTxt.style.color = "#b91c1c";
+      statusTxt.textContent = `热更新失败: ${err.message}`;
+      statusTxt.style.color = "var(--danger)";
       notify(`热调参被拒: ${err.message}`, "error");
     }
   }
@@ -161,7 +148,7 @@ export function createG1ReconfigurePanel(mountEl) {
   function renderGroups() {
     const params = lastPayload?.params;
     if (!Array.isArray(params) || !params.length) {
-      groupsWrap.innerHTML = `<div style="font-size:11.5px; color:var(--text-muted); padding:10px; text-align:center;">未获取到 ROS 2 参数（请确认 Orin 容器运行中，然后点击右上角「↻ 读取」）</div>`;
+      groupsWrap.innerHTML = `<div style="font-size:11.5px; color:var(--text-muted); padding:10px; text-align:center;">Orin 节点未在线（开机启动容器后点击「重新读取」）</div>`;
       return;
     }
     const q = (filterInput.value || "").trim().toLowerCase();
@@ -190,7 +177,7 @@ export function createG1ReconfigurePanel(mountEl) {
       const details = document.createElement("details");
       details.open = Boolean(q) || openGroups.has(grp.id);
       details.style.cssText =
-        "border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface); padding:5px 8px;";
+        "border-top:1px solid var(--border); padding-top:7px;";
       details.addEventListener("toggle", () => {
         if (!q) {
           if (details.open) openGroups.add(grp.id);
@@ -200,30 +187,30 @@ export function createG1ReconfigurePanel(mountEl) {
 
       const summary = document.createElement("summary");
       summary.style.cssText =
-        "cursor:pointer; font-size:11.5px; font-weight:600; color:var(--text); user-select:none; display:flex; justify-content:space-between; align-items:center;";
-      summary.innerHTML = `<span>${escapeHtml(grp.label)}</span><span style="font-size:10px; font-family:var(--font-mono); color:var(--text-muted);">${grp.items.length} 项</span>`;
+        "cursor:pointer; font-size:11.5px; font-weight:700; color:var(--text-muted); user-select:none; display:flex; justify-content:space-between; align-items:center; padding-bottom:4px;";
+      summary.innerHTML = `<span>${escapeHtml(grp.label)}</span><span style="font-size:10.5px; font-family:var(--font-mono); color:var(--text-subtle);">${grp.items.length} 项</span>`;
       details.appendChild(summary);
 
       const list = document.createElement("div");
-      list.style.cssText = "display:flex; flex-direction:column; gap:7px; margin-top:7px;";
+      list.style.cssText = "display:flex; flex-direction:column;";
 
       for (const spec of grp.items) {
         const curVal = spec.id in pendingEdits ? pendingEdits[spec.id] : spec.value;
         const isDirty = spec.id in pendingEdits;
         const row = document.createElement("div");
         row.title = `${spec.node}:${spec.param}${spec.desc ? " — " + spec.desc : ""}`;
-        row.style.cssText = `padding:4px 6px; border-radius:4px; background:${isDirty ? "rgba(14,165,233,0.08)" : "var(--bg-subtle)"}; border:1px solid ${isDirty ? "#38bdf8" : "transparent"};`;
 
         if (spec.type === "enum") {
+          row.style.cssText = `padding:6px 2px; border-bottom:1px solid var(--bg-subtle);`;
           row.innerHTML = `
-            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:3px;">
-              <span style="font-size:11px; font-weight:600; color:var(--text);">${escapeHtml(spec.label)}</span>
-              <code style="font-size:10px; color:var(--text-muted);">${escapeHtml(spec.param)}</code>
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
+              <span class="dir3-param-name">${escapeHtml(spec.label)}</span>
+              <span class="dir3-param-key" style="margin:0;">${escapeHtml(spec.param)}</span>
             </div>
           `;
           const sel = document.createElement("select");
           sel.className = "select-clean";
-          sel.style.cssText = "width:100%; font-size:11px; padding:3px 6px;";
+          sel.style.cssText = "width:100%; height:30px; font-size:11.5px; padding:0 8px;";
           for (const opt of spec.options || []) {
             const o = document.createElement("option");
             o.value = opt.value;
@@ -234,11 +221,10 @@ export function createG1ReconfigurePanel(mountEl) {
           sel.addEventListener("change", () => handleFieldChange(spec, sel.value, true));
           row.appendChild(sel);
         } else if (spec.type === "bool") {
+          row.style.cssText = `padding:7px 2px; border-bottom:1px solid var(--bg-subtle);`;
           const lbl = document.createElement("label");
-          lbl.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:6px; cursor:pointer; font-size:11px;";
-          lbl.innerHTML = `
-            <span><strong>${escapeHtml(spec.label)}</strong> <code style="font-size:10px; color:var(--text-muted);">${escapeHtml(spec.param)}</code></span>
-          `;
+          lbl.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:6px; cursor:pointer;";
+          lbl.innerHTML = `<div><span class="dir3-param-name">${escapeHtml(spec.label)}</span><span class="dir3-param-key">${escapeHtml(spec.param)}</span></div>`;
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.checked = Boolean(curVal);
@@ -247,16 +233,12 @@ export function createG1ReconfigurePanel(mountEl) {
           lbl.appendChild(cb);
           row.appendChild(lbl);
         } else {
-          // float or int slider + numeric box
+          row.className = `dir3-param-row${isDirty ? " dirty" : ""}`;
           const numVal = curVal != null ? Number(curVal) : Number(spec.min ?? 0);
-          const top = document.createElement("div");
-          top.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:3px;";
-          top.innerHTML = `
-            <span style="font-size:11px; font-weight:600; color:var(--text);">${escapeHtml(spec.label)}</span>
-            <code style="font-size:9.5px; color:var(--text-muted);">${escapeHtml(spec.param)}</code>
-          `;
-          const ctl = document.createElement("div");
-          ctl.style.cssText = "display:flex; align-items:center; gap:6px;";
+          const unitStr = spec.unit ? ` ${spec.unit}` : "";
+
+          const meta = document.createElement("div");
+          meta.innerHTML = `<span class="dir3-param-name">${escapeHtml(spec.label)}</span><span class="dir3-param-key">${escapeHtml(spec.param)}</span>`;
 
           const range = document.createElement("input");
           range.type = "range";
@@ -264,46 +246,41 @@ export function createG1ReconfigurePanel(mountEl) {
           range.max = String(spec.max ?? 1);
           range.step = String(spec.step ?? (spec.type === "int" ? 1 : 0.01));
           range.value = String(numVal);
-          range.style.cssText = "flex:1; accent-color:var(--accent); height:16px;";
+          range.style.cssText = "width:100%; accent-color:var(--accent); cursor:pointer;";
 
-          const num = document.createElement("input");
-          num.type = "number";
-          num.min = range.min;
-          num.max = range.max;
-          num.step = range.step;
-          num.value = fmtVal(numVal, spec.type);
-          num.style.cssText =
-            "width:64px; padding:2px 4px; font-size:11px; font-family:var(--font-mono); text-align:right; border:1px solid var(--border); border-radius:4px; background:var(--surface);";
-
-          const unit = document.createElement("span");
-          unit.textContent = spec.unit || "";
-          unit.style.cssText = "font-size:10px; color:var(--text-muted); min-width:24px; font-family:var(--font-mono);";
+          const valBox = document.createElement("input");
+          valBox.type = "text";
+          valBox.className = "dir3-param-val";
+          valBox.value = `${fmtVal(numVal, spec.type)}${unitStr}`;
+          valBox.setAttribute("aria-label", spec.label);
 
           range.addEventListener("input", () => {
             const v = spec.type === "int" ? Math.round(Number(range.value)) : Number(range.value);
-            num.value = fmtVal(v, spec.type);
+            valBox.value = `${fmtVal(v, spec.type)}${unitStr}`;
             pendingEdits[spec.id] = v;
+            row.classList.add("dirty");
             updateDirtyState();
           });
           range.addEventListener("change", () => {
             const v = spec.type === "int" ? Math.round(Number(range.value)) : Number(range.value);
             handleFieldChange(spec, v, true);
           });
-          num.addEventListener("change", () => {
-            const raw = Number(num.value);
-            if (!Number.isFinite(raw)) return;
+          valBox.addEventListener("change", () => {
+            const raw = parseFloat(String(valBox.value).replace(/[^\d.\-]/g, ""));
+            if (!Number.isFinite(raw)) {
+              valBox.value = `${fmtVal(numVal, spec.type)}${unitStr}`;
+              return;
+            }
             const clamped = Math.max(Number(spec.min ?? -1e9), Math.min(Number(spec.max ?? 1e9), raw));
             const v = spec.type === "int" ? Math.round(clamped) : Number(clamped.toFixed(4));
             range.value = String(v);
-            num.value = fmtVal(v, spec.type);
+            valBox.value = `${fmtVal(v, spec.type)}${unitStr}`;
             handleFieldChange(spec, v, true);
           });
 
-          ctl.appendChild(range);
-          ctl.appendChild(num);
-          ctl.appendChild(unit);
-          row.appendChild(top);
-          row.appendChild(ctl);
+          row.appendChild(meta);
+          row.appendChild(range);
+          row.appendChild(valBox);
         }
 
         list.appendChild(row);
@@ -325,11 +302,11 @@ export function createG1ReconfigurePanel(mountEl) {
       renderGroups();
       updateDirtyState();
       if (!silent) {
-        statusTxt.textContent = `↻ 已同步实机参数 (${new Date().toLocaleTimeString()})`;
+        statusTxt.textContent = `已同步实机参数 (${new Date().toLocaleTimeString()})`;
         statusTxt.style.color = "var(--text-muted)";
       }
     } catch (err) {
-      summaryLine.textContent = `参数读取失败: ${err.message}`;
+      summaryLine.textContent = "Orin 离线（开机后点「重新读取」同步实机参数）";
       if (!silent) notify(`读取实机参数失败: ${err.message}`, "error");
     } finally {
       loading = false;
