@@ -2244,9 +2244,6 @@ export function initNavigationTab(container) {
   container.querySelectorAll("[data-cloud-mode]").forEach(btn => {
     btn.addEventListener("click", () => setCloudMode(btn.dataset.cloudMode));
   });
-  // Activate default 2D+3D fused point cloud navigation view immediately on mount
-  setCloudMode("pick_goal");
-  setMapView("cloud3d");
   container.querySelector("#cloudUndoWpBtn")?.addEventListener("click", () => {
     if (!cloudWaypoints.length) return;
     cloudWaypoints.pop();
@@ -5725,6 +5722,8 @@ export function initNavigationTab(container) {
                   mapImage = bgImg;
                   styledMapCache = { key: null, dark: null, light: null, bounds: null, grid: null };
                   buildStyledMap(bgImg);
+                  updateResolutionBadge();
+                  sync2dFloorOverlay();
                   if (lastG1LiveCloudRes && mapView === "cloud3d") {
                     renderG1LiveCloud(lastG1LiveCloudRes, true);
                   }
@@ -5774,6 +5773,10 @@ export function initNavigationTab(container) {
       g1LiveMapTimer = null;
     }
   }
+
+  // Activate default 2D+3D fused point cloud navigation view once all sub-controllers are initialized
+  setCloudMode("pick_goal");
+  setMapView("cloud3d");
 
   return {
     update(state) {
