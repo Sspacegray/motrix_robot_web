@@ -1744,6 +1744,29 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
             "zones_yaml": zones_to_yaml(zones),
         }
 
+    @app.get("/api/robots/{robot_id}/navigation/params")
+    def get_robot_nav_params(robot_id: str) -> dict[str, Any]:
+        """Read-only live ROS 2 dynamic parameter introspection (rqt_reconfigure style)."""
+        conn, _ = ctx.get_robot(robot_id)
+        if hasattr(conn, "get_live_nav_params"):
+            return conn.get_live_nav_params()
+        return {"ok": False, "supported": False, "error": "当前连接器暂不支持在线读取 ROS 2 导航参数"}
+
+    @app.post("/api/robots/{robot_id}/navigation/params")
+    def set_robot_nav_params(robot_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Hot-reconfigure live ROS 2 navigation/safety/bridge parameters (rqt_reconfigure style)."""
+        conn, gate = ctx.get_robot(robot_id)
+        snap = gate.snapshot()
+        if snap.estop_latched:
+            raise SafetyError(409, "estop_latched", "急停锁存中，请先解除急停再调整参数。")
+        if snap.task_permission == "viewer":
+            raise SafetyError(403, "viewer_readonly", "当前权限为只读 (viewer)，请切换至 operator/admin。")
+        if not hasattr(conn, "set_live_nav_params"):
+            raise SafetyError(400, "params_not_supported", "当前连接器暂不支持在线热调参。")
+        values = body.get("values") if isinstance(body, dict) and isinstance(body.get("values"), dict) else {}
+        persist = bool((body or {}).get("persist", False))
+        return conn.set_live_nav_params(values, persist=persist)
+
     @app.post("/api/robots/{robot_id}/navigation/robust-config")
     def set_robot_robust_nav_config(robot_id: str, req: RobustNavConfigRequest) -> dict[str, Any]:
         conn, gate = ctx.get_robot(robot_id)

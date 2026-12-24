@@ -25,7 +25,8 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
-import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-3";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=fused-3d-4";
+import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=fused-3d-4";
 import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
@@ -439,11 +440,10 @@ export function initNavigationTab(container) {
             <button class="btn btn-sm" id="navSetManualBtn" style="flex:1;">切至 MANUAL</button>
             <button class="btn btn-sm btn-primary" id="navSetNavModeBtn" style="flex:1;">切至 NAVIGATION</button>
           </div>
-          <div style="margin-top:12px; padding-top:12px; border-top:1px solid var(--border); display:flex; justify-content:space-between; align-items:center;">
-            <span style="font-size:13px; font-weight:500;">原地旋转自定位 (Spin)</span>
-            <button class="btn btn-sm" id="navSpinToggleBtn">启动定位旋转</button>
-          </div>
         </div>
+
+        <!-- Unitree G1 Live ROS 2 Dynamic Reconfigure Panel (rqt_reconfigure style, auto-visible only for G1) -->
+        <div id="navG1ReconfigureMount" hidden></div>
 
         <!-- Unified Robust-Nav P0+P1 Engine & Closed-Loop Preview -->
         <div class="card" style="margin-bottom:0;" id="navRobustEngineCard">
@@ -4490,12 +4490,13 @@ export function initNavigationTab(container) {
   });
 
   let isSpinning = false;
-  container.querySelector("#navSpinToggleBtn").addEventListener("click", async () => {
+  container.querySelector("#navSpinToggleBtn")?.addEventListener("click", async () => {
     try {
       const next = !isSpinning;
       await api.startLocalizationSpin(next);
       isSpinning = next;
-      container.querySelector("#navSpinToggleBtn").textContent = isSpinning ? "停止定位旋转 (运行中)" : "启动定位旋转";
+      const btn = container.querySelector("#navSpinToggleBtn");
+      if (btn) btn.textContent = isSpinning ? "停止定位旋转 (运行中)" : "启动定位旋转";
       notify(isSpinning ? "已启动原地 360° 定位旋转" : "已停止定位旋转", "info");
     } catch (err) {
       notify(`旋转定位指令失败: ${err.message}`, "error");
@@ -5686,6 +5687,7 @@ export function initNavigationTab(container) {
     embedded: true,
     onPullLiveMap: () => container.querySelector("#navFetchLiveMapBtn")?.click(),
   });
+  const g1ReconfigurePanel = createG1ReconfigurePanel(container.querySelector("#navG1ReconfigureMount"));
   let g1LiveMapTimer = null;
   let g1LiveMapInFlight = false;
   let g1ModeActive = false;
@@ -5782,10 +5784,13 @@ export function initNavigationTab(container) {
     update(state) {
       if (!state) return;
       g1StackPanel.update(state);
+      g1ReconfigurePanel.update(state);
       const desc = state.descriptor || {};
       const isG1 = desc.connector_type === "g1_robust_slam";
       const bagCard = container.querySelector("#bagSlamWorkbenchCard");
       if (bagCard) bagCard.hidden = isG1;
+      const robustCard = container.querySelector("#navRobustEngineCard");
+      if (robustCard) robustCard.hidden = isG1;
       ensureG1LiveMapAutoRefresh(isG1);
       const obs = state.observation || {};
       const auth = state.authority || {};

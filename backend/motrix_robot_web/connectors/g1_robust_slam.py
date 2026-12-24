@@ -187,6 +187,9 @@ class G1RobustSlamConnector(RobotConnector):
         self._last_error = ""
         self._live_map_png: bytes | None = None
         self._live_map_meta: dict[str, Any] = {}
+        self._live_max_vx: float = G1_MAX_VX
+        self._live_max_vy: float = G1_MAX_VY
+        self._live_max_wz: float = G1_MAX_WZ
         self.last_remote_stop_confirmed = False
         self._bg_task: asyncio.Task[Any] | None = None
         self._stop_event = asyncio.Event()
@@ -461,10 +464,10 @@ class G1RobustSlamConnector(RobotConnector):
             },
             path_points=path_points,
             path_source="g1_robust_nav" if path_points else "",
-            controller_type="pure_pursuit_ff",
-            routing_mode="FREE_SPACE",
+            controller_type=str(nav_d.get("controller_type") or "pure_pursuit_ff"),
+            routing_mode=str(nav_d.get("routing_mode") or "FREE_SPACE"),
             recovery_status=str(nav_d.get("run_state") or bridge.get("reason") or ("READY" if b_ok else "OFFLINE")),
-            active_speed_limit_mps=G1_MAX_VX,
+            active_speed_limit_mps=round(_finite(nav_d.get("active_speed_limit_mps"), self._live_max_vx) or self._live_max_vx, 3),
         )
 
         is_dry_run = bool(bridge.get("dry_run", True))
@@ -810,6 +813,87 @@ class G1RobustSlamConnector(RobotConnector):
         if zones_yaml is not None:
             out["zones"] = self._post_bridge("/api/zones", {"yaml": zones_yaml})
         return out
+
+    def get_live_nav_params(self) -> dict[str, Any]:
+        """Read-only live ROS 2 dynamic parameter introspection (`GET /api/params`) from Orin `:8090`."""
+        ok, err = is_allowed_bridge_url(self.base_url)
+        if not ok:
+            raise SafetyError(400, "g1_bridge_url_blocked", err)
+        try:
+            resp = self._http.get(f"{self.base_url}/api/params", timeout=4.0)
+        except Exception as exc:
+            raise SafetyError(502, "g1_bridge_unreachable", f"无法读取 G1 实机参数 ({self.base_url}/api/params): {exc}") from exc
+        if resp.status_code != 200:
+            raise SafetyError(502, "g1_params_failed", f"G1 /api/params 返回 HTTP {resp.status_code}")
+        data = resp.json() if resp.content else {}
+        if isinstance(data, dict):
+            summary = data.get("summary") or {}
+            if summary.get("max_vx_mps") is not None:
+                self._live_max_vx = _finite(summary.get("max_vx_mps"), self._live_max_vx)
+            if summary.get("max_vy_mps") is not None:
+                self._live_max_vy = _finite(summary.get("max_vy_mps"), self._live_max_vy)
+            if summary.get("max_wz_radps") is not None:
+                self._live_max_wz = _finite(summary.get("max_wz_radps"), self._live_max_wz)
+        return data if isinstance(data, dict) else {"ok": False, "error": "Invalid /api/params JSON"}
+
+    def set_live_nav_params(self, values: dict[str, Any], persist: bool = False) -> dict[str, Any]:
+        """Hot-reconfigure live ROS 2 parameters on Orin (`POST /api/params`, rqt_reconfigure style)."""
+        self._require_writable()
+        if not isinstance(values, dict) or not values:
+            raise SafetyError(400, "empty_params", "未提供需要热更新的参数。")
+        res = self._post_bridge("/api/params", {"values": values, "persist": bool(persist)}, timeout=6.0)
+        summary = res.get("summary") if isinstance(res, dict) else None
+        if isinstance(summary, dict):
+            if summary.get("max_vx_mps") is not None:
+                self._live_max_vx = _finite(summary.get("max_vx_mps"), self._live_max_vx)
+            if summary.get("max_vy_mps") is not None:
+                self._live_max_vy = _finite(summary.get("max_vy_mps"), self._live_max_vy)
+            if summary.get("max_wz_radps") is not None:
+                self._live_max_wz = _finite(summary.get("max_wz_radps"), self._live_max_wz)
+        return res
+
+    def set_robust_nav_config(
+        self,
+        controller_type: str | None = None,
+        routing_mode: str | None = None,
+        predictive_dynamic_cbf: bool | None = None,
+        recovery_enabled: bool | None = None,
+        enhancement_preset: str | None = None,
+        stage1_quad_esdf: bool | None = None,
+        stage2_lookahead_mpc: bool | None = None,
+        stage3_rog_frontend: bool | None = None,
+        stage4a_adaptive_wheel: bool | None = None,
+        stage4b_subscan_batch: bool | None = None,
+        subscan_batch_count: int | None = None,
+    ) -> dict[str, Any]:
+        self._require_writable()
+        updates: dict[str, Any] = {}
+        if controller_type:
+            updates["controller_type"] = str(controller_type)
+        if routing_mode:
+            updates["routing_mode"] = str(routing_mode)
+        if recovery_enabled is not None:
+            updates["recovery.enabled"] = bool(recovery_enabled)
+        if stage3_rog_frontend is not None:
+            updates["rog.enabled"] = bool(stage3_rog_frontend)
+        res: dict[str, Any] = {"ok": True}
+        if updates:
+            res = self.set_live_nav_params(updates, persist=False)
+        if enhancement_preset and enhancement_preset != "custom":
+            try:
+                self._post_bridge("/api/action", {"target": "nav", "command": "set_preset", "argument": str(enhancement_preset)})
+            except Exception:
+                pass
+        return {**res, "enhancement_preset": enhancement_preset or "custom"}
+
+    def clear_global_costmap(self) -> dict[str, Any]:
+        self._require_writable()
+        r1 = self._post_bridge("/api/action", {"target": "nav", "command": "clear_dynamic", "argument": ""})
+        try:
+            r2 = self._post_bridge("/api/action", {"target": "nav", "command": "clear_rog", "argument": ""})
+        except Exception:
+            r2 = {}
+        return {"ok": bool(r1.get("ok", True)), "message": "已清空 G1 动态障碍代价地图与 ROG-Lite 滑窗", "dynamic": r1, "rog": r2}
 
     # ---- G1 Orin Host Stack Lifecycle & Operations ----
     def fetch_g1_stack_status(self) -> dict[str, Any]:

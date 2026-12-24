@@ -77,6 +77,29 @@ def _make_mock_app(tmp_path: Path):
             )
         if url.endswith(":8090/api/camera/rgb.jpg"):
             return httpx.Response(200, content=b"\xff\xd8\xff\xe0MOCKJPEG", headers={"Content-Type": "image/jpeg"})
+        if url.endswith(":8090/api/params") and request.method == "GET":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "config_file": "/opt/robust_slam/config/g1_mid360_d435i.yaml",
+                    "nodes": {"/robust_nav_engine": True, "/robust_runtime_safety_gate": True, "/g1_loco_bridge": True},
+                    "summary": {"controller_type": "pure_pursuit_ff", "routing_mode": "FREE_SPACE", "max_vx_mps": 0.35},
+                    "params": [{"id": "max_vx_mps", "node": "/robust_nav_engine", "param": "max_vx_mps", "type": "float", "value": 0.35, "available": True}],
+                },
+            )
+        if url.endswith(":8090/api/params") and request.method == "POST":
+            vals = (body or {}).get("values") or {}
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "persisted": bool((body or {}).get("persist", False)),
+                    "config_file": "/opt/robust_slam/config/g1_mid360_d435i.yaml",
+                    "summary": {"controller_type": vals.get("controller_type", "pure_pursuit_ff"), "max_vx_mps": vals.get("max_vx_mps", 0.35)},
+                    "params": [{"id": "max_vx_mps", "node": "/robust_nav_engine", "param": "max_vx_mps", "type": "float", "value": vals.get("max_vx_mps", 0.35), "available": True}],
+                },
+            )
         if url.endswith(":8090/api/action") or url.endswith(":8090/api/teleop") or url.endswith(":8090/api/goal"):
             return httpx.Response(200, json={"ok": True, "echo": body})
         if url.endswith(":8095/v1/stack/status"):
@@ -277,3 +300,25 @@ def test_g1_descriptor_defaults() -> None:
     d = g1_orin_descriptor()
     assert d.connector_type == "g1_robust_slam"
     assert d.launcher_url == "http://10.30.40.178:8095"
+
+
+def test_g1_live_reconfigure_params_api(tmp_path: Path) -> None:
+    app, _conn, reqs = _make_mock_app(tmp_path)
+    client = TestClient(app)
+
+    r_get = client.get("/api/robots/g1-orin-live/navigation/params")
+    assert r_get.status_code == 200
+    body = r_get.json()
+    assert body["ok"] is True
+    assert body["config_file"].endswith("g1_mid360_d435i.yaml")
+    assert body["summary"]["controller_type"] == "pure_pursuit_ff"
+
+    reqs.clear()
+    r_set = client.post(
+        "/api/robots/g1-orin-live/navigation/params",
+        json={"values": {"max_vx_mps": 0.25, "controller_type": "mpc"}, "persist": True},
+    )
+    assert r_set.status_code == 200
+    assert r_set.json()["ok"] is True
+    assert r_set.json()["persisted"] is True
+    assert any(u.endswith(":8090/api/params") and b["values"]["max_vx_mps"] == 0.25 and b["persist"] is True for _, u, b in reqs)

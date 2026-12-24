@@ -334,6 +334,14 @@ export class RobotApi {
     return this.get(`/api/navigation/export-yaml/${encodeURIComponent(mapId)}`);
   }
 
+  getNavLiveParams() {
+    return this.get(`/api/robots/${this.currentRobotId}/navigation/params`);
+  }
+
+  setNavLiveParams(values, persist = false) {
+    return this.post(`/api/robots/${this.currentRobotId}/navigation/params`, { values, persist: Boolean(persist) });
+  }
+
   setRobustNavConfig(payload) {
     return this.post(`/api/robots/${this.currentRobotId}/navigation/robust-config`, payload);
   }
