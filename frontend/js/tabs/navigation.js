@@ -25,8 +25,8 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
-import { createG1StackPanel } from "../g1-stack-panel.js?v=dir3-precision-3";
-import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=dir3-precision-3";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=dir3-precision-5";
+import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=dir3-precision-5";
 import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
@@ -437,15 +437,16 @@ export function initNavigationTab(container) {
           </div>
         </div>
 
-        <!-- Unitree G1 Live ROS 2 Dynamic Reconfigure Panel (rqt_reconfigure style, auto-visible only for G1) -->
+        <!-- Unified Live Dynamic Reconfigure Panel (rqt_reconfigure style · G1 & R1 Pro) -->
         <div id="navG1ReconfigureMount" hidden></div>
 
-        <!-- Unified Robust-Nav P0+P1 Engine & Closed-Loop Preview -->
-        <div class="card" style="margin-bottom:0;" id="navRobustEngineCard">
-          <div class="card-header" style="margin-bottom:10px;">
-            <span class="card-title">Robust-Nav P0/P1 导航与自恢复</span>
+        <!-- Secondary P0+P1 Closed-Loop Simulation & Roadmap Tools (Collapsed by default; params live in rqt_reconfigure above) -->
+        <details class="card" style="margin-bottom:0; padding:12px 14px;" id="navRobustEngineCard">
+          <summary style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; list-style:none;">
+            <span class="card-title" style="font-size:12.5px;">仿真预演与路网工具 (P0/P1)</span>
             <span class="badge badge-passed" id="navRecoveryBadge">L0 正常巡航</span>
-          </div>
+          </summary>
+          <div style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
           <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:10px; font-size:12px;">
             <label style="display:flex; flex-direction:column; gap:3px;">
               <span style="color:var(--text-muted); font-size:11px;">局部控制器</span>
@@ -535,7 +536,8 @@ export function initNavigationTab(container) {
             </div>
           </div>
           <div id="navRobustSimKpi" class="robust-kpi-grid" hidden style="margin-top:8px; padding-top:8px; border-top:1px dashed var(--border);"></div>
-        </div>
+          </div>
+        </details>
 
         <!-- Manual Chassis Teleop D-Pad (Collapsible Direction 3 Plate, Hold-to-Move Dead-man Switch) -->
         <details class="card" style="margin-bottom:0; padding:12px 14px;">

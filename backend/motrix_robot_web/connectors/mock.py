@@ -317,6 +317,21 @@ class MockRobotConnector(RobotConnector):
         )
         self._chassis_cmd_until: float = 0.0
         self._spin_remaining_rad: float = 0.0
+        self._nav_live_params: dict[str, float] = {
+            "max_vx_mps": 0.65,
+            "max_vy_mps": 0.35,
+            "max_wz_radps": 0.80,
+            "lookahead_dist_m": 0.80,
+            "goal_tolerance_m": 0.15,
+            "min_obstacle_clearance_m": 0.34,
+            "costmap_inflation_m": 0.55,
+            "control_rate_hz": 20.0,
+        }
+        self._nav_config_file: str = (
+            "config/slam_profiles/motrixsim_r1pro_mid360.yaml"
+            if descriptor.robot_type == "r1pro"
+            else f"config/nav_params_{descriptor.id}.yaml"
+        )
 
         # Perception state
         self._perc = PerceptionState(
@@ -1042,6 +1057,162 @@ class MockRobotConnector(RobotConnector):
         self._nav.tracked_obstacles = []
         self._log_perc("全局代价地图已清空 (Mock costmap cleared)。")
         return {"ok": True, "cleared": True, "message": "全局代价地图已清空 (Mock)"}
+
+    def get_live_nav_params(self) -> dict[str, Any]:
+        if not self.descriptor.capabilities.navigation:
+            return {"ok": False, "supported": False, "error": f"{self.descriptor.name} 无移动底盘导航能力"}
+        nav = self._nav
+        p = self._nav_live_params
+        params = [
+            {
+                "id": "controller_type", "node": "robust_nav_engine", "param": "controller_type",
+                "group": "core", "group_label": "控制器与规划模式", "label": "局部轨迹控制器",
+                "type": "enum", "value": nav.controller_type, "available": True,
+                "options": [
+                    {"value": "mppi", "label": "全向 MPPI-3D (mppi · R1 Pro 推荐)"},
+                    {"value": "pure_pursuit_ff", "label": "前馈 Stanley (pure_pursuit_ff)"},
+                    {"value": "mpc", "label": "轻量 SE(2) MPC (mpc)"},
+                ],
+                "desc": "实时局部跟踪控制器切换",
+            },
+            {
+                "id": "routing_mode", "node": "robust_nav_engine", "param": "routing_mode",
+                "group": "core", "group_label": "控制器与规划模式", "label": "全局路由模式",
+                "type": "enum", "value": nav.routing_mode, "available": True,
+                "options": [
+                    {"value": "ROADMAP_HYBRID", "label": "混合路网 (ROADMAP_HYBRID)"},
+                    {"value": "ROADMAP_STRICT", "label": "严格路网 (ROADMAP_STRICT)"},
+                    {"value": "FREE_SPACE", "label": "自由空间 A* (FREE_SPACE)"},
+                ],
+                "desc": "全局路径规划模式",
+            },
+            {
+                "id": "predictive_dynamic_cbf", "node": "robust_nav_engine", "param": "cbf.enabled",
+                "group": "core", "group_label": "控制器与规划模式", "label": "预测动态 CBF 避让",
+                "type": "bool", "value": bool(nav.predictive_dynamic_cbf), "available": True,
+                "desc": "启用动态行人速度预测与控制障碍函数避让",
+            },
+            {
+                "id": "stage3_rog_frontend", "node": "robust_nav_engine", "param": "rog.enabled",
+                "group": "core", "group_label": "控制器与规划模式", "label": "ROG-Lite 动态障碍前端 (S3)",
+                "type": "bool", "value": bool(nav.stage3_rog_frontend), "available": True,
+                "desc": "无先验滑窗动态障碍剔除前端",
+            },
+            {
+                "id": "recovery_enabled", "node": "robust_nav_engine", "param": "recovery.enabled",
+                "group": "core", "group_label": "控制器与规划模式", "label": "分级自恢复 (L1/L2/L3)",
+                "type": "bool", "value": bool(nav.recovery_enabled), "available": True,
+                "desc": "卡死/受阻时自动触发 L1/L2/L3 脱困恢复",
+            },
+            {
+                "id": "stage1_quad_esdf", "node": "robust_nav_engine", "param": "esdf.quadratic_bspline",
+                "group": "core", "group_label": "控制器与规划模式", "label": "二次 B 样条 ESDF (S1)",
+                "type": "bool", "value": bool(nav.stage1_quad_esdf), "available": True,
+                "desc": "3x3 C1 二次 B 样条 ESDF 梯度优化",
+            },
+            {
+                "id": "stage2_lookahead_mpc", "node": "robust_nav_engine", "param": "mpc.lookahead_10hz",
+                "group": "core", "group_label": "控制器与规划模式", "label": "10Hz 前瞻重规划 MPC (S2)",
+                "type": "bool", "value": bool(nav.stage2_lookahead_mpc), "available": True,
+                "desc": "窄道自适应法向 SE(2) 前瞻 MPC",
+            },
+            {
+                "id": "stage4a_adaptive_wheel", "node": "robust_nav_engine", "param": "liwo.adaptive_wheel",
+                "group": "core", "group_label": "控制器与规划模式", "label": "轮速自适应协方差 (S4A)",
+                "type": "bool", "value": bool(nav.stage4a_adaptive_wheel), "available": True,
+                "desc": "Batch-LIWO 轮速残差自适应协方差膨胀",
+            },
+            {
+                "id": "max_vx_mps", "node": "robust_nav_engine", "param": "chassis.max_vx",
+                "group": "speed", "group_label": "底盘速度与跟踪参数", "label": "最大前进线速度",
+                "type": "float", "value": float(p["max_vx_mps"]), "min": 0.10, "max": 1.20, "step": 0.05, "unit": "m/s", "available": True,
+                "desc": "底盘最大纵向线速度限幅",
+            },
+            {
+                "id": "max_vy_mps", "node": "robust_nav_engine", "param": "chassis.max_vy",
+                "group": "speed", "group_label": "底盘速度与跟踪参数", "label": "最大侧移线速度",
+                "type": "float", "value": float(p["max_vy_mps"]), "min": 0.00, "max": 0.60, "step": 0.05, "unit": "m/s", "available": True,
+                "desc": "全向轮最大横向速度限幅",
+            },
+            {
+                "id": "max_wz_radps", "node": "robust_nav_engine", "param": "chassis.max_wz",
+                "group": "speed", "group_label": "底盘速度与跟踪参数", "label": "最大转向角速度",
+                "type": "float", "value": float(p["max_wz_radps"]), "min": 0.20, "max": 1.50, "step": 0.05, "unit": "rad/s", "available": True,
+                "desc": "原地及行进最大角速度限幅",
+            },
+            {
+                "id": "lookahead_dist_m", "node": "robust_nav_engine", "param": "tracker.lookahead_dist",
+                "group": "speed", "group_label": "底盘速度与跟踪参数", "label": "前视跟踪距离",
+                "type": "float", "value": float(p["lookahead_dist_m"]), "min": 0.30, "max": 2.00, "step": 0.05, "unit": "m", "available": True,
+                "desc": "Pure-Pursuit / MPPI 路径前视点距离",
+            },
+            {
+                "id": "goal_tolerance_m", "node": "robust_nav_engine", "param": "tracker.goal_tolerance",
+                "group": "speed", "group_label": "底盘速度与跟踪参数", "label": "到点判定容差",
+                "type": "float", "value": float(p["goal_tolerance_m"]), "min": 0.05, "max": 0.50, "step": 0.02, "unit": "m", "available": True,
+                "desc": "到达目标点的距离收口阈值",
+            },
+            {
+                "id": "min_obstacle_clearance_m", "node": "safety_gate", "param": "safety.min_clearance",
+                "group": "safety", "group_label": "安全与代价地图参数", "label": "最小避障安全壁距",
+                "type": "float", "value": float(p["min_obstacle_clearance_m"]), "min": 0.15, "max": 0.80, "step": 0.02, "unit": "m", "available": True,
+                "desc": "底盘外轮廓与障碍物之间的硬安全净距",
+            },
+            {
+                "id": "costmap_inflation_m", "node": "safety_gate", "param": "costmap.inflation_radius",
+                "group": "safety", "group_label": "安全与代价地图参数", "label": "代价地图膨胀半径",
+                "type": "float", "value": float(p["costmap_inflation_m"]), "min": 0.25, "max": 1.20, "step": 0.05, "unit": "m", "available": True,
+                "desc": "ESDF / 代价层软排斥膨胀半径",
+            },
+        ]
+        return {
+            "ok": True,
+            "supported": True,
+            "config_file": self._nav_config_file,
+            "nodes": {"robust_nav_engine": True, "safety_gate": True},
+            "summary": {
+                "controller_type": nav.controller_type,
+                "routing_mode": nav.routing_mode,
+                "planning_mode": "2d+3d",
+                "kinematics": "omni",
+                "control_rate_hz": float(p["control_rate_hz"]),
+                "max_vx_mps": float(p["max_vx_mps"]),
+                "max_vy_mps": float(p["max_vy_mps"]),
+                "max_wz_radps": float(p["max_wz_radps"]),
+            },
+            "params": params,
+        }
+
+    def set_live_nav_params(self, values: dict[str, Any], persist: bool = False) -> dict[str, Any]:
+        if not self.descriptor.capabilities.navigation:
+            raise SafetyError(400, "navigation_unsupported", f"{self.descriptor.name} 无移动底盘导航能力。")
+        cfg_kwargs: dict[str, Any] = {}
+        for k in (
+            "controller_type",
+            "routing_mode",
+            "predictive_dynamic_cbf",
+            "recovery_enabled",
+            "stage1_quad_esdf",
+            "stage2_lookahead_mpc",
+            "stage3_rog_frontend",
+            "stage4a_adaptive_wheel",
+            "stage4b_subscan_batch",
+        ):
+            if k in values:
+                cfg_kwargs[k] = values[k]
+        if cfg_kwargs:
+            self.set_robust_nav_config(**cfg_kwargs)
+        for k in self._nav_live_params:
+            if k in values:
+                try:
+                    self._nav_live_params[k] = float(values[k])
+                except (TypeError, ValueError):
+                    pass
+        self._nav.active_speed_limit_mps = float(self._nav_live_params["max_vx_mps"])
+        out = self.get_live_nav_params()
+        if persist:
+            out["persisted"] = True
+        return out
 
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         if not self.descriptor.capabilities.navigation:

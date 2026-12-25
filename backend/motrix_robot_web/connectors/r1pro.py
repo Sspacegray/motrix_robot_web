@@ -829,6 +829,87 @@ class R1ProBridgeConnector(RobotConnector):
         self._require_writable("clear_global_costmap")
         return self._post("/api/navigation/clear-global-costmap", {}, timeout_s=6.0)
 
+    def get_live_nav_params(self) -> dict[str, Any]:
+        nav = self._nav
+        vx = float(getattr(nav, "active_speed_limit_mps", 0.65) or 0.65)
+        params = [
+            {
+                "id": "controller_type", "node": "robust_nav_engine", "param": "controller_type",
+                "group": "core", "group_label": "控制器与规划模式", "label": "局部轨迹控制器",
+                "type": "enum", "value": nav.controller_type, "available": True,
+                "options": [
+                    {"value": "mppi", "label": "全向 MPPI-3D (mppi · R1 Pro 推荐)"},
+                    {"value": "pure_pursuit_ff", "label": "前馈 Stanley (pure_pursuit_ff)"},
+                    {"value": "mpc", "label": "轻量 SE(2) MPC (mpc)"},
+                ],
+            },
+            {
+                "id": "routing_mode", "node": "robust_nav_engine", "param": "routing_mode",
+                "group": "core", "group_label": "控制器与规划模式", "label": "全局路由模式",
+                "type": "enum", "value": nav.routing_mode, "available": True,
+                "options": [
+                    {"value": "ROADMAP_HYBRID", "label": "混合路网 (ROADMAP_HYBRID)"},
+                    {"value": "ROADMAP_STRICT", "label": "严格路网 (ROADMAP_STRICT)"},
+                    {"value": "FREE_SPACE", "label": "自由空间 A* (FREE_SPACE)"},
+                ],
+            },
+            {
+                "id": "predictive_dynamic_cbf", "node": "robust_nav_engine", "param": "cbf.enabled",
+                "group": "core", "group_label": "控制器与规划模式", "label": "预测动态 CBF 避让",
+                "type": "bool", "value": bool(nav.predictive_dynamic_cbf), "available": True,
+            },
+            {
+                "id": "stage3_rog_frontend", "node": "robust_nav_engine", "param": "rog.enabled",
+                "group": "core", "group_label": "控制器与规划模式", "label": "ROG-Lite 动态障碍前端 (S3)",
+                "type": "bool", "value": bool(nav.stage3_rog_frontend), "available": True,
+            },
+            {
+                "id": "recovery_enabled", "node": "robust_nav_engine", "param": "recovery.enabled",
+                "group": "core", "group_label": "控制器与规划模式", "label": "分级自恢复 (L1/L2/L3)",
+                "type": "bool", "value": bool(nav.recovery_enabled), "available": True,
+            },
+            {
+                "id": "max_vx_mps", "node": "robust_nav_engine", "param": "chassis.max_vx",
+                "group": "speed", "group_label": "底盘速度与限幅", "label": "最大前进线速度",
+                "type": "float", "value": vx, "min": 0.10, "max": 1.20, "step": 0.05, "unit": "m/s", "available": True,
+            },
+        ]
+        return {
+            "ok": True,
+            "supported": True,
+            "config_file": "config/r1pro_live.example.yaml",
+            "nodes": {"r1pro_pc10": bool(self._connected)},
+            "summary": {
+                "controller_type": nav.controller_type,
+                "routing_mode": nav.routing_mode,
+                "planning_mode": "2d+3d",
+                "kinematics": "omni",
+                "control_rate_hz": 20.0,
+                "max_vx_mps": vx,
+                "max_vy_mps": 0.35,
+                "max_wz_radps": 0.80,
+            },
+            "params": params,
+        }
+
+    def set_live_nav_params(self, values: dict[str, Any], persist: bool = False) -> dict[str, Any]:
+        if "controller_type" in values and values["controller_type"] in ("mppi", "mpc", "pure_pursuit_ff"):
+            self._nav.controller_type = values["controller_type"]
+        if "routing_mode" in values and values["routing_mode"] in ("FREE_SPACE", "ROADMAP_HYBRID", "ROADMAP_STRICT"):
+            self._nav.routing_mode = values["routing_mode"]
+        if "predictive_dynamic_cbf" in values:
+            self._nav.predictive_dynamic_cbf = bool(values["predictive_dynamic_cbf"])
+        if "stage3_rog_frontend" in values:
+            self._nav.stage3_rog_frontend = bool(values["stage3_rog_frontend"])
+        if "recovery_enabled" in values:
+            self._nav.recovery_enabled = bool(values["recovery_enabled"])
+        if "max_vx_mps" in values:
+            try:
+                self._nav.active_speed_limit_mps = float(values["max_vx_mps"])
+            except (TypeError, ValueError):
+                pass
+        return self.get_live_nav_params()
+
     def start_localization_spin(self, active: bool) -> dict[str, Any]:
         self._require_writable("start_localization_spin")
         path = "/api/navigation/localization-spin/start" if active else "/api/navigation/localization-spin/cancel"

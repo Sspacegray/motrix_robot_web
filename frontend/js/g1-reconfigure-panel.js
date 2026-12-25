@@ -14,7 +14,7 @@ export function createG1ReconfigurePanel(mountEl) {
     <div class="card" style="margin-bottom:0;">
       <div class="card-header" style="margin-bottom:10px; padding-bottom:8px; flex-wrap:wrap; gap:6px;">
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-          <span class="card-title">实机参数热调 (rqt_reconfigure)</span>
+          <span class="card-title" id="${uid}_title">导航参数热调 (rqt_reconfigure)</span>
         </div>
         <span id="${uid}_ctrlBadge" style="font-family:var(--font-mono); font-size:11px; color:var(--text-subtle); font-weight:600;">--</span>
       </div>
@@ -51,6 +51,7 @@ export function createG1ReconfigurePanel(mountEl) {
   `;
 
   const $ = (suffix) => mountEl.querySelector(`#${uid}_${suffix}`);
+  const titleEl = $("title");
   const ctrlBadge = $("ctrlBadge");
   const cfgFileEl = $("cfgFile");
   const summaryLine = $("summaryLine");
@@ -62,7 +63,8 @@ export function createG1ReconfigurePanel(mountEl) {
   const groupsWrap = $("groupsWrap");
 
   let loadedForRobot = "";
-  let loading = false;
+  let currentIsG1 = false;
+  let reqSeq = 0;
   let lastPayload = null;
   let pendingEdits = {};
   const openGroups = new Set(DEFAULT_OPEN_GROUPS);
@@ -148,7 +150,9 @@ export function createG1ReconfigurePanel(mountEl) {
   function renderGroups() {
     const params = lastPayload?.params;
     if (!Array.isArray(params) || !params.length) {
-      groupsWrap.innerHTML = `<div style="font-size:11.5px; color:var(--text-muted); padding:10px; text-align:center;">Orin 节点未在线（开机启动容器后点击「重新读取」）</div>`;
+      groupsWrap.innerHTML = currentIsG1
+        ? `<div style="font-size:11.5px; color:var(--text-muted); padding:10px; text-align:center;">Orin 节点未在线（开机启动容器后点击「重新读取」）</div>`
+        : `<div style="font-size:11.5px; color:var(--text-muted); padding:10px; text-align:center;">当前机型暂未提供在线可调参数，请点击「重新读取」重试</div>`;
       return;
     }
     const q = (filterInput.value || "").trim().toLowerCase();
@@ -292,24 +296,26 @@ export function createG1ReconfigurePanel(mountEl) {
   }
 
   async function reloadParams(silent = false) {
-    if (loading) return;
-    loading = true;
+    const seq = ++reqSeq;
+    const isG1AtCall = currentIsG1;
     try {
       const data = await api.getNavLiveParams();
+      if (seq !== reqSeq) return;
       lastPayload = data;
       pendingEdits = {};
       updateHeaderSummary(data);
       renderGroups();
       updateDirtyState();
       if (!silent) {
-        statusTxt.textContent = `已同步实机参数 (${new Date().toLocaleTimeString()})`;
+        statusTxt.textContent = `已同步参数 (${new Date().toLocaleTimeString()})`;
         statusTxt.style.color = "var(--text-muted)";
       }
     } catch (err) {
-      summaryLine.textContent = "Orin 离线（开机后点「重新读取」同步实机参数）";
-      if (!silent) notify(`读取实机参数失败: ${err.message}`, "error");
-    } finally {
-      loading = false;
+      if (seq !== reqSeq) return;
+      summaryLine.textContent = isG1AtCall
+        ? "Orin 离线（开机后点「重新读取」同步实机参数）"
+        : `读取参数失败: ${err.message}`;
+      if (!silent) notify(`读取导航参数失败: ${err.message}`, "error");
     }
   }
 
@@ -352,12 +358,21 @@ export function createG1ReconfigurePanel(mountEl) {
     update(state) {
       const desc = state?.descriptor;
       const isG1 = desc?.connector_type === "g1_robust_slam";
-      mountEl.hidden = !isG1;
-      if (!isG1) return;
+      const navCap = Boolean(desc?.capabilities?.navigation);
+      currentIsG1 = isG1;
+      mountEl.hidden = !navCap;
+      if (!navCap) return;
+      if (titleEl) {
+        titleEl.textContent = isG1 ? "实机参数热调 (rqt_reconfigure)" : "导航参数热调 (rqt_reconfigure)";
+      }
       if (loadedForRobot !== desc.id) {
         loadedForRobot = desc.id;
+        lastPayload = null;
+        pendingEdits = {};
+        if (cfgFileEl) cfgFileEl.textContent = isG1 ? "/opt/robust_slam/config/g1_mid360_d435i.yaml" : "正在加载配置文件...";
+        summaryLine.textContent = "正在读取导航参数...";
         reloadParams(true);
-      } else if (state?.g1_stack?.bridge_connected && (!lastPayload || !lastPayload.ok)) {
+      } else if (isG1 && state?.g1_stack?.bridge_connected && (!lastPayload || !lastPayload.ok)) {
         reloadParams(true);
       }
     },

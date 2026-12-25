@@ -935,7 +935,9 @@ def create_app(data_dir: Path | None = None, config_path: Path | None = None) ->
     @app.post("/api/robots/{robot_id}/lease/release")
     def release_lease(robot_id: str) -> dict[str, Any]:
         conn, gate = ctx.get_robot(robot_id)
-        conn.safe_stop("lease_released")
+        snap = gate.snapshot()
+        if snap.lease_active or conn.get_observation().connected:
+            conn.safe_stop("lease_released")
         if isinstance(conn, EdgeConnector):
             conn.revoke_edge_lease()
         ctx.runner.abort_robot_jobs(robot_id, "lease_released")
