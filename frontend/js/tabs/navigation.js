@@ -46,7 +46,7 @@ export function initNavigationTab(container) {
       live: false,
       source: "recorded_lidar_pcd",
       pcd_url: "/assets/maps/fast_slam_20260914/virtual_machine_map.pcd",
-      label: RECORDED_PCD_LABEL,
+      label: "R1 Pro 离线示例点云 (bag_20260914 · G1 Orin 离线时的本地兜底视图，开机后自动切回 G1 实机点云)",
     },
   };
   let mapYaml = { ...activeMap.yaml };
@@ -793,7 +793,7 @@ export function initNavigationTab(container) {
 
   let cloudMode = "pick_goal"; // "orbit" | "pick_goal" | "plan_waypoints"
   let cloudShow2dFloor = true;
-  let lastDetectedFloorZ = -0.82;
+  let lastDetectedFloorZ = NaN;
   let cloudTravGrid = null;
   let cloudRawSource = null; // { positions, count } cached for rebuilding grid when virtual walls change
   let cloudWaypoints = []; // [{ x, y, z, label }]
@@ -1591,12 +1591,31 @@ export function initNavigationTab(container) {
         }
       }
       currentParsedPcd = parsed;
+      if (!styledMapCache.grid && activeMap.image_url) {
+        if (mapImage && mapImage.complete && mapImage.naturalWidth) {
+          buildStyledMap(mapImage);
+        } else {
+          await new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              mapImage = img;
+              buildStyledMap(img);
+              resolve();
+            };
+            img.onerror = () => resolve();
+            img.src = activeMap.image_url;
+          });
+        }
+      }
       const effectivePcd = cloudCleanDynamic
         ? filterDynamicObstacles3D(parsed, {
             aligned2dGrid: styledMapCache.grid,
             mapYaml,
           })
         : parsed;
+      if (Number.isFinite(effectivePcd?.zFloor)) {
+        lastDetectedFloorZ = effectivePcd.zFloor;
+      }
       cloudRawSource = { positions: effectivePcd.positions, count: effectivePcd.count };
       rebuildCloudTravGrid();
       const colored = buildColoredPcdCloud(effectivePcd, {
@@ -1608,6 +1627,7 @@ export function initNavigationTab(container) {
         label: pc.label || RECORDED_PCD_LABEL,
       });
       cloudViewer.setCloud(colored, { preserveCamera });
+      sync2dFloorOverlay();
       syncCloudOverlays();
       cloudReadyForMapId = activeMap.id;
       return;
