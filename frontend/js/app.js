@@ -4,10 +4,10 @@ import { drawer } from "./drawer.js";
 import { notify } from "./notify.js";
 import { featureAvailability, applyFeatureNavigation } from "./navigation-state.js";
 import { initRobotImportModal } from "./robot-import-modal.js";
-import { initOverviewTab } from "./tabs/overview.js?v=dir3-precision-2";
+import { initOverviewTab } from "./tabs/overview.js?v=dir3-precision-3";
 import { initJointsTab } from "./tabs/joints.js?v=LOO1-20261124-cancel-map-v5";
 import { initActionsTab } from "./tabs/actions.js";
-import { initNavigationTab } from "./tabs/navigation.js?v=dir3-precision-2";
+import { initNavigationTab } from "./tabs/navigation.js?v=dir3-precision-3";
 import { initPerceptionTab } from "./tabs/perception.js";
 import { initPolicyTab } from "./tabs/policy.js";
 import { initDiagnosticsTab } from "./tabs/diagnostics.js";
@@ -171,13 +171,17 @@ class MotphysRobotApp {
   _syncRemoveRobotButton(robot) {
     const btn = document.querySelector("#btnRemoveActiveCustomRobot");
     if (!btn) return;
-    const builtin = new Set(["r1pro-mock", "piper-dual-mock", "dex-w1-mock"]);
-    const removable = Boolean(robot && !builtin.has(robot.id));
+    // Never place a destructive "remove live channel" button in the primary top bar
+    // for configured real robots (live bridge management belongs in Diagnostics).
+    const removable = Boolean(robot && robot.is_custom);
     btn.hidden = !removable;
     if (removable) {
       btn.dataset.robotId = robot.id;
-      btn.dataset.isCustom = robot.is_custom ? "1" : "0";
-      btn.textContent = robot.is_custom ? "移除已导入机型" : "移除该实机通道";
+      btn.dataset.isCustom = "1";
+      btn.textContent = "移除机型";
+    } else {
+      delete btn.dataset.robotId;
+      delete btn.dataset.isCustom;
     }
   }
 

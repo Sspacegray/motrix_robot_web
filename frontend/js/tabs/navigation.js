@@ -2,7 +2,7 @@
 import { api } from "../api.js";
 import { occupancyToPointCloud, lumaFromRgba, MOCK_CLOUD_LABEL } from "../map-cloud.js";
 import { parsePcdBuffer, filterDynamicObstacles3D, buildColoredPcdCloud, RECORDED_PCD_LABEL } from "../pcd-loader.js?v=g1-dyn-1";
-import { createMapCloudViewer } from "../map-cloud-viewer.js?v=dir3-precision-1";
+import { createMapCloudViewer } from "../map-cloud-viewer.js?v=dir3-precision-3";
 import { bindMapInteractions } from "../map-interactions.js";
 import {
   analyzeOccupancyGrid,
@@ -25,8 +25,8 @@ import {
   applyFocusgroupFallback,
 } from "../robust-nav-studio.js";
 import { escapeHtml } from "../ui-format.js";
-import { createG1StackPanel } from "../g1-stack-panel.js?v=dir3-precision-2";
-import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=dir3-precision-2";
+import { createG1StackPanel } from "../g1-stack-panel.js?v=dir3-precision-3";
+import { createG1ReconfigurePanel } from "../g1-reconfigure-panel.js?v=dir3-precision-3";
 import { notify, enableDialogLightDismiss } from "../notify.js";
 
 export function initNavigationTab(container) {
